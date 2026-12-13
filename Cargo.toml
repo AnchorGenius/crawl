@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/crawl-engine",
+    "crates/crawl-store",
+    "crates/crawl-sync",
+    "crates/crawl-app-api",
+    "crates/crawl-cli",
+]
+# UI clients keep their own Cargo.toml and Cargo.lock so framework-specific
+# [patch.crates-io] overrides (such as Rune's winit/wgpu-hal forks) never leak
+# into the core workspace, CLI, or headless worker builds.
+exclude = ["clients/rune"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive"] }
+flate2 = "1.1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "deflate", "http2"] }
+rusqlite = { version = "0.35", features = ["bundled"] }
+scraper = "0.23"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.45", features = ["rt-multi-thread", "macros", "sync", "time", "net", "process"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = { version = "2.5", features = ["serde"] }

@@ -1,0 +1,15 @@
+[package]
+name = "crawl-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ag-crawl"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+crawl-app-api = { path = "../crawl-app-api" }
+tracing-subscriber.workspace = true

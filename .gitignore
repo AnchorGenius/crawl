@@ -1,0 +1,9 @@
+/target/
+/clients/rune/target/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.parquet
+*.png
+.direnv/

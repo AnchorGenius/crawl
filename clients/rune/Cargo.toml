@@ -1,0 +1,24 @@
+[package]
+name = "crawl-rune"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[[bin]]
+name = "ag-crawl-rune"
+path = "src/main.rs"
+
+# Standalone workspace so Rune's [patch.crates-io] never leaks into the core workspace or CLI.
+[workspace]
+
+[dependencies]
+# Hard boundary: UI clients depend ONLY on crawl-app-api (never engine, store, or sync directly).
+crawl-app-api = { path = "../../crates/crawl-app-api" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "5dbf64988a98a5955d1c1520fd3aafd0f79fdc34" }
+
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "5dbf64988a98a5955d1c1520fd3aafd0f79fdc34" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "5dbf64988a98a5955d1c1520fd3aafd0f79fdc34" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "5dbf64988a98a5955d1c1520fd3aafd0f79fdc34" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "5dbf64988a98a5955d1c1520fd3aafd0f79fdc34" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "5dbf64988a98a5955d1c1520fd3aafd0f79fdc34" }

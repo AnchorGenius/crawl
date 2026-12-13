@@ -1,0 +1,1713 @@
+pub mod theme;
+
+use std::env;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use crawl_engine::{CrawlEngine, CrawlProgressEvent, CrawledPage, ExtractedLink, RedirectHop};
+use crawl_store::CrawlStore;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::runtime::{Builder, Runtime};
+use tokio::sync::{broadcast, mpsc, watch};
+
+// Re-export only client-facing view models, query types, sync client, and config so UI clients
+// and CLI depend exclusively on `crawl-app-api`.
+pub use crawl_engine::{CrawlConfig, IssueSeverity, PageIssue, detect_chrome_binary};
+pub use crawl_store::{
+    CrawlDiff, InlinkRef, PageInspectorData, PageQuery, PageRow, PageSlice, RunRecord, RunSummary,
+    SortColumn, StatusChange, StatusFilter, TitleChange, UrlOverlayRecord,
+};
+pub use crawl_sync::{
+    CloudConnectionState, CompleteSliceRequest, CrawlSliceLease, HttpSyncClient,
+    LOCAL_CRAWLER_SOURCE, OpenCrawlRequest, OpenCrawlResponse, RawPageBatchRequest, RawPageUpload,
+    SyncError, SyncTransport, UrlCloudOverlay, encode_gzip_base64,
+};
+pub use theme::{InkwakePalette, Rgba8};
+
+const SYNC_BATCH_MAX_PAGES: usize = 50;
+const APP_DATA_DIR_NAME: &str = "anchorgenius-crawl";
+const DEFAULT_DB_FILE_NAME: &str = "crawl.db";
+
+/// Resolve the default persistent SQLite database path for local crawl history.
+///
+/// Uses `$XDG_DATA_HOME/anchorgenius-crawl/crawl.db`, falling back to
+/// `$HOME/.local/share/anchorgenius-crawl/crawl.db`, and finally `./crawl.db`.
+pub fn default_db_path() -> PathBuf {
+    let xdg = env::var("XDG_DATA_HOME").ok();
+    let home = env::var("HOME").ok();
+    default_db_path_from(xdg.as_deref(), home.as_deref())
+}
+
+fn default_db_path_from(xdg_data_home: Option<&str>, home: Option<&str>) -> PathBuf {
+    if let Some(xdg) = xdg_data_home.map(str::trim).filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg)
+            .join(APP_DATA_DIR_NAME)
+            .join(DEFAULT_DB_FILE_NAME);
+    }
+    if let Some(home) = home.map(str::trim).filter(|v| !v.is_empty()) {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join(APP_DATA_DIR_NAME)
+            .join(DEFAULT_DB_FILE_NAME);
+    }
+    PathBuf::from("./crawl.db")
+}
+
+#[derive(Debug, Error)]
+pub enum AppError {
+    #[error("store error: {0}")]
+    Store(#[from] crawl_store::StoreError),
+    #[error("crawl error: {0}")]
+    Crawl(#[from] crawl_engine::CrawlError),
+    #[error("sync error: {0}")]
+    Sync(#[from] crawl_sync::SyncError),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("a crawl is already running")]
+    CrawlAlreadyRunning,
+    #[error("internal lock poisoned")]
+    LockPoisoned,
+}
+
+/// Connection settings for uploading a local crawl run to AnchorGenius Cloud.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudSyncConfig {
+    pub base_url: String,
+    pub bearer_token: String,
+    pub website_id: String,
+    pub org_slug: String,
+    pub plan_tier: String,
+}
+
+/// Every client action flows through this single UI-agnostic command enum.
+#[derive(Clone, Debug)]
+pub enum Command {
+    StartCrawl(CrawlConfig),
+    CancelCrawl,
+    ExportCsv { run_id: i64, path: PathBuf },
+    SyncRunToCloud { run_id: i64, config: CloudSyncConfig },
+}
+
+/// Live events pushed from the core to any subscribed client (Rune, GPUI, CLI, mobile).
+#[derive(Clone, Debug)]
+pub enum AppEvent {
+    CrawlStarted {
+        run_id: i64,
+        start_url: String,
+    },
+    CrawlProgress {
+        run_id: i64,
+        pages_crawled: usize,
+        pages_failed: usize,
+        last_url: String,
+    },
+    CrawlFinished {
+        run_id: i64,
+        pages_crawled: usize,
+        pages_failed: usize,
+        status: String,
+    },
+    CsvExported {
+        run_id: i64,
+        rows: usize,
+        path: PathBuf,
+    },
+    SyncCompleted {
+        run_id: i64,
+        website_id: String,
+        remote_crawl_id: String,
+        pages_uploaded: usize,
+        overlays_applied: usize,
+    },
+    Error {
+        message: String,
+    },
+}
+
+/// Result summary returned after syncing a local crawl run to AnchorGenius Cloud.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncSummary {
+    pub run_id: i64,
+    pub website_id: String,
+    pub remote_crawl_id: String,
+    pub pages_uploaded: usize,
+    pub batches_sent: usize,
+    pub overlays_applied: usize,
+}
+
+/// Result summary returned after claiming and executing one org crawl slice.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SliceRunResult {
+    pub org_slug: String,
+    pub slice_id: String,
+    pub crawl_id: String,
+    pub website_id: String,
+    pub pages_crawled: usize,
+    pub pages_failed: usize,
+    pub pages_uploaded: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ActiveCrawlState {
+    pub run_id: Option<i64>,
+    pub running: bool,
+    pub pages_crawled: usize,
+    pub pages_failed: usize,
+    pub last_url: String,
+}
+
+struct Inner {
+    runtime: Runtime,
+    store: Mutex<CrawlStore>,
+    events: broadcast::Sender<AppEvent>,
+    active: Mutex<ActiveCrawlState>,
+    cancel_tx: Mutex<Option<watch::Sender<bool>>>,
+    cloud_state: Mutex<CloudConnectionState>,
+}
+
+/// Thread-safe, UI-framework-agnostic handle to the AnchorGenius Crawl core.
+#[derive(Clone)]
+pub struct AppHandle {
+    inner: Arc<Inner>,
+}
+
+impl AppHandle {
+    pub fn open(db_path: impl AsRef<Path>) -> Result<Self, AppError> {
+        let store = CrawlStore::open(db_path)?;
+        Self::from_store(store)
+    }
+
+    /// Open the default persistent SQLite database, creating parent directories if needed.
+    pub fn open_default() -> Result<Self, AppError> {
+        Self::open_with_parents(default_db_path())
+    }
+
+    fn open_with_parents(db_path: PathBuf) -> Result<Self, AppError> {
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        Self::open(db_path)
+    }
+
+    pub fn open_in_memory() -> Result<Self, AppError> {
+        let store = CrawlStore::open_in_memory()?;
+        Self::from_store(store)
+    }
+
+    fn from_store(store: CrawlStore) -> Result<Self, AppError> {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let (events, _) = broadcast::channel(256);
+        Ok(Self {
+            inner: Arc::new(Inner {
+                runtime,
+                store: Mutex::new(store),
+                events,
+                active: Mutex::new(ActiveCrawlState::default()),
+                cancel_tx: Mutex::new(None),
+                cloud_state: Mutex::new(CloudConnectionState::OfflineOss),
+            }),
+        })
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<AppEvent> {
+        self.inner.events.subscribe()
+    }
+
+    pub fn active_state(&self) -> ActiveCrawlState {
+        self.inner
+            .active
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn cloud_state(&self) -> CloudConnectionState {
+        self.inner
+            .cloud_state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_cloud_state(&self, state: CloudConnectionState) -> Result<(), AppError> {
+        let mut guard = self
+            .inner
+            .cloud_state
+            .lock()
+            .map_err(|_| AppError::LockPoisoned)?;
+        *guard = state;
+        Ok(())
+    }
+
+    /// Dispatch a user or agent command to the core.
+    pub fn dispatch(&self, cmd: Command) -> Result<(), AppError> {
+        match cmd {
+            Command::StartCrawl(config) => self.start_crawl(config).map(|_| ()),
+            Command::CancelCrawl => {
+                if let Ok(guard) = self.inner.cancel_tx.lock()
+                    && let Some(tx) = guard.as_ref()
+                {
+                    let _ = tx.send(true);
+                }
+                Ok(())
+            }
+            Command::ExportCsv { run_id, path } => {
+                let rows = self.export_csv(run_id, &path)?;
+                let _ = self
+                    .inner
+                    .events
+                    .send(AppEvent::CsvExported { run_id, rows, path });
+                Ok(())
+            }
+            Command::SyncRunToCloud { run_id, config } => self.start_cloud_sync(run_id, config),
+        }
+    }
+
+    /// Start an async crawl run and return its persisted `run_id`.
+    pub fn start_crawl(&self, config: CrawlConfig) -> Result<i64, AppError> {
+        {
+            let active = self.inner.active.lock().map_err(|_| AppError::LockPoisoned)?;
+            if active.running {
+                return Err(AppError::CrawlAlreadyRunning);
+            }
+        }
+
+        let engine = CrawlEngine::for_config(&config)?;
+        let run_id = {
+            let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+            store.create_run(&config.start_url)?
+        };
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        {
+            let mut active = self.inner.active.lock().map_err(|_| AppError::LockPoisoned)?;
+            *active = ActiveCrawlState {
+                run_id: Some(run_id),
+                running: true,
+                pages_crawled: 0,
+                pages_failed: 0,
+                last_url: config.start_url.clone(),
+            };
+        }
+        {
+            let mut guard = self
+                .inner
+                .cancel_tx
+                .lock()
+                .map_err(|_| AppError::LockPoisoned)?;
+            *guard = Some(cancel_tx);
+        }
+
+        let _ = self.inner.events.send(AppEvent::CrawlStarted {
+            run_id,
+            start_url: config.start_url.clone(),
+        });
+
+        let inner = Arc::clone(&self.inner);
+        let (tx, mut rx) = mpsc::channel(128);
+
+        self.inner.runtime.spawn(async move {
+            let crawl_task = tokio::spawn(async move { engine.run(config, tx, cancel_rx).await });
+
+            let mut pages_crawled = 0usize;
+            let mut pages_failed = 0usize;
+            let mut final_status = "completed".to_owned();
+
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    CrawlProgressEvent::Started { .. } => {}
+                    CrawlProgressEvent::PageCrawled(page) => {
+                        let last_url = page.url.clone();
+                        if let Ok(mut store) = inner.store.lock() {
+                            let _ = store.record_page(run_id, &page);
+                        }
+                        pages_crawled += 1;
+                        if let Ok(mut active) = inner.active.lock() {
+                            active.pages_crawled = pages_crawled;
+                            active.last_url = last_url.clone();
+                        }
+                        let _ = inner.events.send(AppEvent::CrawlProgress {
+                            run_id,
+                            pages_crawled,
+                            pages_failed,
+                            last_url,
+                        });
+                    }
+                    CrawlProgressEvent::PageFailed { url, .. } => {
+                        if let Ok(store) = inner.store.lock() {
+                            let _ = store.record_failure(run_id);
+                        }
+                        pages_failed += 1;
+                        if let Ok(mut active) = inner.active.lock() {
+                            active.pages_failed = pages_failed;
+                            active.last_url = url.clone();
+                        }
+                        let _ = inner.events.send(AppEvent::CrawlProgress {
+                            run_id,
+                            pages_crawled,
+                            pages_failed,
+                            last_url: url,
+                        });
+                    }
+                    CrawlProgressEvent::Completed { cancelled, .. } => {
+                        if cancelled {
+                            final_status = "cancelled".to_owned();
+                        }
+                    }
+                }
+            }
+
+            if let Ok(Err(err)) = crawl_task.await {
+                final_status = "failed".to_owned();
+                let _ = inner.events.send(AppEvent::Error {
+                    message: err.to_string(),
+                });
+            }
+
+            if let Ok(store) = inner.store.lock() {
+                let _ = store.finish_run(run_id, &final_status);
+            }
+            if let Ok(mut active) = inner.active.lock() {
+                active.running = false;
+            }
+            if let Ok(mut guard) = inner.cancel_tx.lock() {
+                *guard = None;
+            }
+
+            let _ = inner.events.send(AppEvent::CrawlFinished {
+                run_id,
+                pages_crawled,
+                pages_failed,
+                status: final_status,
+            });
+        });
+
+        Ok(run_id)
+    }
+
+    /// Blocking crawl helper convenient for CLI commands and tests.
+    pub fn run_crawl_blocking(&self, config: CrawlConfig) -> Result<i64, AppError> {
+        let mut rx = self.subscribe();
+        let run_id = self.start_crawl(config)?;
+        loop {
+            match rx.blocking_recv() {
+                Ok(AppEvent::CrawlFinished { run_id: done_id, .. }) if done_id == run_id => {
+                    return Ok(run_id);
+                }
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    if !self.active_state().running {
+                        return Ok(run_id);
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => return Ok(run_id),
+            }
+        }
+    }
+
+    /// Non-blocking cloud sync for UI clients.
+    ///
+    /// Builds an `HttpSyncClient` and spawns upload plus reverse-sync on the internal Tokio
+    /// runtime. On success, updates `cloud_state` to `Connected` and emits
+    /// `AppEvent::SyncCompleted`. On error, emits `AppEvent::Error`.
+    pub fn start_cloud_sync(&self, run_id: i64, cfg: CloudSyncConfig) -> Result<(), AppError> {
+        let client = HttpSyncClient::new(
+            &cfg.base_url,
+            &cfg.bearer_token,
+            env!("CARGO_PKG_VERSION"),
+        )?;
+        let app = self.clone();
+
+        self.inner.runtime.spawn(async move {
+            match app
+                .sync_run_to_cloud_inner(run_id, &cfg.website_id, &client)
+                .await
+            {
+                Ok(summary) => {
+                    let _ = app.set_cloud_state(CloudConnectionState::Connected {
+                        org_slug: cfg.org_slug,
+                        plan_tier: cfg.plan_tier,
+                    });
+                    let _ = app.inner.events.send(AppEvent::SyncCompleted {
+                        run_id: summary.run_id,
+                        website_id: summary.website_id,
+                        remote_crawl_id: summary.remote_crawl_id,
+                        pages_uploaded: summary.pages_uploaded,
+                        overlays_applied: summary.overlays_applied,
+                    });
+                }
+                Err(err) => {
+                    let _ = app.inner.events.send(AppEvent::Error {
+                        message: err.to_string(),
+                    });
+                }
+            }
+        });
+
+        Ok(())
+    }
+
+    /// Stream a local crawl run's raw snapshots to AnchorGenius Cloud via ADR-0033, pull
+    /// reverse-sync overlays into `url_overlays`, and emit `AppEvent::SyncCompleted`.
+    pub fn sync_run_to_cloud(
+        &self,
+        run_id: i64,
+        website_id: &str,
+        transport: &dyn SyncTransport,
+    ) -> Result<SyncSummary, AppError> {
+        self.inner
+            .runtime
+            .block_on(self.sync_run_to_cloud_async(run_id, website_id, transport))
+    }
+
+    /// Async implementation of `sync_run_to_cloud` for callers already inside a Tokio runtime.
+    pub async fn sync_run_to_cloud_async(
+        &self,
+        run_id: i64,
+        website_id: &str,
+        transport: &dyn SyncTransport,
+    ) -> Result<SyncSummary, AppError> {
+        let summary = self
+            .sync_run_to_cloud_inner(run_id, website_id, transport)
+            .await?;
+
+        let _ = self.inner.events.send(AppEvent::SyncCompleted {
+            run_id: summary.run_id,
+            website_id: summary.website_id.clone(),
+            remote_crawl_id: summary.remote_crawl_id.clone(),
+            pages_uploaded: summary.pages_uploaded,
+            overlays_applied: summary.overlays_applied,
+        });
+
+        Ok(summary)
+    }
+
+    async fn sync_run_to_cloud_inner(
+        &self,
+        run_id: i64,
+        website_id: &str,
+        transport: &dyn SyncTransport,
+    ) -> Result<SyncSummary, AppError> {
+        let total_pages = {
+            let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+            store.run_summary(run_id)?.total_pages
+        };
+
+        let open_req = OpenCrawlRequest {
+            source: LOCAL_CRAWLER_SOURCE.to_owned(),
+            crawler_version: env!("CARGO_PKG_VERSION").to_owned(),
+            max_pages: total_pages.max(1),
+        };
+        let opened = transport.open_crawl(website_id, &open_req).await?;
+        let batch_limit = opened.max_batch_pages.clamp(1, SYNC_BATCH_MAX_PAGES);
+
+        let mut after_page_id = 0i64;
+        let mut pages_uploaded = 0usize;
+        let mut batches_sent = 0usize;
+
+        loop {
+            let raw_pages = {
+                let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+                store.raw_pages_for_sync(run_id, after_page_id, batch_limit)?
+            };
+            if raw_pages.is_empty() {
+                break;
+            }
+            if let Some(last) = raw_pages.last() {
+                after_page_id = last.page_id;
+            }
+
+            let batch = RawPageBatchRequest {
+                pages: raw_pages
+                    .into_iter()
+                    .map(|p| RawPageUpload {
+                        url: p.url,
+                        final_url: p.final_url,
+                        http_status: Some(p.status_code),
+                        content_type: p.content_type,
+                        fetched_at_unix_ms: p.fetched_at_unix_ms,
+                        raw_html_gzip_base64: p.raw_html_gzip.as_deref().map(encode_gzip_base64),
+                        raw_html_sha256: p.raw_html_sha256,
+                    })
+                    .collect(),
+            };
+            let batch_len = batch.pages.len();
+            transport
+                .upload_batch(website_id, &opened.crawl_id, &batch)
+                .await?;
+            pages_uploaded += batch_len;
+            batches_sent += 1;
+        }
+
+        transport.finish_crawl(website_id, &opened.crawl_id).await?;
+
+        let cloud_overlays = transport.fetch_overlay(website_id).await?;
+        let records: Vec<UrlOverlayRecord> = cloud_overlays
+            .into_iter()
+            .map(overlay_from_cloud)
+            .collect();
+        let overlays_applied = {
+            let mut store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+            store.upsert_overlays(run_id, &records)?
+        };
+
+        Ok(SyncSummary {
+            run_id,
+            website_id: website_id.to_owned(),
+            remote_crawl_id: opened.crawl_id,
+            pages_uploaded,
+            batches_sent,
+            overlays_applied,
+        })
+    }
+
+    /// Claim one org crawl slice, crawl its `seed_urls` politely at `lease.max_rps`, upload raw
+    /// pages via ADR-0033 to `lease.crawl_id`, and report slice completion.
+    pub fn run_org_slice_once(
+        &self,
+        org_slug: &str,
+        node_id: &str,
+        transport: &dyn SyncTransport,
+    ) -> Result<Option<SliceRunResult>, AppError> {
+        self.inner
+            .runtime
+            .block_on(self.run_org_slice_once_async(org_slug, node_id, transport))
+    }
+
+    /// Async implementation of `run_org_slice_once` for callers already inside a Tokio runtime.
+    pub async fn run_org_slice_once_async(
+        &self,
+        org_slug: &str,
+        node_id: &str,
+        transport: &dyn SyncTransport,
+    ) -> Result<Option<SliceRunResult>, AppError> {
+        let Some(lease) = transport.claim_org_slice(org_slug, node_id).await? else {
+            return Ok(None);
+        };
+
+        let start_url = lease
+            .seed_urls
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "https://invalid.local/".to_owned());
+        let mut cfg = CrawlConfig::new(start_url);
+        cfg.max_pages = lease.seed_urls.len().max(1);
+        cfg.max_depth = 0;
+        cfg.discover_sitemaps = false;
+        cfg.capture_raw_html = true;
+        cfg.requests_per_second = if lease.max_rps.is_finite() && lease.max_rps > 0.0 {
+            lease.max_rps
+        } else {
+            2.0
+        };
+
+        let engine = CrawlEngine::for_config(&cfg)?;
+        let (tx, mut rx) = mpsc::channel(128);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+
+        let seed_urls = lease.seed_urls.clone();
+        let crawl_fut = engine.crawl_seed_list(cfg, seed_urls, tx, cancel_rx);
+
+        let upload_fut = async {
+            let mut pending: Vec<RawPageUpload> = Vec::with_capacity(SYNC_BATCH_MAX_PAGES);
+            let mut pages_crawled = 0usize;
+            let mut pages_failed = 0usize;
+            let mut pages_uploaded = 0usize;
+            let mut upload_err: Option<SyncError> = None;
+
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    CrawlProgressEvent::PageCrawled(page) => {
+                        pages_crawled += 1;
+                        if upload_err.is_some() {
+                            continue;
+                        }
+                        pending.push(raw_upload_from_page(*page));
+                        if pending.len() >= SYNC_BATCH_MAX_PAGES {
+                            let batch = RawPageBatchRequest {
+                                pages: std::mem::take(&mut pending),
+                            };
+                            let count = batch.pages.len();
+                            match transport
+                                .upload_batch(&lease.website_id, &lease.crawl_id, &batch)
+                                .await
+                            {
+                                Ok(()) => pages_uploaded += count,
+                                Err(err) => {
+                                    upload_err = Some(err);
+                                    let _ = cancel_tx.send(true);
+                                }
+                            }
+                        }
+                    }
+                    CrawlProgressEvent::PageFailed { .. } => {
+                        pages_failed += 1;
+                    }
+                    CrawlProgressEvent::Started { .. } | CrawlProgressEvent::Completed { .. } => {}
+                }
+            }
+
+            if let Some(err) = upload_err {
+                return Err(AppError::Sync(err));
+            }
+
+            if !pending.is_empty() {
+                let count = pending.len();
+                transport
+                    .upload_batch(
+                        &lease.website_id,
+                        &lease.crawl_id,
+                        &RawPageBatchRequest { pages: pending },
+                    )
+                    .await?;
+                pages_uploaded += count;
+            }
+
+            Ok((pages_crawled, pages_failed, pages_uploaded))
+        };
+
+        let (crawl_res, upload_res) = tokio::join!(crawl_fut, upload_fut);
+        crawl_res?;
+        let (pages_crawled, pages_failed, pages_uploaded) = upload_res?;
+
+        transport
+            .complete_org_slice(
+                org_slug,
+                &lease.slice_id,
+                &CompleteSliceRequest {
+                    node_id: node_id.to_owned(),
+                    pages_crawled,
+                    pages_failed,
+                },
+            )
+            .await?;
+
+        Ok(Some(SliceRunResult {
+            org_slug: org_slug.to_owned(),
+            slice_id: lease.slice_id,
+            crawl_id: lease.crawl_id,
+            website_id: lease.website_id,
+            pages_crawled,
+            pages_failed,
+            pages_uploaded,
+        }))
+    }
+
+    pub fn list_runs(&self) -> Result<Vec<RunRecord>, AppError> {
+        let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+        Ok(store.list_runs()?)
+    }
+
+    pub fn summary(&self, run_id: i64) -> Result<RunSummary, AppError> {
+        let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+        Ok(store.run_summary(run_id)?)
+    }
+
+    pub fn query_rows(&self, run_id: i64, query: &PageQuery) -> Result<PageSlice, AppError> {
+        let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+        Ok(store.query_pages(run_id, query)?)
+    }
+
+    pub fn inspect_page(&self, page_id: i64) -> Result<Option<PageInspectorData>, AppError> {
+        let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+        Ok(store.inspect_page(page_id)?)
+    }
+
+    pub fn diff_runs(&self, base_run_id: i64, compare_run_id: i64) -> Result<CrawlDiff, AppError> {
+        let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+        Ok(store.diff_runs(base_run_id, compare_run_id)?)
+    }
+
+    pub fn export_csv(&self, run_id: i64, path: impl AsRef<Path>) -> Result<usize, AppError> {
+        let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+        let file = File::create(path)?;
+        Ok(store.export_csv(run_id, file)?)
+    }
+
+    /// Seed a realistic local crawl snapshot for offline demos, tests, and headless UI scenes.
+    pub fn seed_demo_run(&self) -> Result<i64, AppError> {
+        let mut store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+        let run_id = store.create_run("https://example-shop.test/")?;
+
+        let demo_pages = vec![
+            demo_page("/", 200, 0, Some("Example Shop | Running Gear & Guides"), 980, 14, 2, 0, vec![], vec![]),
+            demo_page("/guides/running-shoes-flat-feet", 200, 1, Some("Best Running Shoes for Flat Feet (2026)"), 2140, 11, 3, 0, vec![], vec![]),
+            demo_page("/guides/stability-shoes-2025", 200, 1, Some("Stability Running Shoes Review"), 1890, 9, 1, 0, vec![], vec![
+                PageIssue { code: "canonical_mismatch".into(), severity: IssueSeverity::Warning, message: "Canonical points to /guides/running-shoes-flat-feet.".into() }
+            ]),
+            demo_page("/products/trail-runner-v4", 200, 2, Some("Trail Runner v4 Waterproof"), 640, 8, 0, 0, vec![], vec![
+                PageIssue { code: "missing_meta_description".into(), severity: IssueSeverity::Warning, message: "Page has no meta description.".into() },
+                PageIssue { code: "images_missing_alt".into(), severity: IssueSeverity::Info, message: "3 image(s) missing alt text.".into() },
+            ]),
+            demo_page("/promo/winter-clearance", 200, 1, Some("Seasonal Running Deals"), 420, 6, 0, 2, vec![
+                RedirectHop { url: "https://example-shop.test/promo/winter-clearance".into(), status_code: 301 },
+                RedirectHop { url: "https://example-shop.test/deals/2025".into(), status_code: 301 },
+            ], vec![
+                PageIssue { code: "redirect_chain".into(), severity: IssueSeverity::Warning, message: "Redirect chain has 2 hops before final URL.".into() },
+            ]),
+            demo_page("/legacy/marathon-checklist", 404, 2, None, 0, 0, 0, 0, vec![], vec![
+                PageIssue { code: "http_4xx".into(), severity: IssueSeverity::Critical, message: "Broken URL returned HTTP 404.".into() },
+            ]),
+            demo_page("/size-chart/eu-to-us", 200, 2, Some("EU to US Shoe Size Conversion Table"), 910, 7, 0, 0, vec![], vec![]),
+            demo_page("/products/recovery-slide", 200, 3, Some("Post-Run Recovery Slide"), 530, 5, 0, 0, vec![], vec![
+                PageIssue { code: "missing_h1".into(), severity: IssueSeverity::Warning, message: "Page has no H1 heading.".into() },
+            ]),
+            demo_page("/blog/arch-support-myths", 200, 2, Some("Arch Support Myths Every Runner Hears"), 1650, 10, 2, 0, vec![], vec![]),
+            demo_page("/checkout/legacy-hook", 500, 3, None, 0, 0, 0, 0, vec![], vec![
+                PageIssue { code: "http_5xx".into(), severity: IssueSeverity::Critical, message: "Server returned HTTP 500.".into() },
+            ]),
+            demo_page("/guides/wet-grip-outsoles", 200, 2, Some("Wet-Grip Outsoles Tested in Rain"), 1420, 8, 1, 0, vec![], vec![]),
+            demo_page("/compare/v3-vs-v4", 200, 2, Some("Trail Runner v3 vs v4: Full Comparison"), 1760, 12, 1, 0, vec![], vec![]),
+        ];
+
+        for page in &demo_pages {
+            store.record_page(run_id, page)?;
+        }
+        store.finish_run(run_id, "completed")?;
+        Ok(run_id)
+    }
+
+    /// Seed the demo crawl run plus reverse-synced AnchorGenius Cloud GSC and section-link
+    /// overlays so UI clients can render a connected cloud overlay scene.
+    pub fn seed_demo_connected_run(&self) -> Result<i64, AppError> {
+        let run_id = self.seed_demo_run()?;
+        self.set_cloud_state(CloudConnectionState::Connected {
+            org_slug: "example-shop".into(),
+            plan_tier: "pro".into(),
+        })?;
+
+        let demo_overlays = vec![
+            UrlOverlayRecord {
+                url: "https://example-shop.test/".into(),
+                gsc_clicks_28d: Some(1_840),
+                gsc_impressions_28d: Some(42_500),
+                avg_position: Some(3.1),
+                cannibalizing_with: None,
+                suggested_section_links: 4,
+            },
+            UrlOverlayRecord {
+                url: "https://example-shop.test/guides/running-shoes-flat-feet".into(),
+                gsc_clicks_28d: Some(2_410),
+                gsc_impressions_28d: Some(58_200),
+                avg_position: Some(2.4),
+                cannibalizing_with: None,
+                suggested_section_links: 6,
+            },
+            UrlOverlayRecord {
+                url: "https://example-shop.test/guides/stability-shoes-2025".into(),
+                gsc_clicks_28d: Some(310),
+                gsc_impressions_28d: Some(19_400),
+                avg_position: Some(11.8),
+                cannibalizing_with: Some(
+                    "https://example-shop.test/guides/running-shoes-flat-feet".into(),
+                ),
+                suggested_section_links: 5,
+            },
+            UrlOverlayRecord {
+                url: "https://example-shop.test/products/trail-runner-v4".into(),
+                gsc_clicks_28d: Some(920),
+                gsc_impressions_28d: Some(18_900),
+                avg_position: Some(4.7),
+                cannibalizing_with: None,
+                suggested_section_links: 3,
+            },
+            UrlOverlayRecord {
+                url: "https://example-shop.test/size-chart/eu-to-us".into(),
+                gsc_clicks_28d: Some(670),
+                gsc_impressions_28d: Some(24_100),
+                avg_position: Some(5.2),
+                cannibalizing_with: None,
+                suggested_section_links: 2,
+            },
+            UrlOverlayRecord {
+                url: "https://example-shop.test/blog/arch-support-myths".into(),
+                gsc_clicks_28d: Some(485),
+                gsc_impressions_28d: Some(15_600),
+                avg_position: Some(7.9),
+                cannibalizing_with: None,
+                suggested_section_links: 4,
+            },
+            UrlOverlayRecord {
+                url: "https://example-shop.test/guides/wet-grip-outsoles".into(),
+                gsc_clicks_28d: Some(290),
+                gsc_impressions_28d: Some(9_300),
+                avg_position: Some(8.4),
+                cannibalizing_with: None,
+                suggested_section_links: 3,
+            },
+            UrlOverlayRecord {
+                url: "https://example-shop.test/compare/v3-vs-v4".into(),
+                gsc_clicks_28d: Some(540),
+                gsc_impressions_28d: Some(12_800),
+                avg_position: Some(4.1),
+                cannibalizing_with: None,
+                suggested_section_links: 2,
+            },
+        ];
+
+        let mut store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+        store.upsert_overlays(run_id, &demo_overlays)?;
+        Ok(run_id)
+    }
+
+    /// Seed two realistic demo runs for local crawl-to-crawl diff previews and tests.
+    ///
+    /// Run 1 is the baseline snapshot. Run 2 introduces 1 added URL, 1 removed URL,
+    /// 1 HTTP status regression (200 -> 404), and 1 title update.
+    pub fn seed_demo_diff_runs(&self) -> Result<(i64, i64), AppError> {
+        let base_run_id = self.seed_demo_run()?;
+
+        let mut store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+        let compare_run_id = store.create_run("https://example-shop.test/")?;
+
+        let compare_pages = vec![
+            demo_page("/", 200, 0, Some("Example Shop | Running Gear & Guides"), 980, 14, 2, 0, vec![], vec![]),
+            // 1 title update:
+            demo_page(
+                "/guides/running-shoes-flat-feet",
+                200,
+                1,
+                Some("Best Running Shoes for Flat Feet: 2026 Lab Tested"),
+                2240,
+                12,
+                3,
+                0,
+                vec![],
+                vec![],
+            ),
+            // 1 status regression (200 -> 404, title unchanged so title_changes stays at 1):
+            demo_page(
+                "/guides/stability-shoes-2025",
+                404,
+                1,
+                Some("Stability Running Shoes Review"),
+                0,
+                0,
+                0,
+                0,
+                vec![],
+                vec![PageIssue {
+                    code: "http_4xx".into(),
+                    severity: IssueSeverity::Critical,
+                    message: "Broken URL returned HTTP 404.".into(),
+                }],
+            ),
+            demo_page("/products/trail-runner-v4", 200, 2, Some("Trail Runner v4 Waterproof"), 640, 8, 0, 0, vec![], vec![
+                PageIssue { code: "missing_meta_description".into(), severity: IssueSeverity::Warning, message: "Page has no meta description.".into() },
+                PageIssue { code: "images_missing_alt".into(), severity: IssueSeverity::Info, message: "3 image(s) missing alt text.".into() },
+            ]),
+            // 1 removed URL: /promo/winter-clearance omitted from run 2.
+            demo_page("/legacy/marathon-checklist", 404, 2, None, 0, 0, 0, 0, vec![], vec![
+                PageIssue { code: "http_4xx".into(), severity: IssueSeverity::Critical, message: "Broken URL returned HTTP 404.".into() },
+            ]),
+            demo_page("/size-chart/eu-to-us", 200, 2, Some("EU to US Shoe Size Conversion Table"), 910, 7, 0, 0, vec![], vec![]),
+            demo_page("/products/recovery-slide", 200, 3, Some("Post-Run Recovery Slide"), 530, 5, 0, 0, vec![], vec![
+                PageIssue { code: "missing_h1".into(), severity: IssueSeverity::Warning, message: "Page has no H1 heading.".into() },
+            ]),
+            demo_page("/blog/arch-support-myths", 200, 2, Some("Arch Support Myths Every Runner Hears"), 1650, 10, 2, 0, vec![], vec![]),
+            demo_page("/checkout/legacy-hook", 500, 3, None, 0, 0, 0, 0, vec![], vec![
+                PageIssue { code: "http_5xx".into(), severity: IssueSeverity::Critical, message: "Server returned HTTP 500.".into() },
+            ]),
+            demo_page("/guides/wet-grip-outsoles", 200, 2, Some("Wet-Grip Outsoles Tested in Rain"), 1420, 8, 1, 0, vec![], vec![]),
+            demo_page("/compare/v3-vs-v4", 200, 2, Some("Trail Runner v3 vs v4: Full Comparison"), 1760, 12, 1, 0, vec![], vec![]),
+            // 1 added URL:
+            demo_page(
+                "/guides/carbon-plate-trainers-2026",
+                200,
+                1,
+                Some("Best Carbon Plate Running Shoes (2026)"),
+                2280,
+                13,
+                2,
+                0,
+                vec![],
+                vec![],
+            ),
+        ];
+
+        for page in &compare_pages {
+            store.record_page(compare_run_id, page)?;
+        }
+        store.finish_run(compare_run_id, "completed")?;
+        Ok((base_run_id, compare_run_id))
+    }
+}
+
+fn overlay_from_cloud(ov: UrlCloudOverlay) -> UrlOverlayRecord {
+    UrlOverlayRecord {
+        url: ov.url,
+        gsc_clicks_28d: ov.gsc_clicks_28d,
+        gsc_impressions_28d: ov.gsc_impressions_28d,
+        avg_position: ov.avg_position,
+        cannibalizing_with: ov.cannibalizing_with,
+        suggested_section_links: ov.suggested_section_links,
+    }
+}
+
+fn raw_upload_from_page(page: CrawledPage) -> RawPageUpload {
+    RawPageUpload {
+        url: page.url,
+        final_url: page.final_url,
+        http_status: Some(page.status_code),
+        content_type: page.content_type,
+        fetched_at_unix_ms: page.fetched_at_unix_ms,
+        raw_html_gzip_base64: page.raw_html_gzip.as_deref().map(encode_gzip_base64),
+        raw_html_sha256: page.raw_html_sha256,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn demo_page(
+    path: &str,
+    status_code: u16,
+    depth: u32,
+    title: Option<&str>,
+    word_count: u32,
+    internal_links_count: u32,
+    external_links_count: u32,
+    _hops: usize,
+    redirect_chain: Vec<RedirectHop>,
+    issues: Vec<PageIssue>,
+) -> CrawledPage {
+    let url = format!("https://example-shop.test{path}");
+    let final_url = if redirect_chain.is_empty() {
+        url.clone()
+    } else {
+        "https://example-shop.test/deals".into()
+    };
+    CrawledPage {
+        url,
+        final_url: final_url.clone(),
+        status_code,
+        content_type: Some("text/html; charset=utf-8".into()),
+        redirect_chain,
+        depth,
+        title: title.map(ToOwned::to_owned),
+        meta_description: if issues.iter().any(|i| i.code == "missing_meta_description") {
+            None
+        } else {
+            Some("Sample page description for AnchorGenius Crawl preview.".into())
+        },
+        canonical_url: Some(final_url),
+        robots_meta: None,
+        h1: if issues.iter().any(|i| i.code == "missing_h1") || status_code >= 400 {
+            None
+        } else {
+            title.map(ToOwned::to_owned)
+        },
+        heading_count: if word_count > 0 { 6 } else { 0 },
+        word_count,
+        internal_links_count,
+        external_links_count,
+        images_count: if word_count > 0 { 4 } else { 0 },
+        images_missing_alt: if issues.iter().any(|i| i.code == "images_missing_alt") { 3 } else { 0 },
+        json_ld_types: if path.starts_with("/products/") {
+            vec!["Product".into()]
+        } else if path.starts_with("/guides/") {
+            vec!["Article".into()]
+        } else {
+            Vec::new()
+        },
+        links: vec![ExtractedLink {
+            target_url: "https://example-shop.test/guides/running-shoes-flat-feet".into(),
+            anchor_text: "running shoes for flat feet".into(),
+            rel: String::new(),
+            is_internal: true,
+            in_boilerplate_landmark: false,
+        }],
+        issues,
+        response_time_ms: 65 + u64::from(depth) * 28,
+        raw_html_gzip: Some(vec![0x1f, 0x8b, 0x08]),
+        raw_html_sha256: Some("demo-sha256-ready-for-adr-0033".into()),
+        fetched_at_unix_ms: 1_765_618_000_000,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::io::Read;
+    use std::sync::mpsc as std_mpsc;
+    use std::thread;
+
+    use async_trait::async_trait;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use flate2::read::GzDecoder;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct MockTransportState {
+        opened: Vec<(String, OpenCrawlRequest)>,
+        batches: Vec<(String, String, Vec<RawPageUpload>)>,
+        finished: Vec<(String, String)>,
+        overlays_to_return: Vec<UrlCloudOverlay>,
+        slices_to_lease: VecDeque<CrawlSliceLease>,
+        completed_slices: Vec<(String, String, CompleteSliceRequest)>,
+        max_batch_pages: usize,
+    }
+
+    struct MockTransport {
+        state: Mutex<MockTransportState>,
+    }
+
+    impl MockTransport {
+        fn new(
+            max_batch_pages: usize,
+            overlays: Vec<UrlCloudOverlay>,
+            slices: Vec<CrawlSliceLease>,
+        ) -> Self {
+            Self {
+                state: Mutex::new(MockTransportState {
+                    max_batch_pages,
+                    overlays_to_return: overlays,
+                    slices_to_lease: slices.into(),
+                    ..Default::default()
+                }),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl SyncTransport for MockTransport {
+        async fn open_crawl(
+            &self,
+            website_id: &str,
+            req: &OpenCrawlRequest,
+        ) -> Result<OpenCrawlResponse, SyncError> {
+            let mut st = self.state.lock().expect("lock");
+            st.opened.push((website_id.to_owned(), req.clone()));
+            Ok(OpenCrawlResponse {
+                crawl_id: "remote-crawl-1".into(),
+                max_batch_pages: st.max_batch_pages,
+            })
+        }
+
+        async fn upload_batch(
+            &self,
+            website_id: &str,
+            crawl_id: &str,
+            batch: &RawPageBatchRequest,
+        ) -> Result<(), SyncError> {
+            let mut st = self.state.lock().expect("lock");
+            st.batches
+                .push((website_id.to_owned(), crawl_id.to_owned(), batch.pages.clone()));
+            Ok(())
+        }
+
+        async fn finish_crawl(&self, website_id: &str, crawl_id: &str) -> Result<(), SyncError> {
+            let mut st = self.state.lock().expect("lock");
+            st.finished.push((website_id.to_owned(), crawl_id.to_owned()));
+            Ok(())
+        }
+
+        async fn fetch_overlay(&self, _website_id: &str) -> Result<Vec<UrlCloudOverlay>, SyncError> {
+            let st = self.state.lock().expect("lock");
+            Ok(st.overlays_to_return.clone())
+        }
+
+        async fn claim_org_slice(
+            &self,
+            _org_slug: &str,
+            _node_id: &str,
+        ) -> Result<Option<CrawlSliceLease>, SyncError> {
+            let mut st = self.state.lock().expect("lock");
+            Ok(st.slices_to_lease.pop_front())
+        }
+
+        async fn complete_org_slice(
+            &self,
+            org_slug: &str,
+            slice_id: &str,
+            req: &CompleteSliceRequest,
+        ) -> Result<(), SyncError> {
+            let mut st = self.state.lock().expect("lock");
+            st.completed_slices
+                .push((org_slug.to_owned(), slice_id.to_owned(), req.clone()));
+            Ok(())
+        }
+    }
+
+    /// Spawn a tiny local fixture HTTP site on a dedicated background thread so sync `#[test]`
+    /// functions can test `AppHandle` end-to-end without nesting Tokio runtimes.
+    fn spawn_local_fixture_site() -> String {
+        let (addr_tx, addr_rx) = std_mpsc::channel();
+        thread::spawn(move || {
+            let rt = Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("fixture rt");
+            rt.block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+                let addr = listener.local_addr().expect("addr");
+                let _ = addr_tx.send(format!("http://{addr}"));
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let body = match path {
+                            "/robots.txt" => {
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nUser-agent: *\nAllow: /\n"
+                            }
+                            "/" => {
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n\
+                                 <html><head><title>Fixture Home</title></head><body><h1>Fixture Home</h1>\
+                                 <a href=\"/about\">About</a><a href=\"/pricing\">Pricing</a></body></html>"
+                            }
+                            "/about" => {
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n\
+                                 <html><head><title>About Us</title></head><body><h1>About Us</h1>\
+                                 <a href=\"/unassigned-outlink\">Outlink</a></body></html>"
+                            }
+                            "/pricing" => {
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n\
+                                 <html><head><title>Pricing</title></head><body><h1>Pricing</h1></body></html>"
+                            }
+                            "/unassigned-outlink" => {
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n\
+                                 <html><head><title>Unassigned</title></head><body><h1>Unassigned</h1></body></html>"
+                            }
+                            _ => "HTTP/1.1 404 Not Found\r\nContent-Type: text/html\r\nConnection: close\r\n\r\nMissing",
+                        };
+                        let _ = sock.write_all(body.as_bytes()).await;
+                    });
+                }
+            });
+        });
+        addr_rx.recv().expect("fixture addr")
+    }
+
+    #[test]
+    fn app_handle_seeds_queries_and_inspects_cleanly() {
+        let app = AppHandle::open_in_memory().expect("app");
+        let run_id = app.seed_demo_run().expect("seed");
+        assert_eq!(app.cloud_state(), CloudConnectionState::OfflineOss);
+        let summary = app.summary(run_id).expect("summary");
+        assert_eq!(summary.total_pages, 12);
+        assert_eq!(summary.status_4xx, 1);
+        assert_eq!(summary.status_5xx, 1);
+
+        let issues = app
+            .query_rows(
+                run_id,
+                &PageQuery {
+                    filter: StatusFilter::WithIssues,
+                    limit: 50,
+                    ..Default::default()
+                },
+            )
+            .expect("query");
+        assert_eq!(issues.total_matching, 6);
+        assert!(issues.rows.iter().all(|r| r.overlay.is_none()));
+
+        let first = issues.rows.first().expect("row");
+        let detail = app.inspect_page(first.id).expect("inspect").expect("found");
+        assert!(!detail.issues.is_empty());
+        assert!(detail.overlay.is_none());
+    }
+
+    #[test]
+    fn seed_demo_connected_run_populates_cloud_state_and_overlays() {
+        let app = AppHandle::open_in_memory().expect("app");
+        let run_id = app.seed_demo_connected_run().expect("connected seed");
+
+        assert_eq!(
+            app.cloud_state(),
+            CloudConnectionState::Connected {
+                org_slug: "example-shop".into(),
+                plan_tier: "pro".into(),
+            }
+        );
+
+        let slice = app
+            .query_rows(
+                run_id,
+                &PageQuery {
+                    limit: 50,
+                    ..Default::default()
+                },
+            )
+            .expect("query");
+        assert_eq!(slice.total_matching, 12);
+
+        let flat_feet = slice
+            .rows
+            .iter()
+            .find(|r| r.url.ends_with("/guides/running-shoes-flat-feet"))
+            .expect("flat feet");
+        let ov = flat_feet.overlay.as_ref().expect("overlay");
+        assert_eq!(ov.gsc_clicks_28d, Some(2_410));
+        assert_eq!(ov.suggested_section_links, 6);
+
+        let stability = slice
+            .rows
+            .iter()
+            .find(|r| r.url.ends_with("/guides/stability-shoes-2025"))
+            .expect("stability");
+        let detail = app
+            .inspect_page(stability.id)
+            .expect("inspect")
+            .expect("exists");
+        assert_eq!(
+            detail
+                .overlay
+                .as_ref()
+                .and_then(|o| o.cannibalizing_with.as_deref()),
+            Some("https://example-shop.test/guides/running-shoes-flat-feet")
+        );
+    }
+
+    #[test]
+    fn end_to_end_crawl_adr0033_sync_overlays_and_org_slice_worker() {
+        let origin = spawn_local_fixture_site();
+        let home_url = format!("{origin}/");
+        let about_url = format!("{origin}/about");
+        let pricing_url = format!("{origin}/pricing");
+
+        let app = AppHandle::open_in_memory().expect("app");
+        let mut events = app.subscribe();
+
+        // 1. Run local crawl against fixture site.
+        let mut cfg = CrawlConfig::new(&home_url);
+        cfg.requests_per_second = 100.0;
+        cfg.max_pages = 10;
+        let run_id = app.run_crawl_blocking(cfg).expect("crawl");
+        assert_eq!(app.summary(run_id).expect("summary").total_pages, 4);
+
+        // 2. Sync run to cloud with max_batch_pages = 2 so batching across multiple requests is tested.
+        let transport = MockTransport::new(
+            2,
+            vec![
+                UrlCloudOverlay {
+                    url: home_url.clone(),
+                    gsc_clicks_28d: Some(820),
+                    gsc_impressions_28d: Some(14_000),
+                    avg_position: Some(3.2),
+                    cannibalizing_with: None,
+                    suggested_section_links: 4,
+                },
+                UrlCloudOverlay {
+                    url: about_url.clone(),
+                    gsc_clicks_28d: Some(95),
+                    gsc_impressions_28d: Some(3_100),
+                    avg_position: Some(9.5),
+                    cannibalizing_with: Some(home_url.clone()),
+                    suggested_section_links: 1,
+                },
+            ],
+            vec![CrawlSliceLease {
+                slice_id: "slice-42".into(),
+                crawl_id: "org-crawl-7".into(),
+                website_id: "site-9".into(),
+                seed_urls: vec![about_url.clone(), pricing_url.clone()],
+                max_rps: 100.0,
+                lease_expires_at_unix_ms: 1_900_000_000_000,
+            }],
+        );
+
+        let sync = app
+            .sync_run_to_cloud(run_id, "site-9", &transport)
+            .expect("sync");
+        assert_eq!(sync.remote_crawl_id, "remote-crawl-1");
+        assert_eq!(sync.pages_uploaded, 4);
+        assert_eq!(sync.batches_sent, 2);
+        assert_eq!(sync.overlays_applied, 2);
+
+        // Verify AppEvent::SyncCompleted was emitted.
+        let mut saw_sync_event = false;
+        while let Ok(ev) = events.try_recv() {
+            if let AppEvent::SyncCompleted {
+                run_id: ev_run,
+                pages_uploaded,
+                overlays_applied,
+                ..
+            } = ev
+            {
+                assert_eq!(ev_run, run_id);
+                assert_eq!(pages_uploaded, 4);
+                assert_eq!(overlays_applied, 2);
+                saw_sync_event = true;
+            }
+        }
+        assert!(saw_sync_event, "expected AppEvent::SyncCompleted");
+
+        // Verify base64 gzip raw HTML round-trips back to real HTML.
+        {
+            let st = transport.state.lock().expect("lock");
+            assert_eq!(st.opened.len(), 1);
+            assert_eq!(st.opened[0].1.source, LOCAL_CRAWLER_SOURCE);
+            assert_eq!(st.finished, vec![("site-9".into(), "remote-crawl-1".into())]);
+            let home_upload = st
+                .batches
+                .iter()
+                .flat_map(|(_, _, pages)| pages.iter())
+                .find(|p| p.url == home_url)
+                .expect("home uploaded");
+            let gz_b64 = home_upload
+                .raw_html_gzip_base64
+                .as_deref()
+                .expect("gzip b64");
+            let gz = BASE64_STANDARD.decode(gz_b64).expect("decode b64");
+            let mut html = String::new();
+            GzDecoder::new(gz.as_slice())
+                .read_to_string(&mut html)
+                .expect("gunzip");
+            assert!(html.contains("<title>Fixture Home</title>"));
+        }
+
+        // Verify overlays persisted and joined on query_rows + inspect_page.
+        let rows = app
+            .query_rows(
+                run_id,
+                &PageQuery {
+                    limit: 50,
+                    ..Default::default()
+                },
+            )
+            .expect("rows");
+        let about_row = rows
+            .rows
+            .iter()
+            .find(|r| r.url == about_url)
+            .expect("about row");
+        assert_eq!(
+            about_row.overlay.as_ref().and_then(|o| o.gsc_clicks_28d),
+            Some(95)
+        );
+        let about_detail = app
+            .inspect_page(about_row.id)
+            .expect("inspect")
+            .expect("exists");
+        assert_eq!(
+            about_detail
+                .overlay
+                .as_ref()
+                .and_then(|o| o.cannibalizing_with.as_deref()),
+            Some(home_url.as_str())
+        );
+
+        // 3. Execute org slice worker once: crawls ONLY /about and /pricing, NOT /unassigned-outlink.
+        let slice_res = app
+            .run_org_slice_once("acme", "mac-studio", &transport)
+            .expect("slice")
+            .expect("claimed");
+        assert_eq!(slice_res.slice_id, "slice-42");
+        assert_eq!(slice_res.crawl_id, "org-crawl-7");
+        assert_eq!(slice_res.pages_crawled, 2);
+        assert_eq!(slice_res.pages_failed, 0);
+        assert_eq!(slice_res.pages_uploaded, 2);
+
+        // Second call returns None once queue is empty.
+        let none_res = app
+            .run_org_slice_once("acme", "mac-studio", &transport)
+            .expect("second slice");
+        assert!(none_res.is_none());
+
+        let st = transport.state.lock().expect("lock");
+        let slice_urls: Vec<String> = st
+            .batches
+            .iter()
+            .filter(|(_, cid, _)| cid == "org-crawl-7")
+            .flat_map(|(_, _, pages)| pages.iter().map(|p| p.url.clone()))
+            .collect();
+        assert_eq!(slice_urls.len(), 2);
+        assert!(slice_urls.iter().all(|u| !u.ends_with("/unassigned-outlink")));
+        assert_eq!(st.completed_slices.len(), 1);
+        assert_eq!(st.completed_slices[0].0, "acme");
+        assert_eq!(st.completed_slices[0].1, "slice-42");
+        assert_eq!(st.completed_slices[0].2.node_id, "mac-studio");
+        assert_eq!(st.completed_slices[0].2.pages_crawled, 2);
+    }
+
+    fn spawn_local_mock_cloud() -> String {
+        let (addr_tx, addr_rx) = std_mpsc::channel();
+        thread::spawn(move || {
+            let rt = Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("cloud rt");
+            rt.block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+                let addr = listener.local_addr().expect("addr");
+                let _ = addr_tx.send(format!("http://{addr}"));
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 2048];
+                        let header_end;
+                        loop {
+                            let n = sock.read(&mut chunk).await.unwrap_or(0);
+                            if n == 0 {
+                                header_end = buf.len();
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = pos + 4;
+                                break;
+                            }
+                        }
+
+                        let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                        let mut lines = header_text.lines();
+                        let first = lines.next().unwrap_or("");
+                        let mut parts = first.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let path = parts.next().unwrap_or("");
+
+                        let mut content_length = 0usize;
+                        let mut auth = String::new();
+                        for line in lines {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_length = v.trim().parse().unwrap_or(0);
+                                } else if k.eq_ignore_ascii_case("authorization") {
+                                    auth = v.trim().to_owned();
+                                }
+                            }
+                        }
+
+                        let mut body_len = buf.len().saturating_sub(header_end);
+                        while body_len < content_length {
+                            let n = sock.read(&mut chunk).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            body_len += n;
+                        }
+
+                        if auth != "Bearer valid-token" {
+                            let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"error\":\"unauthenticated\"}";
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+
+                        let (status_line, resp_body) = match (method, path) {
+                            ("POST", "/api/v1/websites/site-77/archive/crawls") => (
+                                "201 Created",
+                                r#"{"data":{"crawl_id":"cloud-crawl-55","max_batch_pages":25}}"#,
+                            ),
+                            ("POST", "/api/v1/websites/site-77/archive/crawls/cloud-crawl-55/pages") => {
+                                ("200 OK", r#"{"accepted":12}"#)
+                            }
+                            ("POST", "/api/v1/websites/site-77/archive/crawls/cloud-crawl-55/finish") => {
+                                ("200 OK", r#"{"status":"completed"}"#)
+                            }
+                            ("GET", "/api/v1/websites/site-77/archive/crawl-overlay") => (
+                                "200 OK",
+                                r#"{"data":{"items":[{"url":"https://example-shop.test/","gsc_clicks_28d":1234,"gsc_impressions_28d":25000,"avg_position":2.8,"cannibalizing_with":null,"suggested_section_links":5}]}}"#,
+                            ),
+                            _ => ("404 Not Found", r#"{"error":"not_found"}"#),
+                        };
+
+                        let resp = format!(
+                            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+        });
+        addr_rx.recv().expect("cloud addr")
+    }
+
+    #[test]
+    fn default_db_path_resolves_xdg_home_and_relative_fallbacks() {
+        assert_eq!(
+            default_db_path_from(Some("/tmp/xdg-data"), Some("/home/tester")),
+            PathBuf::from("/tmp/xdg-data/anchorgenius-crawl/crawl.db")
+        );
+        assert_eq!(
+            default_db_path_from(Some("   "), Some("/home/tester")),
+            PathBuf::from("/home/tester/.local/share/anchorgenius-crawl/crawl.db")
+        );
+        assert_eq!(
+            default_db_path_from(None, Some("/home/tester")),
+            PathBuf::from("/home/tester/.local/share/anchorgenius-crawl/crawl.db")
+        );
+        assert_eq!(
+            default_db_path_from(None, None),
+            PathBuf::from("./crawl.db")
+        );
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = env::temp_dir().join(format!(
+            "ag-crawl-open-default-{}-{nanos}",
+            std::process::id()
+        ));
+        let nested_db = root.join("nested").join("anchorgenius-crawl").join("crawl.db");
+        let app = AppHandle::open_with_parents(nested_db.clone()).expect("open with parents");
+        assert!(nested_db.is_file());
+        assert!(app.list_runs().expect("runs").is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seed_demo_diff_runs_creates_expected_baseline_and_regression_deltas() {
+        let app = AppHandle::open_in_memory().expect("app");
+        let (run1, run2) = app.seed_demo_diff_runs().expect("seed diff runs");
+        assert_ne!(run1, run2);
+
+        let runs = app.list_runs().expect("list runs");
+        assert_eq!(runs.len(), 2);
+
+        let diff = app.diff_runs(run1, run2).expect("diff");
+        assert_eq!(
+            diff.added_urls,
+            vec!["https://example-shop.test/guides/carbon-plate-trainers-2026"]
+        );
+        assert_eq!(
+            diff.removed_urls,
+            vec!["https://example-shop.test/promo/winter-clearance"]
+        );
+        assert_eq!(diff.status_changes.len(), 1);
+        assert_eq!(
+            diff.status_changes[0].url,
+            "https://example-shop.test/guides/stability-shoes-2025"
+        );
+        assert_eq!(diff.status_changes[0].old_status, 200);
+        assert_eq!(diff.status_changes[0].new_status, 404);
+
+        assert_eq!(diff.title_changes.len(), 1);
+        assert_eq!(
+            diff.title_changes[0].url,
+            "https://example-shop.test/guides/running-shoes-flat-feet"
+        );
+        assert_eq!(
+            diff.title_changes[0].old_title.as_deref(),
+            Some("Best Running Shoes for Flat Feet (2026)")
+        );
+        assert_eq!(
+            diff.title_changes[0].new_title.as_deref(),
+            Some("Best Running Shoes for Flat Feet: 2026 Lab Tested")
+        );
+    }
+
+    #[test]
+    fn start_cloud_sync_and_command_dispatch_run_non_blocking_with_events_and_state() {
+        let base_url = spawn_local_mock_cloud();
+        let app = AppHandle::open_in_memory().expect("app");
+        let run_id = app.seed_demo_run().expect("seed");
+        let mut events = app.subscribe();
+
+        // Empty bearer token fails synchronously before spawning.
+        let blank_err = app
+            .start_cloud_sync(
+                run_id,
+                CloudSyncConfig {
+                    base_url: base_url.clone(),
+                    bearer_token: "  ".into(),
+                    website_id: "site-77".into(),
+                    org_slug: "acme-running".into(),
+                    plan_tier: "pro".into(),
+                },
+            )
+            .expect_err("blank token must fail");
+        assert!(matches!(blank_err, AppError::Sync(SyncError::NotAuthenticated)));
+
+        // Wrong token returns Ok(()) non-blockingly and emits AppEvent::Error.
+        app.start_cloud_sync(
+            run_id,
+            CloudSyncConfig {
+                base_url: base_url.clone(),
+                bearer_token: "wrong-token".into(),
+                website_id: "site-77".into(),
+                org_slug: "acme-running".into(),
+                plan_tier: "pro".into(),
+            },
+        )
+        .expect("spawned");
+
+        let err_event = events.blocking_recv().expect("error event");
+        assert!(matches!(err_event, AppEvent::Error { .. }));
+        assert_eq!(app.cloud_state(), CloudConnectionState::OfflineOss);
+
+        // Valid config dispatched through Command::SyncRunToCloud connects and emits SyncCompleted.
+        app.dispatch(Command::SyncRunToCloud {
+            run_id,
+            config: CloudSyncConfig {
+                base_url,
+                bearer_token: "valid-token".into(),
+                website_id: "site-77".into(),
+                org_slug: "acme-running".into(),
+                plan_tier: "agency".into(),
+            },
+        })
+        .expect("dispatch sync");
+
+        let ev = events.blocking_recv().expect("sync event");
+        match ev {
+            AppEvent::SyncCompleted {
+                run_id: ev_run,
+                website_id,
+                remote_crawl_id,
+                pages_uploaded,
+                overlays_applied,
+            } => {
+                assert_eq!(ev_run, run_id);
+                assert_eq!(website_id, "site-77");
+                assert_eq!(remote_crawl_id, "cloud-crawl-55");
+                assert_eq!(pages_uploaded, 12);
+                assert_eq!(overlays_applied, 1);
+            }
+            other => panic!("expected SyncCompleted, got {other:?}"),
+        }
+
+        // Cloud state is already Connected when SyncCompleted arrives, with no duplicate event.
+        assert_eq!(
+            app.cloud_state(),
+            CloudConnectionState::Connected {
+                org_slug: "acme-running".into(),
+                plan_tier: "agency".into(),
+            }
+        );
+        assert!(events.try_recv().is_err(), "SyncCompleted must only emit once");
+
+        // Verify reverse-synced overlay landed in SQLite.
+        let slice = app
+            .query_rows(
+                run_id,
+                &PageQuery {
+                    limit: 50,
+                    ..Default::default()
+                },
+            )
+            .expect("query");
+        let home = slice
+            .rows
+            .iter()
+            .find(|r| r.url == "https://example-shop.test/")
+            .expect("home row");
+        assert_eq!(
+            home.overlay.as_ref().and_then(|o| o.gsc_clicks_28d),
+            Some(1234)
+        );
+    }
+}
