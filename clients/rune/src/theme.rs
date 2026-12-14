@@ -212,8 +212,9 @@ impl ViewportLayout {
     }
 }
 
-/// Authentic Inkwake cel panel: crisp `2px` ink frame + `4px 4px 0` hard offset shadow.
-pub fn card_col(key: impl Into<String>, dark: bool, p: InkwakePalette) -> El {
+/// Tier 1 Hero Inkwake cel panel (`.panel`): crisp `2px` ink frame + `4px 4px 0` hard cel shadow.
+/// Reserved strictly for primary focal surfaces (Unified Verdict Sheet, Click Depth & Architecture, Page Hero).
+pub fn hero_card_col(key: impl Into<String>, dark: bool, p: InkwakePalette) -> El {
     col()
         .key(key.into())
         .min_w(0.0)
@@ -223,15 +224,17 @@ pub fn card_col(key: impl Into<String>, dark: bool, p: InkwakePalette) -> El {
         .box_shadow(hard_shadow(4.0, 4.0, ink_shadow_color(dark, p)))
 }
 
-/// Compact Inkwake KPI tile: `1.5px` crisp ink frame + `3px 3px 0` hard offset shadow.
-pub fn kpi_tile_col(key: impl Into<String>, dark: bool, p: InkwakePalette) -> El {
+/// Tier 2 Calm Inkwake supporting panel (`.panel-calm`): warm ivory surface, soft `1.2px` ink hairline, NO hard shadow.
+pub fn card_col(key: impl Into<String>, dark: bool, p: InkwakePalette) -> El {
     col()
         .key(key.into())
         .min_w(0.0)
-        .radius(11.0)
+        .radius(12.0)
         .fill(rgba(p.panel))
-        .border(1.5, rgba(p.line))
-        .box_shadow(hard_shadow(3.0, 3.0, ink_shadow_color(dark, p)))
+        .border(
+            1.2,
+            with_alpha(p.line, if dark { 0.34 } else { 0.20 }),
+        )
 }
 
 /// Official AnchorGenius emblem tile: cream square, ink outline, gold hard offset shadow.
@@ -255,7 +258,7 @@ pub fn glint_dot(p: InkwakePalette) -> El {
         .border(1.5, rgba(p.line))
 }
 
-/// Section card heading with signature Inkwake gold glint mark (overflow-safe).
+/// Tier 1 Hero heading with signature Inkwake gold glint dot (reserved for focal hero panels).
 pub fn section_heading(title: impl Into<String>, p: InkwakePalette) -> El {
     row()
         .gap(7.0)
@@ -272,6 +275,16 @@ pub fn section_heading(title: impl Into<String>, p: InkwakePalette) -> El {
                 .shrink()
                 .truncate(),
         )
+}
+
+/// Tier 2 Calm supporting card heading (no gold glint dot so hero accents stay special).
+pub fn calm_heading(title: impl Into<String>, p: InkwakePalette) -> El {
+    text(title.into())
+        .font(TY_CARD_TITLE)
+        .color(rgba(p.ink))
+        .grow(1.0)
+        .shrink()
+        .truncate()
 }
 
 /// Crisp GPU radial health score gauge (0..=100) with bold Inkwake ink rim & tabular numeral.
@@ -340,7 +353,9 @@ pub fn health_ring_gauge(score: u8, tone: VerdictTone, dark: bool, p: InkwakePal
         )
 }
 
-/// Tactile Inkwake button: primary gets `3px 3px 0 #E8B04B` gold hard shadow; secondary gets `2px 2px 0` ink shadow.
+/// Tactile Inkwake button:
+/// - `primary = true`: Hero CTA with bold fill + `3px 3px 0` gold/cyan hard shadow (use at most 1 per view!).
+/// - `primary = false`: Calm flat secondary button with soft `1px` border and zero hard shadow.
 pub fn action_button(key: &'static str, label: &str, primary: bool, p: InkwakePalette) -> El {
     let dark = is_dark_palette(p);
     let bg = if primary {
@@ -351,14 +366,10 @@ pub fn action_button(key: &'static str, label: &str, primary: bool, p: InkwakePa
     let fg = if primary {
         rgba(p.primary_fg)
     } else {
-        rgba(p.ink)
+        rgba(p.ink2)
     };
-    let shadow = if primary {
-        hard_shadow(3.0, 3.0, cta_shadow_color(dark, p))
-    } else {
-        hard_shadow(2.0, 2.0, ink_shadow_color(dark, p))
-    };
-    el().key(key)
+    let mut b = el()
+        .key(key)
         .role("button")
         .label(label)
         .focusable(true)
@@ -369,25 +380,73 @@ pub fn action_button(key: &'static str, label: &str, primary: bool, p: InkwakePa
         .center()
         .radius(8.0)
         .fill(bg)
-        .border(1.5, rgba(p.line))
-        .box_shadow(shadow)
+        .border(
+            if primary { 1.5 } else { 1.0 },
+            if primary {
+                rgba(p.line)
+            } else {
+                with_alpha(p.line, if dark { 0.34 } else { 0.22 })
+            },
+        )
         .hover_fill(if primary {
             bg.brightness(1.12)
         } else {
             rgba(p.sunk)
         })
-        .child(text(label).font(TY_LABEL).color(fg))
+        .child(text(label).font(TY_LABEL).color(fg));
+    if primary {
+        b = b.box_shadow(hard_shadow(3.0, 3.0, cta_shadow_color(dark, p)));
+    }
+    b
 }
 
-/// Tactile Inkwake pill / segmented tab: active state gets bold ink fill + gold hard offset shadow.
+/// Calm Tier 2 pill / segmented toggle (tinted active fill, soft border, NO hard shadow).
 pub fn pill(
     key: impl Into<String>,
     label: &str,
     active: bool,
-    _accent: Rgba8,
-    _accent_soft: Rgba8,
+    accent: Rgba8,
+    accent_soft: Rgba8,
     p: InkwakePalette,
 ) -> El {
+    let dark = is_dark_palette(p);
+    let k = key.into();
+    el().key(k)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .h(26.0)
+        .px(10.0)
+        .center()
+        .radius(999.0)
+        .fill(if active {
+            rgba(accent_soft)
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if active {
+                with_alpha(accent, if dark { 0.85 } else { 0.65 })
+            } else {
+                with_alpha(p.line, if dark { 0.26 } else { 0.16 })
+            },
+        )
+        .hover_fill(if active {
+            rgba(accent_soft)
+        } else {
+            rgba(p.sunk)
+        })
+        .child(
+            text(label)
+                .font(TY_LABEL)
+                .color(if active { rgba(p.ink) } else { rgba(p.muted) }),
+        )
+}
+
+/// Tier 1 Hero segmented tab pill (bold ink fill + `2px 2px 0` gold shadow, reserved for Page Detail primary tabs).
+pub fn hero_pill(key: impl Into<String>, label: &str, active: bool, p: InkwakePalette) -> El {
     let dark = is_dark_palette(p);
     let k = key.into();
     let mut b = el()
@@ -396,8 +455,8 @@ pub fn pill(
         .label(label)
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .h(27.0)
-        .px(11.0)
+        .h(28.0)
+        .px(12.0)
         .center()
         .radius(999.0)
         .fill(if active {
@@ -406,11 +465,11 @@ pub fn pill(
             rgba(p.panel)
         })
         .border(
-            1.5,
+            if active { 1.5 } else { 1.0 },
             if active {
                 rgba(p.line)
             } else {
-                with_alpha(p.line, if dark { 0.45 } else { 0.35 })
+                with_alpha(p.line, if dark { 0.34 } else { 0.22 })
             },
         )
         .hover_fill(if active {

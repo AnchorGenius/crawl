@@ -8,9 +8,8 @@ use rune::{Cursor, El, ScrollSpec, col, el, row, spacer, text};
 
 use crate::theme::{
     LayoutTier, TY_BODY, TY_CARD_TITLE, TY_EYEBROW, TY_HERO, TY_LABEL, TY_MONO, TY_MONO_SM,
-    TY_PAGE_TITLE, TY_SERP_TITLE, TY_URL_HERO, ViewportLayout, action_button, card_col,
-    cta_shadow_color, hard_shadow, ink_shadow_color, pill, rgba, screentone_shape, section_heading,
-    status_badge, with_alpha,
+    TY_PAGE_TITLE, TY_SERP_TITLE, TY_URL_HERO, ViewportLayout, action_button, calm_heading,
+    card_col, hero_card_col, hero_pill, rgba, screentone_shape, status_badge, with_alpha,
 };
 use crate::{DetailSectionTab, State, UnlockIntent};
 
@@ -499,7 +498,7 @@ fn detail_hero_card(
     } else {
         with_alpha(p.ink, 0.055)
     };
-    card_col("page-detail-hero", s.dark, p)
+    hero_card_col("page-detail-hero", s.dark, p)
         .w_full()
         .padding(vp.card_pad())
         .gap(8.0)
@@ -516,17 +515,10 @@ fn detail_section_tabs_bar(
     vp: ViewportLayout,
 ) -> El {
     let tab = |key: &'static str, lbl: String, target: DetailSectionTab| {
-        pill(
-            key,
-            &lbl,
-            s.detail_section == target,
-            p.sea,
-            p.sea_soft,
-            p,
-        )
-        .h(28.0)
-        .px(if vp.is_compact() { 9.0 } else { 12.0 })
-        .on_press(move |s: &mut State| s.detail_section = target)
+        hero_pill(key, &lbl, s.detail_section == target, p)
+            .h(28.0)
+            .px(if vp.is_compact() { 9.0 } else { 12.0 })
+            .on_press(move |s: &mut State| s.detail_section = target)
     };
 
     let mut bar = row()
@@ -679,8 +671,7 @@ fn detail_title_and_metadata_card(s: &State, detail: &PageInspectorData, p: Inkw
         .gap(3.0)
         .radius(9.0)
         .fill(rgba(p.sunk))
-        .border(1.5, rgba(p.line))
-        .box_shadow(hard_shadow(2.0, 2.0, ink_shadow_color(s.dark, p)))
+        .border(1.0, with_alpha(p.line, if s.dark { 0.24 } else { 0.14 }))
         .child(
             text("LIVE SEARCH SNIPPET PREVIEW")
                 .font(TY_EYEBROW)
@@ -746,7 +737,7 @@ fn detail_title_and_metadata_card(s: &State, detail: &PageInspectorData, p: Inkw
                 .w_full()
                 .center_y()
                 .justify_between()
-                .child(section_heading("Title, Snippet & Technical Metadata", p))
+                .child(calm_heading("Title, Snippet & Technical Metadata", p))
                 .child(
                     text(
                         detail
@@ -888,8 +879,7 @@ fn detail_content_analysis_card(
             .gap(3.0)
             .radius(9.0)
             .fill(rgba(p.sunk))
-            .border(1.5, rgba(p.line))
-            .box_shadow(hard_shadow(2.0, 2.0, ink_shadow_color(s.dark, p)))
+            .border(1.0, with_alpha(p.line, if s.dark { 0.22 } else { 0.14 }))
             .child(text(eyebrow).font(TY_EYEBROW).color(rgba(p.muted)))
             .child(text(big).font(TY_CARD_TITLE).color(tone).truncate())
             .child(text(sub).font(TY_MONO_SM).color(rgba(p.muted)).truncate())
@@ -924,7 +914,7 @@ fn detail_content_analysis_card(
                 .w_full()
                 .center_y()
                 .justify_between()
-                .child(section_heading("Content Analysis", p))
+                .child(calm_heading("Content Analysis", p))
                 .child(
                     el().px(8.0)
                         .py(2.5)
@@ -1140,7 +1130,7 @@ fn detail_bot_path_card(s: &State, p: InkwakePalette) -> El {
                 .w_full()
                 .center_y()
                 .justify_between()
-                .child(section_heading("Shortest Bot Crawl Path from D0", p))
+                .child(calm_heading("Shortest Bot Crawl Path from D0", p))
                 .child(
                     text(if is_orphan {
                         "Unlinked".to_owned()
@@ -1381,7 +1371,7 @@ fn detail_links_preview_card(
         .w_full()
         .padding(vp.card_pad())
         .gap(10.0)
-        .child(section_heading("Incoming & Outgoing Links", p))
+        .child(calm_heading("Incoming & Outgoing Links", p))
         .child(if vp.is_compact() {
             col()
                 .w_full()
@@ -1504,7 +1494,7 @@ fn detail_full_inlinks_view(s: &State, detail: &PageInspectorData, p: InkwakePal
                 .w_full()
                 .center_y()
                 .justify_between()
-                .child(section_heading(
+                .child(calm_heading(
                     format!("Incoming Internal Links ({})", detail.inlinks.len()),
                     p,
                 ))
@@ -1662,7 +1652,7 @@ fn detail_full_outlinks_view(s: &State, detail: &PageInspectorData, p: InkwakePa
                 .w_full()
                 .center_y()
                 .justify_between()
-                .child(section_heading(
+                .child(calm_heading(
                     format!("Outgoing Links ({})", detail.outlinks.len()),
                     p,
                 ))
@@ -1816,7 +1806,7 @@ fn detail_issues_card(s: &State, detail: &PageInspectorData, p: InkwakePalette) 
                 .w_full()
                 .center_y()
                 .justify_between()
-                .child(section_heading("Issues & Checks", p))
+                .child(calm_heading("Issues & Checks", p))
                 .child(
                     text(format!("{} found", detail.issues.len()))
                         .font(TY_MONO_SM)
@@ -1885,7 +1875,7 @@ fn detail_benchmark_card(s: &State, detail: &PageInspectorData, p: InkwakePalett
         .w_full()
         .padding(16.0)
         .gap(10.0)
-        .child(section_heading("Page vs Site Median", p))
+        .child(calm_heading("Page vs Site Median", p))
         .child(bench_bar(
             "RESPONSE TIME",
             format!("{page_ms}ms"),
@@ -1916,13 +1906,13 @@ fn detail_cloud_card(s: &State, detail: &PageInspectorData, p: InkwakePalette) -
             .w_full()
             .padding(16.0)
             .gap(10.0)
-            .box_shadow(hard_shadow(4.0, 4.0, cta_shadow_color(s.dark, p)))
+            .border(1.2, with_alpha(p.gold, if s.dark { 0.45 } else { 0.55 }))
             .child(
                 row()
                     .w_full()
                     .justify_between()
                     .center_y()
-                    .child(section_heading("Search Console & Layer 2", p))
+                    .child(calm_heading("Search Console & Layer 2", p))
                     .child(text("Synced").font(TY_MONO_SM).color(rgba(p.good))),
             )
             .child(
@@ -2002,19 +1992,13 @@ fn detail_cloud_card(s: &State, detail: &PageInspectorData, p: InkwakePalette) -
     }
 
     let connected = !matches!(s.app.cloud_state(), CloudConnectionState::OfflineOss);
-    let cloud_dot = if s.dark {
-        with_alpha(p.gold, 0.12)
-    } else {
-        with_alpha(p.ink, 0.07)
-    };
     card_col("detail-cloud-card", s.dark, p)
         .w_full()
         .padding(16.0)
         .gap(8.0)
-        .fill(rgba(p.gold_soft))
-        .box_shadow(hard_shadow(4.0, 4.0, cta_shadow_color(s.dark, p)))
-        .shape_with(move |size, _| screentone_shape(size, cloud_dot, 8.0, 1.0))
-        .child(section_heading("Search Console & Semantic Links", p))
+        .fill(with_alpha(p.gold, if s.dark { 0.10 } else { 0.14 }))
+        .border(1.0, with_alpha(p.gold, if s.dark { 0.36 } else { 0.45 }))
+        .child(calm_heading("Search Console & Semantic Links", p))
         .child(
             text(if connected {
                 "No GSC clicks recorded for this URL in the latest 28-day sync window."

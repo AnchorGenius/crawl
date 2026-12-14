@@ -10,8 +10,9 @@ use rune::{Cursor, El, ScrollSpec, canvas_with, col, el, row, spacer, text, text
 
 use crate::theme::{
     LayoutTier, TY_BRAND, TY_CARD_TITLE, TY_EYEBROW, TY_LABEL, TY_MONO, TY_MONO_SM, ViewportLayout,
-    action_button, brand_emblem_tile, card_col, hard_shadow, ink_shadow_color, pill, rgba,
-    screentone_shape, section_heading, status_badge, template_palette_rgba8, with_alpha,
+    action_button, brand_emblem_tile, calm_heading, card_col, hard_shadow, hero_card_col,
+    ink_shadow_color, pill, rgba, screentone_shape, section_heading, status_badge,
+    template_palette_rgba8, with_alpha,
 };
 use crate::{OpticalLens, OutlierTab, State};
 
@@ -260,8 +261,7 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                     .gap(6.0)
                     .radius(10.0)
                     .fill(rgba(p.panel))
-                    .border(1.5, rgba(p.line))
-                    .box_shadow(hard_shadow(3.0, 3.0, ink_shadow_color(s.dark, p)))
+                    .border(1.0, with_alpha(p.line, if s.dark { 0.30 } else { 0.20 }))
                     .hover_fill(rgba(p.sunk))
                     .on_press(move |s: &mut State| {
                         s.cold_start_mode = false;
@@ -673,7 +673,7 @@ fn depth_architecture_card(
         )
     };
 
-    let mut card = card_col("sounding-canvas-pane", s.dark, p)
+    let mut card = hero_card_col("sounding-canvas-pane", s.dark, p)
         .grow(1.32)
         .shrink()
         .min_w(0.0)
@@ -1467,7 +1467,7 @@ fn templates_breakdown_card(
                 .gap(6.0)
                 .center_y()
                 .justify_between()
-                .child(section_heading("Templates & Sections", p))
+                .child(calm_heading("Templates & Sections", p))
                 .child(text("Cutaway").font(TY_MONO_SM).color(rgba(p.muted))),
         )
         .child(
@@ -1501,7 +1501,7 @@ fn outliers_attention_card(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
         .center_y()
         .justify_between()
         .gap(6.0)
-        .child(section_heading("Attention & Outliers", p))
+        .child(calm_heading("Attention & Outliers", p))
         .child(
             row()
                 .gap(4.0)
@@ -1833,7 +1833,7 @@ fn speed_and_corridors_card(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
                 .gap(6.0)
                 .center_y()
                 .justify_between()
-                .child(section_heading("TTFB & Link Signals", p))
+                .child(calm_heading("TTFB & Link Signals", p))
                 .child(
                     text(format!(
                         "p50 {} · p95 {}ms",
