@@ -24,12 +24,12 @@ use std::thread;
 
 use crawl_app_api::{
     ActivityLevel, ActivityLog, AppEvent, AppHandle, BridgeSimulation, CloudSyncConfig, Command,
-    CrawlConfig, CrawlPreset, InkwakePalette, OpenHint, PageComparisonDelta, PageInspectorData,
-    PageQuery, PageSection, PageSlice, PaneSlot, PathHop, RunRecord, RunSilhouette, SortColumn,
-    SoundingReport, StatusFilter, VerifyReport, WorkspaceRoute, WorkspaceState,
-    classify_url_template, detect_chrome_binary, short_host_label,
+    CrawlConfig, CrawlPreset, InkwakePalette, OpenHint, PageComparisonDelta, PageHistoryReport,
+    PageInspectorData, PageQuery, PageSection, PageSlice, PaneSlot, PathHop, RunRecord,
+    RunSilhouette, SortColumn, SoundingReport, StatusFilter, VerifyReport, WorkspaceRoute,
+    WorkspaceState, classify_url_template, detect_chrome_binary, short_host_label,
 };
-use rune::{App, AppSpec, Cx, El, ScrollSpec, TextEdit, Tx, col, el, row};
+use rune::{App, AppSpec, Cx, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row};
 
 use crate::theme::{ViewportLayout, rgba, with_alpha};
 
@@ -37,6 +37,7 @@ use crate::theme::{ViewportLayout, rgba, with_alpha};
 pub struct CachedPageDetail {
     pub inspector: PageInspectorData,
     pub shortest_path: Vec<PathHop>,
+    pub history: PageHistoryReport,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -327,6 +328,56 @@ impl State {
     fn seeded_settings(dark: bool) -> Self {
         let mut s = Self::seeded_sounding(dark, false);
         s.settings_modal_open = true;
+        s
+    }
+
+    fn seeded_multi_run_history(dark: bool) -> Self {
+        let app = AppHandle::open_in_memory().expect("in-memory app");
+        let latest_run = app
+            .seed_multi_run_history_demo()
+            .expect("seed 5-run history demo");
+        let mut s = Self::new(app);
+        s.dark = dark;
+        s.cold_start_mode = false;
+        s.active_run_id = Some(latest_run);
+        s.url_input.replace_text("https://example-shop.test/");
+        s.record_activity(
+            ActivityLevel::Success,
+            format!("Loaded Run #{latest_run} (5 crawls tracked for example-shop.test)."),
+            None,
+        );
+        s.activity.mark_seen();
+        s.reload_runs_and_view();
+        s
+    }
+
+    fn seeded_page_history(dark: bool, section: PageSection) -> Self {
+        let mut s = Self::seeded_multi_run_history(dark);
+        if let Some(target) = s
+            .slice
+            .rows
+            .iter()
+            .find(|r| r.url.contains("/products/trail-runner-v4"))
+            .or_else(|| s.slice.rows.first())
+            .map(|r| r.id)
+        {
+            s.open_page_in_pane(PaneSlot::Primary, target, OpenHint::Auto);
+            s.set_page_section_in_pane(PaneSlot::Primary, section);
+        }
+        s
+    }
+
+    fn seeded_split_compare_runs(dark: bool) -> Self {
+        let mut s = Self::seeded_page_history(dark, PageSection::Overview);
+        let first_snap_pid = s
+            .workspace
+            .pane_route(PaneSlot::Primary)
+            .and_then(WorkspaceRoute::page_id)
+            .and_then(|pid| s.page_cache.get(&pid))
+            .and_then(|c| c.history.snapshots.first().map(|sn| sn.page_id));
+        if let Some(old_pid) = first_snap_pid {
+            s.open_page_in_pane(PaneSlot::Primary, old_pid, OpenHint::InSplit);
+        }
         s
     }
 
@@ -647,15 +698,28 @@ impl State {
         let Ok(Some(inspector)) = self.app.inspect_page(page_id) else {
             return false;
         };
-        let shortest_path = self
-            .active_run_id
-            .and_then(|rid| self.app.shortest_path(rid, page_id).ok())
+        let page_run_id = if inspector.run_id > 0 {
+            inspector.run_id
+        } else {
+            self.active_run_id.unwrap_or(0)
+        };
+        let shortest_path = if page_run_id > 0 {
+            self.app
+                .shortest_path(page_run_id, page_id)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let history = self
+            .app
+            .page_history(&inspector.row.url, page_run_id)
             .unwrap_or_default();
         self.page_cache.insert(
             page_id,
             CachedPageDetail {
                 inspector,
                 shortest_path,
+                history,
             },
         );
         true
@@ -665,15 +729,26 @@ impl State {
         let open_ids = self.workspace.open_page_ids();
         for pid in open_ids {
             if let Ok(Some(inspector)) = self.app.inspect_page(pid) {
-                let shortest_path = self
-                    .active_run_id
-                    .and_then(|rid| self.app.shortest_path(rid, pid).ok())
+                let page_run_id = if inspector.run_id > 0 {
+                    inspector.run_id
+                } else {
+                    self.active_run_id.unwrap_or(0)
+                };
+                let shortest_path = if page_run_id > 0 {
+                    self.app.shortest_path(page_run_id, pid).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let history = self
+                    .app
+                    .page_history(&inspector.row.url, page_run_id)
                     .unwrap_or_default();
                 self.page_cache.insert(
                     pid,
                     CachedPageDetail {
                         inspector,
                         shortest_path,
+                        history,
                     },
                 );
             }
@@ -684,13 +759,20 @@ impl State {
         if !self.ensure_page_loaded(page_id) {
             return None;
         }
-        let (url, status_code) = {
+        let (url, status_code, page_run_id) = {
             let cached = self.page_cache.get(&page_id)?;
-            (cached.inspector.row.url.clone(), cached.inspector.row.status_code)
+            (
+                cached.inspector.row.url.clone(),
+                cached.inspector.row.status_code,
+                cached.inspector.run_id,
+            )
         };
         let template_id = self.resolve_template_for_url(&url);
+        let run_tag = (Some(page_run_id) != self.active_run_id && page_run_id > 0)
+            .then_some(page_run_id);
         Some(WorkspaceRoute::Page {
             page_id,
+            run_id: run_tag,
             template_id,
             url,
             status_code,
@@ -799,6 +881,37 @@ impl State {
                 self.workspace.pane_route(pane).cloned()
         {
             self.sync_template_scope(&template_id);
+        }
+    }
+
+    fn sync_after_history_jump(&mut self, pane: PaneSlot) {
+        match self.workspace.pane_route(pane).cloned() {
+            Some(WorkspaceRoute::Page { page_id, .. }) => {
+                self.selected_page_id = Some(page_id);
+                self.ensure_page_loaded(page_id);
+            }
+            Some(WorkspaceRoute::Template { template_id }) => {
+                self.sync_template_scope(&template_id);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn go_back_in_pane(&mut self, pane: PaneSlot) -> bool {
+        if self.workspace.go_back(pane) {
+            self.sync_after_history_jump(pane);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn go_forward_in_pane(&mut self, pane: PaneSlot) -> bool {
+        if self.workspace.go_forward(pane) {
+            self.sync_after_history_jump(pane);
+            true
+        } else {
+            false
         }
     }
 
@@ -1608,6 +1721,27 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     root
 }
 
+fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.mods.alt && !ev.mods.ctrl && !ev.mods.logo && !ev.mods.cmd && !ev.mods.shift {
+        if s.cold_start_mode || s.config_modal_open || s.connect_modal_open || s.settings_modal_open {
+            return false;
+        }
+        let pane = s.workspace.focused_pane;
+        match ev.key {
+            Key::Left if s.go_back_in_pane(pane) => {
+                tx.instant();
+                return true;
+            }
+            Key::Right if s.go_forward_in_pane(pane) => {
+                tx.instant();
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn spec() -> AppSpec<State> {
     AppSpec {
         scenes: &[
@@ -1621,6 +1755,23 @@ fn spec() -> AppSpec<State> {
                 *s = st;
             }),
             ("page-detail-dark", |s| *s = State::seeded_page_detail(true, true)),
+            ("page-digest", |s| {
+                *s = State::seeded_page_history(false, PageSection::Overview)
+            }),
+            ("page-history", |s| {
+                *s = State::seeded_page_history(false, PageSection::History)
+            }),
+            ("page-history-dark", |s| {
+                *s = State::seeded_page_history(true, PageSection::History)
+            }),
+            ("split-compare-runs", |s| {
+                *s = State::seeded_split_compare_runs(false)
+            }),
+            ("multi-run-hub", |s| {
+                let mut st = State::seeded_multi_run_history(false);
+                st.cold_start_mode = true;
+                *s = st;
+            }),
             ("tabs-and-path", |s| *s = State::seeded_tabs_and_path(false)),
             ("split-master-detail", |s| {
                 *s = State::seeded_split_master_detail(false)
@@ -1645,6 +1796,7 @@ fn spec() -> AppSpec<State> {
             ("empty", |s| *s = State::empty()),
         ],
         poll: Some(poll),
+        on_key: Some(handle_key),
         fonts: theme::BRAND_FONTS,
         families: theme::BRAND_FAMILIES,
         ..AppSpec::new(
@@ -2138,5 +2290,147 @@ mod tests {
         assert!(detail_rt.find("page-detail-view").is_some());
         assert!(detail_rt.find("detail-serp-preview").is_some());
         assert!(detail_rt.find("detail-tab-inlinks").is_some());
+    }
+
+    #[test]
+    fn alt_arrow_and_toolbar_back_forward_replays_navigation_history() {
+        let mut rt = Runtime::new(
+            State::seeded_sounding(false, false),
+            view,
+            (1340.0, 840.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.on_key = Some(handle_key);
+        rt.frame(0.0);
+
+        // Start on Overview -> drill into a Template -> drill into a Page
+        let first_tpl = rt.state.sounding.templates[0].id.clone();
+        rt.state
+            .open_template_in_pane(PaneSlot::Primary, first_tpl.clone(), OpenHint::Auto);
+        let first_pid = rt.state.slice.rows[0].id;
+        rt.state
+            .open_page_in_pane(PaneSlot::Primary, first_pid, OpenHint::Auto);
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(
+            rt.state.workspace.pane_route(PaneSlot::Primary),
+            Some(WorkspaceRoute::Page { .. })
+        ));
+        assert!(rt.find("ws-nav-back").is_some());
+        assert!(rt.find("ws-nav-forward").is_some());
+
+        // Press Alt + Left -> jumps back to Template
+        let alt_mods = rune::Mods {
+            alt: true,
+            ..rune::Mods::default()
+        };
+        rt.key(KeyEvent {
+            key: Key::Left,
+            mods: alt_mods,
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(
+            rt.state.workspace.pane_route(PaneSlot::Primary),
+            Some(WorkspaceRoute::Template { template_id }) if template_id == &first_tpl
+        ));
+
+        // Press Alt + Left again -> jumps back to Overview
+        rt.key(KeyEvent {
+            key: Key::Left,
+            mods: alt_mods,
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(
+            rt.state.workspace.pane_route(PaneSlot::Primary),
+            Some(WorkspaceRoute::Overview)
+        ));
+
+        // Press Alt + Right -> jumps forward to Template
+        rt.key(KeyEvent {
+            key: Key::Right,
+            mods: alt_mods,
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(
+            rt.state.workspace.pane_route(PaneSlot::Primary),
+            Some(WorkspaceRoute::Template { .. })
+        ));
+
+        // Click toolbar forward button -> jumps forward back to Page
+        let (fx, fy) = rt.find("ws-nav-forward").expect("forward nav button");
+        rt.pointer_down(fx, fy);
+        rt.pointer_up(fx, fy);
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(
+            rt.state.workspace.pane_route(PaneSlot::Primary),
+            Some(WorkspaceRoute::Page { page_id, .. }) if *page_id == first_pid
+        ));
+    }
+
+    #[test]
+    fn multi_crawl_page_digest_history_timeline_and_split_run_compare_work_end_to_end() {
+        // 1. Multi-run Crawls Hub lists all 5 timestamped crawls
+        let mut hub_state = State::seeded_multi_run_history(false);
+        hub_state.cold_start_mode = true;
+        let mut hub = Runtime::new(
+            hub_state,
+            view,
+            (1340.0, 840.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        hub.frame(0.0);
+        assert_eq!(hub.state.silhouettes.len(), 5);
+        for sil in &hub.state.silhouettes {
+            assert!(sil.started_at_unix_ms > 0);
+            assert!(hub.find(&format!("silhouette-{}", sil.run_id)).is_some());
+        }
+
+        // 2. Page Digest view shows score/checklist/callouts + evolution preview
+        let mut rt = Runtime::new(
+            State::seeded_page_history(false, PageSection::Overview),
+            view,
+            (1440.0, 900.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        assert!(rt.find("page-detail-view").is_some());
+        assert!(rt.find("detail-contract-checklist").is_some());
+        assert!(rt.find("detail-digest-card").is_some());
+        assert!(rt.find("detail-evolution-preview").is_some());
+        assert!(rt.find("hero-evolution-pill").is_some());
+        assert!(rt.find("detail-tab-history").is_some());
+
+        // 3. Click History tab -> shows 4 GPU sparklines and 5 run timeline cards
+        let (hx, hy) = rt.find("detail-tab-history").expect("history tab");
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("detail-full-history-card").is_some());
+        assert!(rt.find("history-sparkline-grid").is_some());
+        assert!(rt.find("spark-ttfb").is_some());
+        assert!(rt.find("spark-words").is_some());
+        assert!(rt.find("spark-inlinks").is_some());
+        assert!(rt.find("spark-issues").is_some());
+        assert!(rt.find("hist-run-5").is_some());
+        assert!(rt.find("hist-run-1").is_some());
+
+        // 4. Click || Compare on Run #4 (visible right below Run #5) -> opens Split View Run #5 vs Run #4
+        let (cx, cy) = rt
+            .find("hist-compare-4")
+            .expect("compare run 4 button");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.workspace.is_split());
+        assert!(rt.find("split-view-container").is_some());
+        assert!(rt.find("page-comparison-delta").is_some());
     }
 }

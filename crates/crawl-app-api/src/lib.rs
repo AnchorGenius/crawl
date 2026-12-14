@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod digest;
 pub mod theme;
 pub mod workspace;
 
@@ -20,12 +21,14 @@ pub use crawl_engine::{
     CrawlConfig, CrawlPreset, IssueSeverity, PageIssue, detect_chrome_binary,
 };
 pub use crawl_store::{
-    AnomalyBucket, BridgeSimulation, CannibalizationArc, CrawlDiff, DEPTH_LABELS, DepthCell,
-    DepthFlowEdge, InlinkRef, LatencyHistogram, LinkCorridor, PageInspectorData, PageQuery,
-    PageRow, PageSlice, PathHop, ProofKind, RootCause, RunRecord, RunSilhouette, RunSummary,
-    SamplePageSummary, SemanticBridge, SortColumn, SoundingReport, StatusChange, StatusFilter,
-    TemplateColumn, TemplateContract, TitleChange, UrlOverlayRecord, VerdictSummary, VerdictTone,
-    VerifyReport, VerifyUrlOutcome, WordDepthBreakdown, classify_url_template, human_issue_label,
+    AnomalyBucket, BridgeSimulation, CannibalizationArc, ChangeDirection, CrawlDiff, DEPTH_LABELS,
+    DepthCell, DepthFlowEdge, InlinkRef, LatencyHistogram, LinkCorridor, PageChangeItem,
+    PageHistoryReport, PageInspectorData, PageQuery, PageRow, PageRunDelta, PageRunSnapshot,
+    PageSlice, PageTransitionEvent, PathHop, ProofKind, RootCause, RunRecord, RunSilhouette,
+    RunSummary, SamplePageSummary, SemanticBridge, SortColumn, SoundingReport, StatusChange,
+    StatusFilter, TemplateColumn, TemplateContract, TitleChange, UrlOverlayRecord, VerdictSummary,
+    VerdictTone, VerifyReport, VerifyUrlOutcome, WordDepthBreakdown, classify_url_template,
+    format_relative_unix_ms, format_unix_ms_short, human_issue_label,
 };
 pub use crawl_sync::{
     CloudConnectionState, CompleteSliceRequest, CrawlSliceLease, HttpSyncClient,
@@ -33,11 +36,12 @@ pub use crawl_sync::{
     SyncError, SyncTransport, UrlCloudOverlay, encode_gzip_base64,
 };
 pub use activity::{ActivityEntry, ActivityLevel, ActivityLog, MAX_ACTIVITY_ENTRIES};
+pub use digest::{CheckStatus, ContractCheck, PageCallout, PageDigest};
 pub use theme::{InkwakePalette, Rgba8};
 pub use workspace::{
-    MAX_WORKSPACE_TABS, OpenBehavior, OpenHint, PageComparisonDelta, PageSection, PaneSlot,
-    StructuralCrumb, WorkspaceRoute, WorkspaceState, WorkspaceTab, short_host_label,
-    short_url_path,
+    MAX_JUMP_HISTORY, MAX_WORKSPACE_TABS, OpenBehavior, OpenHint, PageComparisonDelta,
+    PageSection, PaneSlot, StructuralCrumb, WorkspaceRoute, WorkspaceState, WorkspaceTab,
+    short_host_label, short_url_path,
 };
 
 const SYNC_BATCH_MAX_PAGES: usize = 50;
@@ -772,6 +776,16 @@ impl AppHandle {
         Ok(store.inspect_page(page_id)?)
     }
 
+    /// Longitudinal evolution of a URL across all crawl runs stored locally.
+    pub fn page_history(
+        &self,
+        url: &str,
+        active_run_id: i64,
+    ) -> Result<PageHistoryReport, AppError> {
+        let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+        Ok(store.page_history(url, active_run_id)?)
+    }
+
     pub fn find_page_id_by_url(&self, run_id: i64, url: &str) -> Result<Option<i64>, AppError> {
         let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
         Ok(store.find_page_id_by_url(run_id, url)?)
@@ -1438,6 +1452,242 @@ impl AppHandle {
         }
         store.finish_run(compare_run_id, "completed")?;
         Ok((base_run_id, compare_run_id))
+    }
+
+    /// Seed 5 realistic historical crawls of `example-shop.test` across 5 days so every URL has
+    /// a rich longitudinal evolution timeline (Run #1 -> #5: TTFB, words, depth, issues, HTML hash).
+    pub fn seed_multi_run_history_demo(&self) -> Result<i64, AppError> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(1_765_618_000_000);
+        let day_ms = 86_400_000i64;
+        struct HistoryRunSpec {
+            age_ms: i64,
+            depth: u32,
+            ttfb: u64,
+            words: u32,
+            title: &'static str,
+            has_h1: bool,
+            has_meta: bool,
+            has_canon_bug: bool,
+            inlink_count: usize,
+            sha: &'static str,
+        }
+        let run_specs = [
+            HistoryRunSpec {
+                age_ms: 5 * day_ms,
+                depth: 3,
+                ttfb: 740,
+                words: 260,
+                title: "Trail Runner v4",
+                has_h1: false,
+                has_meta: false,
+                has_canon_bug: true,
+                inlink_count: 1,
+                sha: "a41f90c2b7e81d01c9f482a0e1d57b63",
+            },
+            HistoryRunSpec {
+                age_ms: 4 * day_ms,
+                depth: 3,
+                ttfb: 520,
+                words: 480,
+                title: "Trail Runner v4 Waterproof",
+                has_h1: false,
+                has_meta: true,
+                has_canon_bug: true,
+                inlink_count: 2,
+                sha: "b83e21d9c40a7f02e5a913c7d82b4e11",
+            },
+            HistoryRunSpec {
+                age_ms: 2 * day_ms,
+                depth: 3,
+                ttfb: 310,
+                words: 610,
+                title: "Trail Runner v4 Waterproof",
+                has_h1: true,
+                has_meta: true,
+                has_canon_bug: false,
+                inlink_count: 3,
+                sha: "c92d47e1a58b3c03f7b204d9e61a8f24",
+            },
+            HistoryRunSpec {
+                age_ms: day_ms,
+                depth: 2,
+                ttfb: 195,
+                words: 690,
+                title: "Trail Runner v4 Waterproof Shoe",
+                has_h1: true,
+                has_meta: true,
+                has_canon_bug: false,
+                inlink_count: 5,
+                sha: "d64a83f0b29c5e04a8c315e2f70b9c38",
+            },
+            HistoryRunSpec {
+                age_ms: 12 * 60_000,
+                depth: 2,
+                ttfb: 148,
+                words: 780,
+                title: "Trail Runner v4 Waterproof Shoe",
+                has_h1: true,
+                has_meta: true,
+                has_canon_bug: false,
+                inlink_count: 7,
+                sha: "e7b49c1a02f8d405b9d426f3a81c0d49",
+            },
+        ];
+
+        let mut latest_run_id = 0;
+        let mut store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+
+        for (idx, spec) in run_specs.into_iter().enumerate() {
+            let HistoryRunSpec {
+                age_ms,
+                depth,
+                ttfb,
+                words,
+                title,
+                has_h1,
+                has_meta,
+                has_canon_bug,
+                inlink_count,
+                sha,
+            } = spec;
+            let run_id = store.create_run("https://example-shop.test/")?;
+            let ts = now_ms - age_ms;
+            let mut target_issues = Vec::new();
+            if has_canon_bug {
+                target_issues.push(PageIssue {
+                    code: "canonical_mismatch".into(),
+                    severity: IssueSeverity::Critical,
+                    message: "Canonical points to staging.example-shop.test".into(),
+                });
+            }
+            if !has_h1 {
+                target_issues.push(PageIssue {
+                    code: "missing_h1".into(),
+                    severity: IssueSeverity::Warning,
+                    message: "Page has no H1 heading.".into(),
+                });
+            }
+            if !has_meta {
+                target_issues.push(PageIssue {
+                    code: "missing_meta_description".into(),
+                    severity: IssueSeverity::Warning,
+                    message: "Missing meta description.".into(),
+                });
+            }
+            if words < 300 {
+                target_issues.push(PageIssue {
+                    code: "thin_content".into(),
+                    severity: IssueSeverity::Warning,
+                    message: format!("Thin content ({words} words)."),
+                });
+            }
+
+            let mut target_page = demo_page(
+                "/products/trail-runner-v4",
+                200,
+                depth,
+                Some(title),
+                words,
+                8,
+                1,
+                0,
+                Vec::new(),
+                target_issues,
+            );
+            target_page.response_time_ms = ttfb;
+            target_page.raw_html_sha256 = Some(sha.to_owned());
+            target_page.canonical_url = Some(if has_canon_bug {
+                "https://staging.example-shop.test/products/trail-runner-v4".into()
+            } else {
+                "https://example-shop.test/products/trail-runner-v4".into()
+            });
+            target_page.fetched_at_unix_ms = ts;
+
+            let mut home = demo_page(
+                "/",
+                200,
+                0,
+                Some("Example Shop Running Gear"),
+                820,
+                12,
+                1,
+                0,
+                Vec::new(),
+                Vec::new(),
+            );
+            home.response_time_ms = 90 + (4 - idx as u64) * 15;
+            home.links.push(ExtractedLink {
+                target_url: "https://example-shop.test/guides/trail-guide-1".into(),
+                anchor_text: "Running Shoes Guide".into(),
+                rel: String::new(),
+                is_internal: true,
+                in_boilerplate_landmark: false,
+            });
+            if depth <= 2 {
+                home.links.push(ExtractedLink {
+                    target_url: "https://example-shop.test/products/trail-runner-v4".into(),
+                    anchor_text: "Featured Trail Runner v4".into(),
+                    rel: String::new(),
+                    is_internal: true,
+                    in_boilerplate_landmark: false,
+                });
+            }
+
+            let mut pages = vec![home, target_page];
+            for k in 0..inlink_count {
+                let mut g = demo_page(
+                    &format!("/guides/trail-guide-{}", k + 1),
+                    200,
+                    1,
+                    Some(&format!("Trail Guide #{}", k + 1)),
+                    1_250,
+                    10,
+                    2,
+                    0,
+                    Vec::new(),
+                    Vec::new(),
+                );
+                g.response_time_ms = 115 + k as u64 * 10;
+                g.links.push(ExtractedLink {
+                    target_url: "https://example-shop.test/products/trail-runner-v4".into(),
+                    anchor_text: format!("Trail Runner v4 review #{}", k + 1),
+                    rel: String::new(),
+                    is_internal: true,
+                    in_boilerplate_landmark: false,
+                });
+                pages.push(g);
+            }
+            if idx < 3 {
+                pages.push(demo_page(
+                    "/blog/old-broken-promo",
+                    404,
+                    2,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    Vec::new(),
+                    vec![PageIssue {
+                        code: "http_4xx".into(),
+                        severity: IssueSeverity::Critical,
+                        message: "HTTP 404 Not Found".into(),
+                    }],
+                ));
+            }
+
+            for p in &pages {
+                store.record_page(run_id, p)?;
+            }
+            store.finish_run(run_id, "completed")?;
+            store.set_run_timestamps(run_id, ts, Some(ts + 18_000))?;
+            latest_run_id = run_id;
+        }
+
+        Ok(latest_run_id)
     }
 }
 

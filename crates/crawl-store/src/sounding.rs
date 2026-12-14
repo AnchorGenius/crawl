@@ -242,14 +242,19 @@ pub struct SoundingReport {
     pub problem_pages: Vec<SamplePageSummary>,
 }
 
-/// Miniature cross-section shape for Cold-Start recent sites and Timeline ticks.
+/// Miniature cross-section shape for Crawls Hub cards and Timeline ticks.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunSilhouette {
     pub run_id: i64,
     pub start_url: String,
     pub status: String,
+    pub started_at_unix_ms: i64,
+    pub finished_at_unix_ms: Option<i64>,
     pub total_pages: usize,
     pub error_pages: usize,
+    pub avg_response_ms: u64,
+    pub pages_delta: Option<isize>,
+    pub errors_delta: Option<isize>,
     pub template_bars: Vec<(String, f32, bool)>,
 }
 
@@ -1827,7 +1832,8 @@ fn compose_verdict(
 
 pub fn build_run_silhouettes(conn: &Connection) -> Result<Vec<RunSilhouette>, StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT id, start_url, status, pages_crawled FROM crawl_runs ORDER BY id DESC LIMIT 12",
+        "SELECT id, start_url, status, started_at_unix_ms, finished_at_unix_ms
+         FROM crawl_runs ORDER BY id DESC LIMIT 12",
     )?;
     let runs = stmt
         .query_map([], |r| {
@@ -1835,25 +1841,35 @@ pub fn build_run_silhouettes(conn: &Connection) -> Result<Vec<RunSilhouette>, St
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)? as usize,
+                r.get::<_, i64>(3)?,
+                r.get::<_, Option<i64>>(4)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut out = Vec::with_capacity(runs.len());
-    for (run_id, start_url, status, _) in runs {
+    for (run_id, start_url, status, started_at_unix_ms, finished_at_unix_ms) in runs {
         let mut p_stmt = conn.prepare(
-            "SELECT url, status_code FROM pages WHERE run_id = ?1",
+            "SELECT url, status_code, response_time_ms FROM pages WHERE run_id = ?1",
         )?;
         let rows = p_stmt
             .query_map(params![run_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u16))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? as u16,
+                    r.get::<_, i64>(2)?.max(0) as u64,
+                ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let total = rows.len();
-        let error_pages = rows.iter().filter(|(_, s)| *s >= 400).count();
+        let error_pages = rows.iter().filter(|(_, s, _)| *s >= 400).count();
+        let avg_response_ms = if total > 0 {
+            rows.iter().map(|(_, _, ms)| *ms).sum::<u64>() / total as u64
+        } else {
+            0
+        };
         let mut counts: HashMap<String, (usize, bool)> = HashMap::new();
-        for (url, status_code) in &rows {
+        for (url, status_code, _) in &rows {
             let (raw, _, _) = classify_url_template(url);
             let k = if raw == "__ROOT_SINGLE__" { "CORE (/)".into() } else { raw };
             let e = counts.entry(k).or_insert((0, false));
@@ -1872,11 +1888,30 @@ pub fn build_run_silhouettes(conn: &Connection) -> Result<Vec<RunSilhouette>, St
             run_id,
             start_url,
             status,
+            started_at_unix_ms,
+            finished_at_unix_ms,
             total_pages: total,
             error_pages,
+            avg_response_ms,
+            pages_delta: None,
+            errors_delta: None,
             template_bars: bars,
         });
     }
+
+    // Populate run-to-run deltas against the previous crawl of the same start_url.
+    for i in 0..out.len() {
+        let cur_url = out[i].start_url.trim_end_matches('/').to_ascii_lowercase();
+        let prev_stats = out[(i + 1)..]
+            .iter()
+            .find(|r| r.start_url.trim_end_matches('/').to_ascii_lowercase() == cur_url)
+            .map(|r| (r.total_pages, r.error_pages));
+        if let Some((prev_pages, prev_errors)) = prev_stats {
+            out[i].pages_delta = Some(out[i].total_pages as isize - prev_pages as isize);
+            out[i].errors_delta = Some(out[i].error_pages as isize - prev_errors as isize);
+        }
+    }
+
     Ok(out)
 }
 

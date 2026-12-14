@@ -1,18 +1,30 @@
 use std::collections::HashSet;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crawl_app_api::{
-    CloudConnectionState, InkwakePalette, IssueSeverity, OpenHint, PageInspectorData, PageSection,
-    PaneSlot, PathHop, WorkspaceRoute, human_issue_label, short_url_path,
+    ChangeDirection, CheckStatus, CloudConnectionState, InkwakePalette, IssueSeverity, OpenHint,
+    PageChangeItem, PageDigest, PageHistoryReport, PageInspectorData, PageRunDelta,
+    PageRunSnapshot, PageSection, PaneSlot, PathHop, Rgba8, WorkspaceRoute,
+    format_relative_unix_ms, format_unix_ms_short, human_issue_label, short_url_path,
 };
-use rune::{Cursor, El, ScrollSpec, col, el, row, spacer, text};
+use rune::shape::{LineCap, Shape};
+use rune::{Color, Cursor, El, ScrollSpec, canvas_with, col, el, row, spacer, text};
 
 use crate::panels;
 use crate::theme::{
     LayoutTier, TY_BODY, TY_CARD_TITLE, TY_EYEBROW, TY_HERO, TY_LABEL, TY_MONO, TY_MONO_SM,
     TY_PAGE_TITLE, TY_SERP_TITLE, TY_URL_HERO, ViewportLayout, action_button, calm_heading,
-    card_col, hero_card_col, hero_pill, rgba, screentone_shape, status_badge, with_alpha,
+    card_col, health_ring_gauge, hero_card_col, hero_pill, rgba, screentone_shape, status_badge,
+    with_alpha,
 };
 use crate::{State, UnlockIntent};
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
 
 fn display_host_crumb(url: &str) -> String {
     let stripped = url
@@ -49,7 +61,46 @@ fn title_h1_alignment(title: Option<&str>, h1: Option<&str>) -> (&'static str, b
     }
 }
 
-/// Full-workspace (or split-pane) Page Detail View.
+fn check_colors(status: CheckStatus, p: InkwakePalette) -> (Color, Color, Color) {
+    match status {
+        CheckStatus::Pass => (rgba(p.good_soft), rgba(p.good), rgba(p.good)),
+        CheckStatus::Warn => (rgba(p.warn_soft), rgba(p.warn), rgba(p.warn)),
+        CheckStatus::Fail => (rgba(p.coral_soft), rgba(p.coral), rgba(p.coral)),
+    }
+}
+
+fn stability_colors(label: &str, p: InkwakePalette) -> (Color, Color) {
+    let lower = label.to_ascii_lowercase();
+    if lower.contains("improved") {
+        (rgba(p.good_soft), rgba(p.good))
+    } else if lower.contains("regressed") {
+        (rgba(p.coral_soft), rgba(p.coral))
+    } else if lower.contains("changed") {
+        (rgba(p.sea_soft), rgba(p.sea))
+    } else {
+        (rgba(p.sunk), rgba(p.muted))
+    }
+}
+
+fn comparison_target_snapshot(
+    history: &PageHistoryReport,
+    current_page_id: i64,
+) -> Option<&PageRunSnapshot> {
+    if history.snapshots.len() < 2 {
+        return None;
+    }
+    let idx = history
+        .snapshots
+        .iter()
+        .position(|s| s.page_id == current_page_id);
+    match idx {
+        Some(i) if i > 0 => history.snapshots.get(i - 1),
+        Some(_) => history.snapshots.last(),
+        None => history.snapshots.first(),
+    }
+}
+
+/// Full-workspace (or split-pane) Page Detail View with Operator Digest + Multi-Crawl Evolution.
 #[allow(clippy::too_many_arguments)]
 pub fn page_detail_view(
     s: &State,
@@ -82,10 +133,12 @@ pub fn page_detail_view(
 
     let detail = &cached.inspector;
     let hops = cached.shortest_path.as_slice();
+    let history = &cached.history;
+    let digest = PageDigest::compute(detail, hops, &s.sounding, Some(history));
 
     let nav_bar = detail_top_nav(s, route, detail, via_url, pane, p, vp);
-    let hero_card = detail_hero_card(s, detail, hops, p, vp);
-    let section_tabs = detail_section_tabs_bar(detail, section, pane, p, vp);
+    let hero_card = detail_hero_card(s, detail, hops, &digest, history, pane, p, vp);
+    let section_tabs = detail_section_tabs_bar(detail, history, section, pane, p, vp);
 
     if vp.is_stacked() {
         let mut flow = col()
@@ -101,8 +154,12 @@ pub fn page_detail_view(
         match section {
             PageSection::Overview => {
                 flow = flow
+                    .child(detail_digest_callouts_card(s, &digest, history, pane, p))
                     .child(detail_title_and_metadata_card(s, detail, p))
                     .child(detail_content_analysis_card(s, detail, p, vp));
+                if history.snapshots.len() >= 2 {
+                    flow = flow.child(detail_evolution_preview_card(s, detail, history, pane, p));
+                }
                 if vp.tier == LayoutTier::Medium {
                     flow = flow.child(
                         row()
@@ -135,6 +192,11 @@ pub fn page_detail_view(
             PageSection::Outlinks => {
                 flow = flow.child(detail_full_outlinks_view(s, detail, pane, p).min_h(360.0));
             }
+            PageSection::History => {
+                flow = flow.child(
+                    detail_full_history_view(s, detail, history, pane, p, vp).min_h(420.0),
+                );
+            }
         }
 
         return flow
@@ -153,10 +215,13 @@ pub fn page_detail_view(
             .grow(1.0)
             .min_h(0.0)
             .gap(vp.gap())
-            .child(detail_overview_left(s, detail, hops, pane, p, vp))
-            .child(detail_right_column(s, detail, pane, p, vp)),
+            .child(detail_overview_left(
+                s, detail, hops, &digest, history, pane, p, vp,
+            ))
+            .child(detail_right_column(s, detail, history, pane, p, vp)),
         PageSection::Inlinks => detail_full_inlinks_view(s, detail, pane, p),
         PageSection::Outlinks => detail_full_outlinks_view(s, detail, pane, p),
+        PageSection::History => detail_full_history_view(s, detail, history, pane, p, vp),
     };
 
     col()
@@ -164,7 +229,7 @@ pub fn page_detail_view(
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(12.0)
+        .gap(10.0)
         .child(nav_bar)
         .child(hero_card)
         .child(section_tabs)
@@ -230,10 +295,14 @@ fn detail_top_nav(
     panels::structural_path_bar(route, via_url, pane, p, vp, right)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn detail_hero_card(
     s: &State,
     detail: &PageInspectorData,
     hops: &[PathHop],
+    digest: &PageDigest,
+    history: &PageHistoryReport,
+    pane: PaneSlot,
     p: InkwakePalette,
     vp: ViewportLayout,
 ) -> El {
@@ -261,77 +330,154 @@ fn detail_hero_card(
         .filter(|t| !t.trim().is_empty())
         .unwrap_or("(Untitled page)");
     let read_mins = ((row_d.word_count as f32) / 220.0).ceil().max(1.0) as u32;
+    let now_ms = now_unix_ms();
 
-    let stat_block = |label: &'static str, value: String, sub: String, val_color| {
-        col()
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .gap(2.0)
-            .child(text(label).font(TY_EYEBROW).color(rgba(p.muted)))
-            .child(text(value).font(TY_CARD_TITLE).color(val_color).truncate())
-            .child(text(sub).font(TY_MONO_SM).color(rgba(p.muted)).truncate())
+    let run_stamp = if detail.fetched_at_unix_ms > 0 {
+        let short = format_unix_ms_short(detail.fetched_at_unix_ms);
+        let rel = format_relative_unix_ms(detail.fetched_at_unix_ms, now_ms);
+        if rel.is_empty() {
+            format!("Run #{} · {short}", detail.run_id)
+        } else {
+            format!("Run #{} · {short} ({rel})", detail.run_id)
+        }
+    } else if detail.run_id > 0 {
+        format!("Run #{}", detail.run_id)
+    } else {
+        String::new()
     };
 
-    let title_block = col()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(2.0)
+    let role_pill = el()
+        .px(7.5)
+        .py(2.0)
+        .radius(5.0)
+        .fill(rgba(p.sea_soft))
+        .border(1.0, with_alpha(p.sea, 0.42))
+        .child(
+            text(digest.role_label.clone())
+                .font(TY_MONO_SM)
+                .color(rgba(p.sea)),
+        );
+
+    let mut headline_row = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(status_badge(row_d.status_code, row_d.redirect_hops, p))
+        .child(role_pill)
         .child(
             text(page_title.to_owned())
                 .font(TY_PAGE_TITLE)
                 .color(rgba(p.ink))
-                .skew_xy(-0.055, 0.0)
+                .skew_xy(-0.045, 0.0)
+                .grow(1.0)
+                .shrink()
                 .truncate(),
-        )
-        .child(
-            el().w(140.0)
-                .h(4.0)
-                .radius(2.0)
-                .fill(if s.dark {
-                    rgba(p.sea)
-                } else {
-                    rgba(p.gold)
-                }),
         );
 
-    let mut identity = col()
+    if history.snapshots.len() >= 2 && vp.width >= 760.0 {
+        let (ebg, efg) = stability_colors(&history.stability_label, p);
+        let first_id = history.snapshots.first().map(|x| x.run_id).unwrap_or(1);
+        let last_id = history.snapshots.last().map(|x| x.run_id).unwrap_or(1);
+        let badge_txt = if history
+            .stability_label
+            .to_ascii_lowercase()
+            .contains("crawls")
+        {
+            format!(
+                "{} crawls (#{}..#{})",
+                history.snapshots.len(),
+                first_id,
+                last_id
+            )
+        } else if vp.width >= 1120.0 {
+            format!(
+                "{} crawls (#{}..#{}) · {}",
+                history.snapshots.len(),
+                first_id,
+                last_id,
+                history.stability_label
+            )
+        } else {
+            format!(
+                "{} crawls · {}",
+                history.snapshots.len(),
+                history.stability_label
+            )
+        };
+        headline_row = headline_row.child(
+            el().key("hero-evolution-pill")
+                .role("button")
+                .label("Open multi-crawl page history")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(8.5)
+                .py(3.0)
+                .radius(6.0)
+                .fill(ebg)
+                .border(1.0, efg)
+                .on_press(move |s: &mut State| {
+                    s.set_page_section_in_pane(pane, PageSection::History);
+                })
+                .child(text(badge_txt).font(TY_MONO_SM).color(efg)),
+        );
+    } else if detail.has_raw_snapshot && vp.width >= 820.0 {
+        headline_row = headline_row.child(
+            el().px(7.5)
+                .py(2.5)
+                .radius(6.0)
+                .fill(rgba(p.sunk))
+                .border(1.0, with_alpha(p.line_soft, 0.5))
+                .child(text("HTML Saved").font(TY_MONO_SM).color(rgba(p.muted))),
+        );
+    }
+
+    let mut url_row = row()
         .w_full()
-        .gap(5.0)
-        .child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .center_y()
-                .child(status_badge(row_d.status_code, row_d.redirect_hops, p))
-                .child(title_block)
-                .child(if detail.has_raw_snapshot && vp.width >= 680.0 {
-                    el().px(8.0)
-                        .py(3.0)
-                        .radius(6.0)
-                        .fill(rgba(p.sea_soft))
-                        .border(1.0, rgba(p.sea))
-                        .child(text("HTML Snapshot Saved").font(TY_MONO_SM).color(rgba(p.sea)))
-                } else {
-                    el().size(1.0, 1.0)
-                }),
-        )
+        .gap(10.0)
+        .center_y()
+        .justify_between()
         .child(
             text(row_d.url.clone())
                 .font(TY_URL_HERO)
                 .color(rgba(p.sea))
+                .grow(1.0)
+                .shrink()
                 .truncate(),
+        );
+    if !run_stamp.is_empty() && vp.width >= 620.0 {
+        url_row = url_row.child(text(run_stamp).font(TY_MONO_SM).color(rgba(p.muted)));
+    }
+
+    let mut identity_text = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(headline_row)
+        .child(url_row)
+        .child(
+            text(digest.executive_summary.clone())
+                .font(TY_BODY)
+                .color(rgba(p.ink2))
+                .w_full()
+                .wrap(),
         );
 
     if redirected {
-        identity = identity.child(
+        identity_text = identity_text.child(
             text(format!("Redirected final URL: {}", row_d.final_url))
                 .font(TY_MONO_SM)
                 .color(rgba(p.warn))
                 .truncate(),
         );
     }
+
+    let identity = row()
+        .w_full()
+        .gap(14.0)
+        .center_y()
+        .child(health_ring_gauge(digest.score, digest.tone, s.dark, p))
+        .child(identity_text);
 
     let site_avg_d = {
         let tot = s.sounding.verdict.total_pages.max(1) as f32;
@@ -341,6 +487,88 @@ fn detail_hero_card(
             .map(|t| t.avg_depth * t.total_pages as f32)
             .sum::<f32>()
             / tot
+    };
+
+    let prev: Option<&PageRunDelta> = history.active_vs_previous.as_ref();
+
+    let stat_block = |label: &'static str, value: String, sub: String, val_color, sub_color| {
+        col()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .gap(2.0)
+            .child(text(label).font(TY_EYEBROW).color(rgba(p.muted)))
+            .child(text(value).font(TY_CARD_TITLE).color(val_color).truncate())
+            .child(text(sub).font(TY_MONO_SM).color(sub_color).truncate())
+    };
+
+    let (depth_sub, depth_sub_c) = if let Some(d) = prev.filter(|d| d.depth_diff != 0) {
+        let prev_d = (row_d.depth as i32 - d.depth_diff).max(0);
+        (
+            format!("D{prev_d} -> D{} vs #{}", row_d.depth, d.previous_run_id),
+            if d.depth_diff < 0 {
+                rgba(p.good)
+            } else {
+                rgba(p.coral)
+            },
+        )
+    } else if is_unlinked {
+        ("Sitemap only".to_owned(), rgba(p.muted))
+    } else {
+        (format!("Site avg D{site_avg_d:.1}"), rgba(p.muted))
+    };
+
+    let (ttfb_sub, ttfb_sub_c) = if let Some(d) = prev.filter(|d| d.ttfb_diff_ms.abs() >= 20) {
+        (
+            format!("{:+}ms vs #{}", d.ttfb_diff_ms, d.previous_run_id),
+            if d.ttfb_diff_ms < 0 {
+                rgba(p.good)
+            } else {
+                rgba(p.coral)
+            },
+        )
+    } else if slow_ratio >= 2.0 {
+        (format!("{slow_ratio:.1}x slower than p50"), rgba(p.warn))
+    } else {
+        (format!("Site median {p50}ms"), rgba(p.muted))
+    };
+
+    let (content_sub, content_sub_c) = if let Some(d) = prev.filter(|d| d.word_diff.abs() >= 15) {
+        (
+            format!(
+                "{:+}w vs #{} · {} hdgs",
+                d.word_diff, d.previous_run_id, detail.heading_count
+            ),
+            if d.word_diff > 0 {
+                rgba(p.good)
+            } else {
+                rgba(p.warn)
+            },
+        )
+    } else {
+        (
+            format!("~{read_mins} min read · {} headings", detail.heading_count),
+            rgba(p.muted),
+        )
+    };
+
+    let (links_sub, links_sub_c) = if let Some(d) = prev.filter(|d| d.inlinks_diff != 0) {
+        (
+            format!("{:+} inlinks vs #{}", d.inlinks_diff, d.previous_run_id),
+            if d.inlinks_diff > 0 {
+                rgba(p.good)
+            } else {
+                rgba(p.warn)
+            },
+        )
+    } else {
+        (
+            format!(
+                "{} internal · {} ext",
+                row_d.internal_links_count, row_d.external_links_count
+            ),
+            rgba(p.muted),
+        )
     };
 
     let s_depth = stat_block(
@@ -355,45 +583,38 @@ fn detail_hero_card(
                 if row_d.depth == 1 { "" } else { "s" }
             )
         },
-        if is_unlinked {
-            "Sitemap only".to_owned()
-        } else {
-            format!("Site avg D{site_avg_d:.1}")
-        },
+        depth_sub,
         if is_unlinked || row_d.depth >= 4 {
             rgba(p.warn)
         } else {
             rgba(p.ink)
         },
+        depth_sub_c,
     );
     let s_ttfb = stat_block(
         "RESPONSE (TTFB)",
         format!("{}ms", row_d.response_time_ms),
-        if slow_ratio >= 2.0 {
-            format!("{slow_ratio:.1}x slower than p50")
-        } else {
-            format!("Site median {p50}ms")
-        },
+        ttfb_sub,
         ttfb_color,
+        ttfb_sub_c,
     );
     let s_content = stat_block(
         "CONTENT",
         format!("{} words", row_d.word_count),
-        format!("~{read_mins} min read · {} headings", detail.heading_count),
+        content_sub,
         if row_d.word_count < 300 && row_d.status_code < 400 {
             rgba(p.warn)
         } else {
             rgba(p.ink)
         },
+        content_sub_c,
     );
     let s_links = stat_block(
         "INCOMING / OUTGOING",
         format!("{} in · {} out", detail.inlinks.len(), detail.outlinks.len()),
-        format!(
-            "{} internal · {} ext",
-            row_d.internal_links_count, row_d.external_links_count
-        ),
+        links_sub,
         rgba(p.ink),
+        links_sub_c,
     );
     let s_imgs = stat_block(
         "IMAGES",
@@ -408,28 +629,33 @@ fn detail_hero_card(
         } else {
             rgba(p.good)
         },
+        if detail.images_missing_alt > 0 {
+            rgba(p.warn)
+        } else {
+            rgba(p.muted)
+        },
     );
 
     let stats_row = if vp.width >= 960.0 {
         row()
             .w_full()
-            .pt(6.0)
+            .pt(4.0)
             .gap(14.0)
             .center_y()
             .child(s_depth)
-            .child(el().w(1.0).h(32.0).fill(with_alpha(p.line_soft, 0.55)))
+            .child(el().w(1.0).h(30.0).fill(with_alpha(p.line_soft, 0.55)))
             .child(s_ttfb)
-            .child(el().w(1.0).h(32.0).fill(with_alpha(p.line_soft, 0.55)))
+            .child(el().w(1.0).h(30.0).fill(with_alpha(p.line_soft, 0.55)))
             .child(s_content)
-            .child(el().w(1.0).h(32.0).fill(with_alpha(p.line_soft, 0.55)))
+            .child(el().w(1.0).h(30.0).fill(with_alpha(p.line_soft, 0.55)))
             .child(s_links)
-            .child(el().w(1.0).h(32.0).fill(with_alpha(p.line_soft, 0.55)))
+            .child(el().w(1.0).h(30.0).fill(with_alpha(p.line_soft, 0.55)))
             .child(s_imgs)
     } else {
         col()
             .w_full()
             .pt(4.0)
-            .gap(10.0)
+            .gap(8.0)
             .child(
                 row()
                     .w_full()
@@ -441,10 +667,66 @@ fn detail_hero_card(
             .child(row().w_full().gap(12.0).child(s_links).child(s_imgs))
     };
 
-    let hero_dot = if s.dark {
-        with_alpha(p.sea, 0.09)
+    // 7-point Contract Checklist Strip (chunked responsively so pills never overflow)
+    let per_row = if vp.width >= 1080.0 {
+        7
+    } else if vp.width >= 660.0 {
+        4
     } else {
-        with_alpha(p.ink, 0.055)
+        2
+    };
+    let mut checklist_wrap = col()
+        .key("detail-contract-checklist")
+        .w_full()
+        .pt(2.0)
+        .gap(5.0);
+    for chunk in digest.checklist.chunks(per_row) {
+        let mut r = row().w_full().gap(6.0);
+        for chk in chunk {
+            let (bg, border_c, fg) = match chk.status {
+                CheckStatus::Pass => (
+                    rgba(p.sunk),
+                    with_alpha(p.line_soft, if s.dark { 0.40 } else { 0.55 }),
+                    rgba(p.ink2),
+                ),
+                CheckStatus::Warn => (rgba(p.warn_soft), with_alpha(p.warn, 0.65), rgba(p.warn)),
+                CheckStatus::Fail => (rgba(p.coral_soft), with_alpha(p.coral, 0.72), rgba(p.coral)),
+            };
+            let dot_c = match chk.status {
+                CheckStatus::Pass => rgba(p.good),
+                CheckStatus::Warn => rgba(p.warn),
+                CheckStatus::Fail => rgba(p.coral),
+            };
+            r = r.child(
+                row()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .px(7.0)
+                    .py(3.5)
+                    .gap(5.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(bg)
+                    .border(1.0, border_c)
+                    .child(el().size(6.5, 6.5).radius(4.0).fill(dot_c))
+                    .child(
+                        text(format!("{} · {}", chk.label, chk.value))
+                            .font(TY_MONO_SM)
+                            .color(fg)
+                            .grow(1.0)
+                            .shrink()
+                            .truncate(),
+                    ),
+            );
+        }
+        checklist_wrap = checklist_wrap.child(r);
+    }
+
+    let hero_dot = if s.dark {
+        with_alpha(p.sea, 0.08)
+    } else {
+        with_alpha(p.ink, 0.05)
     };
     hero_card_col("page-detail-hero", s.dark, p)
         .w_full()
@@ -452,12 +734,14 @@ fn detail_hero_card(
         .gap(8.0)
         .shape_with(move |size, _| screentone_shape(size, hero_dot, 9.0, 1.0))
         .child(identity)
-        .child(el().w_full().h(1.5).fill(with_alpha(p.line, 0.28)))
+        .child(el().w_full().h(1.2).fill(with_alpha(p.line, 0.22)))
         .child(stats_row)
+        .child(checklist_wrap)
 }
 
 fn detail_section_tabs_bar(
     detail: &PageInspectorData,
+    history: &PageHistoryReport,
     section: PageSection,
     pane: PaneSlot,
     p: InkwakePalette,
@@ -466,10 +750,11 @@ fn detail_section_tabs_bar(
     let tab = |key: &'static str, lbl: String, target: PageSection| {
         hero_pill(key, &lbl, section == target, p)
             .h(28.0)
-            .px(if vp.is_compact() { 9.0 } else { 12.0 })
+            .px(if vp.is_compact() { 8.0 } else { 11.0 })
             .on_press(move |s: &mut State| s.set_page_section_in_pane(pane, target))
     };
 
+    let run_count = history.snapshots.len().max(1);
     let mut bar = row()
         .key("detail-section-tabs")
         .w_full()
@@ -482,34 +767,39 @@ fn detail_section_tabs_bar(
                 .child(tab(
                     "detail-tab-overview",
                     if vp.is_compact() {
-                        "Audit & Content".to_owned()
+                        "Digest".to_owned()
                     } else {
-                        "Title, Content & SEO Audit".to_owned()
+                        "Digest & Audit".to_owned()
                     },
                     PageSection::Overview,
                 ))
                 .child(tab(
                     "detail-tab-inlinks",
                     if vp.is_compact() {
-                        format!("Inlinks ({})", detail.inlinks.len())
+                        format!("In ({})", detail.inlinks.len())
                     } else {
-                        format!("Incoming Links ({})", detail.inlinks.len())
+                        format!("Incoming ({})", detail.inlinks.len())
                     },
                     PageSection::Inlinks,
                 ))
                 .child(tab(
                     "detail-tab-outlinks",
                     if vp.is_compact() {
-                        format!("Outlinks ({})", detail.outlinks.len())
+                        format!("Out ({})", detail.outlinks.len())
                     } else {
-                        format!("Outgoing Links ({})", detail.outlinks.len())
+                        format!("Outgoing ({})", detail.outlinks.len())
                     },
                     PageSection::Outlinks,
+                ))
+                .child(tab(
+                    "detail-tab-history",
+                    format!("History ({run_count})"),
+                    PageSection::History,
                 )),
         );
-    if vp.width >= 900.0 {
+    if vp.width >= 960.0 {
         bar = bar.child(
-            text("Click any internal link or hop to walk the crawl graph")
+            text("Alt+Left / Alt+Right for history · click links to walk graph")
                 .font(TY_MONO_SM)
                 .color(rgba(p.muted)),
         );
@@ -517,10 +807,13 @@ fn detail_section_tabs_bar(
     bar
 }
 
+#[allow(clippy::too_many_arguments)]
 fn detail_overview_left(
     s: &State,
     detail: &PageInspectorData,
     hops: &[PathHop],
+    digest: &PageDigest,
+    history: &PageHistoryReport,
     pane: PaneSlot,
     p: InkwakePalette,
     vp: ViewportLayout,
@@ -530,7 +823,8 @@ fn detail_overview_left(
         .w_full()
         .pr(6.0)
         .pb(6.0)
-        .gap(14.0)
+        .gap(12.0)
+        .child(detail_digest_callouts_card(s, digest, history, pane, p))
         .child(detail_title_and_metadata_card(s, detail, p))
         .child(detail_content_analysis_card(s, detail, p, vp))
         .child(detail_bot_path_card(s, hops, pane, p));
@@ -550,17 +844,98 @@ fn detail_overview_left(
         .min_h(0.0)
 }
 
+/// Synthesized Operator Digest card: surfaces the 1-4 highest-signal non-obvious takeaways first.
+fn detail_digest_callouts_card(
+    s: &State,
+    digest: &PageDigest,
+    history: &PageHistoryReport,
+    pane: PaneSlot,
+    p: InkwakePalette,
+) -> El {
+    let mut rows = col().w_full().gap(6.0);
+    for (idx, callout) in digest.callouts.iter().enumerate() {
+        let (bg, accent, fg) = check_colors(callout.status, p);
+        rows = rows.child(
+            row()
+                .key(format!("digest-callout-{idx}"))
+                .w_full()
+                .px(10.0)
+                .py(7.0)
+                .gap(10.0)
+                .center_y()
+                .radius(7.0)
+                .fill(bg)
+                .border(1.0, with_alpha(p.line_soft, if s.dark { 0.30 } else { 0.35 }))
+                .child(el().w(3.0).h(18.0).radius(2.0).fill(accent))
+                .child(
+                    el().w(78.0)
+                        .py(2.0)
+                        .center()
+                        .radius(4.0)
+                        .fill(rgba(p.panel))
+                        .border(1.0, accent)
+                        .child(text(callout.tag.clone()).font(TY_EYEBROW).color(fg)),
+                )
+                .child(
+                    text(callout.message.clone())
+                        .font(TY_BODY)
+                        .color(rgba(p.ink))
+                        .grow(1.0)
+                        .shrink()
+                        .wrap(),
+                ),
+        );
+    }
+
+    let mut header = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .child(calm_heading("Operator Digest & Key Signals", p));
+    if history.snapshots.len() >= 2 {
+        header = header.child(
+            el().key("digest-open-history-link")
+                .role("button")
+                .label("Open page history")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut State| {
+                    s.set_page_section_in_pane(pane, PageSection::History);
+                })
+                .child(
+                    text(format!("{} crawls ->", history.snapshots.len()))
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.sea)),
+                ),
+        );
+    } else {
+        header = header.child(
+            text(format!("Score {}/100", digest.score))
+                .font(TY_MONO_SM)
+                .color(rgba(p.muted)),
+        );
+    }
+
+    card_col("detail-digest-card", s.dark, p)
+        .w_full()
+        .padding(14.0)
+        .gap(9.0)
+        .child(header)
+        .child(rows)
+}
+
+/// De-duplicated Search Snippet & Technical Metadata card (no 3x title/meta repetition).
 fn detail_title_and_metadata_card(s: &State, detail: &PageInspectorData, p: InkwakePalette) -> El {
     let title_str = detail.row.title.as_deref().unwrap_or("(Missing <title>)");
     let title_len = detail.row.title.as_deref().map(|t| t.chars().count()).unwrap_or(0);
     let (title_badge, title_bg, title_fg) = if title_len == 0 {
-        ("Missing".to_owned(), rgba(p.coral_soft), rgba(p.coral))
+        ("Title missing".to_owned(), rgba(p.coral_soft), rgba(p.coral))
     } else if title_len > 65 {
-        (format!("{title_len} chars · Long"), rgba(p.warn_soft), rgba(p.warn))
+        (format!("Title {title_len}c · Long"), rgba(p.warn_soft), rgba(p.warn))
     } else if title_len < 20 {
-        (format!("{title_len} chars · Short"), rgba(p.warn_soft), rgba(p.warn))
+        (format!("Title {title_len}c · Short"), rgba(p.warn_soft), rgba(p.warn))
     } else {
-        (format!("{title_len} chars · Optimal"), rgba(p.good_soft), rgba(p.good))
+        (format!("Title {title_len}c · OK"), rgba(p.good_soft), rgba(p.good))
     };
 
     let meta_str = detail
@@ -573,14 +948,24 @@ fn detail_title_and_metadata_card(s: &State, detail: &PageInspectorData, p: Inkw
         .map(|m| m.chars().count())
         .unwrap_or(0);
     let (meta_badge, meta_bg, meta_fg) = if meta_len == 0 {
-        ("Missing".to_owned(), rgba(p.warn_soft), rgba(p.warn))
+        ("Meta missing".to_owned(), rgba(p.warn_soft), rgba(p.warn))
     } else if meta_len > 165 {
-        (format!("{meta_len} chars · Long"), rgba(p.warn_soft), rgba(p.warn))
+        (format!("Meta {meta_len}c · Long"), rgba(p.warn_soft), rgba(p.warn))
     } else {
-        (format!("{meta_len} chars · Good"), rgba(p.good_soft), rgba(p.good))
+        (format!("Meta {meta_len}c · OK"), rgba(p.good_soft), rgba(p.good))
     };
 
-    let h1_str = detail.row.h1.as_deref().unwrap_or("(Missing <h1>)");
+    let h1_matches_title = detail
+        .row
+        .h1
+        .as_deref()
+        .zip(detail.row.title.as_deref())
+        .is_some_and(|(h, t)| h.trim().eq_ignore_ascii_case(t.trim()));
+    let h1_display = match detail.row.h1.as_deref() {
+        Some(_) if h1_matches_title => "Exact match with <title>".to_owned(),
+        Some(h) => h.to_owned(),
+        None => "(Missing <h1>)".to_owned(),
+    };
     let (h1_badge, h1_bg, h1_fg) = if detail.row.h1.is_some() {
         (
             format!("{} headings", detail.heading_count),
@@ -598,19 +983,19 @@ fn detail_title_and_metadata_card(s: &State, detail: &PageInspectorData, p: Inkw
     } else if canon_mismatch {
         ("Mismatch".to_owned(), rgba(p.coral_soft), rgba(p.coral))
     } else {
-        ("Self-referencing".to_owned(), rgba(p.good_soft), rgba(p.good))
+        ("Self".to_owned(), rgba(p.good_soft), rgba(p.good))
     };
 
     let robots_str = detail.robots_meta.as_deref().unwrap_or("index, follow (default)");
     let noindex = robots_str.to_ascii_lowercase().contains("noindex");
     let (rob_badge, rob_bg, rob_fg) = if noindex || detail.row.status_code >= 400 {
-        ("Non-indexable".to_owned(), rgba(p.coral_soft), rgba(p.coral))
+        ("Blocked".to_owned(), rgba(p.coral_soft), rgba(p.coral))
     } else {
         ("Indexable".to_owned(), rgba(p.good_soft), rgba(p.good))
     };
 
     let schema_str = if detail.json_ld_types.is_empty() {
-        "No JSON-LD structured data detected".to_owned()
+        "No JSON-LD structured data".to_owned()
     } else {
         detail.json_ld_types.join(", ")
     };
@@ -619,14 +1004,39 @@ fn detail_title_and_metadata_card(s: &State, detail: &PageInspectorData, p: Inkw
         .key("detail-serp-preview")
         .w_full()
         .padding(11.0)
-        .gap(3.0)
+        .gap(4.0)
         .radius(9.0)
         .fill(rgba(p.sunk))
         .border(1.0, with_alpha(p.line, if s.dark { 0.24 } else { 0.14 }))
         .child(
-            text("LIVE SEARCH SNIPPET PREVIEW")
-                .font(TY_EYEBROW)
-                .color(rgba(p.muted)),
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(8.0)
+                .child(
+                    text("SEARCH SNIPPET PREVIEW")
+                        .font(TY_EYEBROW)
+                        .color(rgba(p.muted)),
+                )
+                .child(
+                    row()
+                        .gap(5.0)
+                        .child(
+                            el().px(6.5)
+                                .py(1.5)
+                                .radius(4.0)
+                                .fill(title_bg)
+                                .child(text(title_badge).font(TY_MONO_SM).color(title_fg)),
+                        )
+                        .child(
+                            el().px(6.5)
+                                .py(1.5)
+                                .radius(4.0)
+                                .fill(meta_bg)
+                                .child(text(meta_badge).font(TY_MONO_SM).color(meta_fg)),
+                        ),
+                ),
         )
         .child(
             text(display_host_crumb(&detail.row.final_url))
@@ -658,17 +1068,17 @@ fn detail_title_and_metadata_card(s: &State, detail: &PageInspectorData, p: Inkw
                   mono: bool| {
         row()
             .w_full()
-            .py(4.5)
-            .gap(12.0)
+            .py(4.0)
+            .gap(10.0)
             .center_y()
-            .child(text(lbl).font(TY_EYEBROW).color(rgba(p.muted)).w(110.0))
+            .child(text(lbl).font(TY_EYEBROW).color(rgba(p.muted)).w(96.0))
             .child(
                 text(val)
                     .font(if mono { TY_MONO_SM } else { TY_BODY })
                     .color(rgba(p.ink))
                     .grow(1.0)
                     .shrink()
-                    .wrap(),
+                    .truncate(),
             )
             .child(
                 el().px(7.0)
@@ -688,7 +1098,7 @@ fn detail_title_and_metadata_card(s: &State, detail: &PageInspectorData, p: Inkw
                 .w_full()
                 .center_y()
                 .justify_between()
-                .child(calm_heading("Title, Snippet & Technical Metadata", p))
+                .child(calm_heading("Search Snippet & Technical Directives", p))
                 .child(
                     text(
                         detail
@@ -706,32 +1116,7 @@ fn detail_title_and_metadata_card(s: &State, detail: &PageInspectorData, p: Inkw
             col()
                 .w_full()
                 .gap(1.0)
-                .child(kv_row(
-                    "<TITLE>",
-                    title_str.to_owned(),
-                    title_badge,
-                    title_bg,
-                    title_fg,
-                    false,
-                ))
-                .child(el().w_full().h(1.0).fill(divider))
-                .child(kv_row(
-                    "META DESC",
-                    meta_str.to_owned(),
-                    meta_badge,
-                    meta_bg,
-                    meta_fg,
-                    false,
-                ))
-                .child(el().w_full().h(1.0).fill(divider))
-                .child(kv_row(
-                    "<H1>",
-                    h1_str.to_owned(),
-                    h1_badge,
-                    h1_bg,
-                    h1_fg,
-                    false,
-                ))
+                .child(kv_row("<H1>", h1_display, h1_badge, h1_bg, h1_fg, false))
                 .child(el().w_full().h(1.0).fill(divider))
                 .child(kv_row(
                     "<CANONICAL>",
@@ -819,7 +1204,8 @@ fn detail_content_analysis_card(
         (imgs_with_alt as f32 / imgs_total as f32) * 100.0
     };
 
-    let (align_txt, align_ok) = title_h1_alignment(detail.row.title.as_deref(), detail.row.h1.as_deref());
+    let (align_txt, align_ok) =
+        title_h1_alignment(detail.row.title.as_deref(), detail.row.h1.as_deref());
 
     let metric_tile = |eyebrow: &'static str, big: String, sub: String, tone| {
         col()
@@ -858,8 +1244,8 @@ fn detail_content_analysis_card(
 
     card_col("detail-content-analysis-card", s.dark, p)
         .w_full()
-        .padding(16.0)
-        .gap(12.0)
+        .padding(14.0)
+        .gap(10.0)
         .child(
             row()
                 .w_full()
@@ -949,7 +1335,11 @@ fn detail_content_analysis_card(
                             row()
                                 .w_full()
                                 .justify_between()
-                                .child(text("IMAGE ALT COVERAGE").font(TY_EYEBROW).color(rgba(p.muted)))
+                                .child(
+                                    text("IMAGE ALT COVERAGE")
+                                        .font(TY_EYEBROW)
+                                        .color(rgba(p.muted)),
+                                )
                                 .child(
                                     text(format!("{imgs_with_alt}/{imgs_total} ({alt_pct:.0}%)"))
                                         .font(TY_MONO_SM)
@@ -967,7 +1357,11 @@ fn detail_content_analysis_card(
                         .grow(1.0)
                         .shrink()
                         .gap(3.0)
-                        .child(text("TITLE / H1 ALIGNMENT").font(TY_EYEBROW).color(rgba(p.muted)))
+                        .child(
+                            text("TITLE / H1 ALIGNMENT")
+                                .font(TY_EYEBROW)
+                                .color(rgba(p.muted)),
+                        )
                         .child(
                             text(align_txt)
                                 .font(TY_MONO_SM)
@@ -1078,8 +1472,8 @@ fn detail_bot_path_card(
 
     card_col("detail-bot-path-card", s.dark, p)
         .w_full()
-        .padding(16.0)
-        .gap(10.0)
+        .padding(14.0)
+        .gap(9.0)
         .child(
             row()
                 .w_full()
@@ -1149,18 +1543,14 @@ fn detail_redirect_card(s: &State, detail: &PageInspectorData, p: InkwakePalette
 
     card_col("detail-redirect-card", s.dark, p)
         .w_full()
-        .padding(16.0)
+        .padding(14.0)
         .gap(8.0)
         .child(
             row()
                 .w_full()
                 .center_y()
                 .justify_between()
-                .child(
-                    text("Redirect Chain")
-                        .font(TY_CARD_TITLE)
-                        .color(rgba(p.ink)),
-                )
+                .child(calm_heading("Redirect Chain", p))
                 .child(
                     text(format!("{} hop(s)", detail.redirect_chain.len()))
                         .font(TY_MONO_SM)
@@ -1170,7 +1560,7 @@ fn detail_redirect_card(s: &State, detail: &PageInspectorData, p: InkwakePalette
         .child(hops_col)
 }
 
-/// Side-by-side summary of Incoming & Outgoing Links right inside Overview (with 1-click jump to full tabs).
+/// Side-by-side summary of Incoming & Outgoing Links right inside Overview.
 fn detail_links_preview_card(
     s: &State,
     detail: &PageInspectorData,
@@ -1353,6 +1743,877 @@ fn detail_links_preview_card(
         })
 }
 
+/// Reusable crisp GPU sparkline canvas with shaded area, ink-rimmed nodes, and active-run gold halo.
+fn sparkline_canvas(
+    values: Vec<f32>,
+    run_ids: Vec<i64>,
+    active_run_id: i64,
+    line_color: Rgba8,
+    dark: bool,
+    p: InkwakePalette,
+    height: f32,
+) -> El {
+    let area_fill = with_alpha(line_color, if dark { 0.22 } else { 0.14 });
+    let stroke_c = rgba(line_color);
+    let grid_c = with_alpha(p.line_soft, if dark { 0.24 } else { 0.34 });
+    let rim_c = rgba(p.line);
+    let gold_c = rgba(p.gold);
+
+    canvas_with(move |size, _| {
+        let mut shape = Shape::new();
+        let w = size[0];
+        let h = size[1];
+        if w <= 8.0 || h <= 8.0 || values.is_empty() {
+            return shape;
+        }
+
+        let pad_x = 8.0;
+        let pad_top = 7.0;
+        let pad_bot = 7.0;
+        let plot_w = (w - pad_x * 2.0).max(4.0);
+        let plot_h = (h - pad_top - pad_bot).max(4.0);
+        let bottom_y = h - pad_bot;
+
+        // Subtle baseline + midpoint guides
+        let mid_y = pad_top + plot_h * 0.5;
+        shape = shape.stroke_svg(
+            &format!("M {pad_x:.1} {mid_y:.1} L {:.1} {mid_y:.1}", w - pad_x),
+            1.0,
+            LineCap::Butt,
+            grid_c,
+        );
+        shape = shape.stroke_svg(
+            &format!(
+                "M {pad_x:.1} {bottom_y:.1} L {:.1} {bottom_y:.1}",
+                w - pad_x
+            ),
+            1.0,
+            LineCap::Butt,
+            grid_c,
+        );
+
+        let mut min_v = f32::INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        for &v in &values {
+            if v < min_v {
+                min_v = v;
+            }
+            if v > max_v {
+                max_v = v;
+            }
+        }
+        let span = max_v - min_v;
+
+        let n = values.len();
+        let mut pts = Vec::with_capacity(n);
+        for (i, &v) in values.iter().enumerate() {
+            let x = if n == 1 {
+                w * 0.5
+            } else {
+                pad_x + (i as f32 / (n - 1) as f32) * plot_w
+            };
+            let norm = if span.abs() < 0.001 {
+                0.5
+            } else {
+                (v - min_v) / span
+            };
+            let y = bottom_y - norm * plot_h;
+            pts.push((x, y));
+        }
+
+        if n >= 2 {
+            let mut area = format!("M {:.2} {:.2}", pts[0].0, bottom_y);
+            let mut line = String::new();
+            for (idx, &(x, y)) in pts.iter().enumerate() {
+                area.push_str(&format!(" L {x:.2} {y:.2}"));
+                if idx == 0 {
+                    line.push_str(&format!("M {x:.2} {y:.2}"));
+                } else {
+                    line.push_str(&format!(" L {x:.2} {y:.2}"));
+                }
+            }
+            area.push_str(&format!(" L {:.2} {:.2} Z", pts[n - 1].0, bottom_y));
+            shape = shape.fill_svg(&area, area_fill);
+            shape = shape.stroke_svg(&line, 2.2, LineCap::Round, stroke_c);
+        }
+
+        for (i, &(x, y)) in pts.iter().enumerate() {
+            let is_active = run_ids.get(i).copied() == Some(active_run_id);
+            if is_active {
+                shape = shape.rounded_rect([x - 5.2, y - 5.2, 10.4, 10.4], 5.2, gold_c);
+                shape = shape.rounded_rect([x - 3.6, y - 3.6, 7.2, 7.2], 3.6, rim_c);
+                shape = shape.rounded_rect([x - 2.3, y - 2.3, 4.6, 4.6], 2.3, stroke_c);
+            } else {
+                shape = shape.rounded_rect([x - 3.2, y - 3.2, 6.4, 6.4], 3.2, rim_c);
+                shape = shape.rounded_rect([x - 2.0, y - 2.0, 4.0, 4.0], 2.0, stroke_c);
+            }
+        }
+
+        shape
+    })
+    .w_full()
+    .h(height)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn history_sparkline_card(
+    key: &'static str,
+    eyebrow: &'static str,
+    headline: String,
+    delta_label: String,
+    delta_color: Color,
+    values: Vec<f32>,
+    run_ids: Vec<i64>,
+    active_run_id: i64,
+    line_color: Rgba8,
+    range_note: String,
+    dark: bool,
+    p: InkwakePalette,
+) -> El {
+    let first_id = run_ids.first().copied().unwrap_or(1);
+    let last_id = run_ids.last().copied().unwrap_or(first_id);
+    col()
+        .key(key)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .padding(11.0)
+        .gap(5.0)
+        .radius(10.0)
+        .fill(rgba(p.sunk))
+        .border(1.0, with_alpha(p.line, if dark { 0.24 } else { 0.16 }))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(6.0)
+                .child(text(eyebrow).font(TY_EYEBROW).color(rgba(p.muted)))
+                .child(
+                    text(delta_label)
+                        .font(TY_MONO_SM)
+                        .color(delta_color)
+                        .truncate(),
+                ),
+        )
+        .child(
+            text(headline)
+                .font(TY_CARD_TITLE)
+                .color(rgba(p.ink))
+                .truncate(),
+        )
+        .child(sparkline_canvas(
+            values,
+            run_ids,
+            active_run_id,
+            line_color,
+            dark,
+            p,
+            46.0,
+        ))
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .child(
+                    text(format!("Run #{first_id}"))
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.muted)),
+                )
+                .child(text(range_note).font(TY_MONO_SM).color(rgba(p.muted)))
+                .child(
+                    text(format!("Run #{last_id}"))
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.muted)),
+                ),
+        )
+}
+
+fn change_item_chip(item: &PageChangeItem, p: InkwakePalette) -> El {
+    let (bg, border_c, fg) = match item.direction {
+        ChangeDirection::Improved => (rgba(p.good_soft), with_alpha(p.good, 0.55), rgba(p.good)),
+        ChangeDirection::Regressed => (rgba(p.coral_soft), with_alpha(p.coral, 0.65), rgba(p.coral)),
+        ChangeDirection::Neutral => (rgba(p.sunk), with_alpha(p.line_soft, 0.55), rgba(p.ink2)),
+    };
+    let dot_c = match item.direction {
+        ChangeDirection::Improved => rgba(p.good),
+        ChangeDirection::Regressed => rgba(p.coral),
+        ChangeDirection::Neutral => rgba(p.sea),
+    };
+    row()
+        .px(7.5)
+        .py(3.0)
+        .gap(5.0)
+        .center_y()
+        .radius(5.0)
+        .fill(bg)
+        .border(1.0, border_c)
+        .child(el().size(5.5, 5.5).radius(3.0).fill(dot_c))
+        .child(
+            text(format!("{}: {}", item.field, item.summary))
+                .font(TY_MONO_SM)
+                .color(fg)
+                .truncate(),
+        )
+}
+
+/// Compact multi-crawl evolution preview in the Right Rail of Digest & Audit.
+fn detail_evolution_preview_card(
+    s: &State,
+    detail: &PageInspectorData,
+    history: &PageHistoryReport,
+    pane: PaneSlot,
+    p: InkwakePalette,
+) -> El {
+    let (sbg, sfg) = stability_colors(&history.stability_label, p);
+    let run_ids: Vec<i64> = history.snapshots.iter().map(|x| x.run_id).collect();
+    let ttfb_vals: Vec<f32> = history
+        .snapshots
+        .iter()
+        .map(|x| x.response_time_ms as f32)
+        .collect();
+    let first_ttfb = history
+        .snapshots
+        .first()
+        .map(|x| x.response_time_ms)
+        .unwrap_or(0);
+    let last_ttfb = history
+        .snapshots
+        .last()
+        .map(|x| x.response_time_ms)
+        .unwrap_or(0);
+    let ttfb_net = last_ttfb as i64 - first_ttfb as i64;
+    let spark_color = if ttfb_net <= -30 {
+        p.good
+    } else if ttfb_net >= 60 {
+        p.coral
+    } else {
+        p.sea
+    };
+
+    let active_transition = history
+        .transition_for_run(detail.run_id)
+        .or_else(|| history.transitions.last());
+
+    let mut changes_col = col().w_full().gap(4.0);
+    if let Some(tr) = active_transition {
+        if tr.changes.is_empty() {
+            changes_col = changes_col.child(
+                text(format!(
+                    "No measurable changes between Run #{} and Run #{}.",
+                    tr.from_run_id, tr.to_run_id
+                ))
+                .font(TY_MONO_SM)
+                .color(rgba(p.muted)),
+            );
+        } else {
+            changes_col = changes_col.child(
+                text(format!("RUN #{} -> RUN #{}", tr.from_run_id, tr.to_run_id))
+                    .font(TY_EYEBROW)
+                    .color(rgba(p.muted)),
+            );
+            for item in tr.changes.iter().take(3) {
+                changes_col = changes_col.child(change_item_chip(item, p).w_full());
+            }
+        }
+    }
+
+    let mut actions = row().w_full().gap(6.0).child(
+        action_button(
+            "detail-evolution-open-history",
+            &format!("Timeline ({}) ->", history.snapshots.len()),
+            false,
+            p,
+        )
+        .h(26.0)
+        .grow(1.0)
+        .on_press(move |s: &mut State| {
+            s.set_page_section_in_pane(pane, PageSection::History);
+        }),
+    );
+
+    if let Some(target) = comparison_target_snapshot(history, detail.row.id) {
+        let target_pid = target.page_id;
+        actions = actions.child(
+            action_button(
+                "detail-evolution-compare-btn",
+                &format!("|| vs #{}", target.run_id),
+                false,
+                p,
+            )
+            .h(26.0)
+            .px(9.0)
+            .on_press(move |s: &mut State| {
+                s.open_page_in_pane(pane, target_pid, OpenHint::InSplit);
+            }),
+        );
+    }
+
+    card_col("detail-evolution-preview", s.dark, p)
+        .w_full()
+        .padding(14.0)
+        .gap(9.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(6.0)
+                .child(calm_heading("Page Evolution", p))
+                .child(
+                    el().px(7.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(sbg)
+                        .child(
+                            text(history.stability_label.clone())
+                                .font(TY_MONO_SM)
+                                .color(sfg),
+                        ),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .padding(8.0)
+                .gap(4.0)
+                .radius(8.0)
+                .fill(rgba(p.sunk))
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .child(text("TTFB TREND").font(TY_EYEBROW).color(rgba(p.muted)))
+                        .child(
+                            text(format!("{first_ttfb}ms -> {last_ttfb}ms ({ttfb_net:+}ms)"))
+                                .font(TY_MONO_SM)
+                                .color(if ttfb_net <= -30 {
+                                    rgba(p.good)
+                                } else if ttfb_net >= 60 {
+                                    rgba(p.coral)
+                                } else {
+                                    rgba(p.ink2)
+                                }),
+                        ),
+                )
+                .child(sparkline_canvas(
+                    ttfb_vals,
+                    run_ids,
+                    detail.run_id,
+                    spark_color,
+                    s.dark,
+                    p,
+                    36.0,
+                )),
+        )
+        .child(changes_col)
+        .child(actions)
+}
+
+/// Full-width dedicated Multi-Crawl Page History & Evolution tab (`PageSection::History`).
+fn detail_full_history_view(
+    s: &State,
+    detail: &PageInspectorData,
+    history: &PageHistoryReport,
+    pane: PaneSlot,
+    p: InkwakePalette,
+    vp: ViewportLayout,
+) -> El {
+    let now_ms = now_unix_ms();
+    let snaps = &history.snapshots;
+    let (stab_bg, stab_fg) = stability_colors(&history.stability_label, p);
+
+    let mut header_right = row()
+        .gap(8.0)
+        .center_y()
+        .child(
+            el().px(8.0)
+                .py(2.5)
+                .radius(5.0)
+                .fill(stab_bg)
+                .child(
+                    text(history.stability_label.clone())
+                        .font(TY_MONO_SM)
+                        .color(stab_fg),
+                ),
+        );
+
+    if let Some(earliest) = snaps.first().filter(|x| x.page_id != detail.row.id) {
+        let baseline_pid = earliest.page_id;
+        header_right = header_right.child(
+            action_button(
+                "history-compare-baseline",
+                &format!("|| Compare vs Run #{}", earliest.run_id),
+                false,
+                p,
+            )
+            .h(26.0)
+            .px(9.0)
+            .on_press(move |s: &mut State| {
+                s.open_page_in_pane(pane, baseline_pid, OpenHint::InSplit);
+            }),
+        );
+    }
+
+    let mut content = col().w_full().gap(12.0);
+
+    if snaps.is_empty() {
+        content = content.child(
+            el().w_full()
+                .padding(18.0)
+                .radius(8.0)
+                .fill(rgba(p.sunk))
+                .child(
+                    text("No crawl history found for this URL yet.")
+                        .font(TY_LABEL)
+                        .color(rgba(p.muted)),
+                ),
+        );
+    } else {
+        // 4 GPU Trend Sparkline Cards
+        let run_ids: Vec<i64> = snaps.iter().map(|x| x.run_id).collect();
+        let first = &snaps[0];
+        let last = &snaps[snaps.len() - 1];
+
+        let ttfb_vals: Vec<f32> = snaps.iter().map(|x| x.response_time_ms as f32).collect();
+        let ttfb_net = last.response_time_ms as i64 - first.response_time_ms as i64;
+        let (ttfb_delta, ttfb_dc, ttfb_line) = if snaps.len() < 2 {
+            ("Baseline".to_owned(), rgba(p.muted), p.sea)
+        } else if ttfb_net <= -30 {
+            (format!("{ttfb_net:+}ms faster"), rgba(p.good), p.good)
+        } else if ttfb_net >= 50 {
+            (format!("{ttfb_net:+}ms slower"), rgba(p.coral), p.coral)
+        } else {
+            (format!("{ttfb_net:+}ms"), rgba(p.muted), p.sea)
+        };
+        let ttfb_min = snaps.iter().map(|x| x.response_time_ms).min().unwrap_or(0);
+        let ttfb_max = snaps.iter().map(|x| x.response_time_ms).max().unwrap_or(0);
+
+        let word_vals: Vec<f32> = snaps.iter().map(|x| x.word_count as f32).collect();
+        let word_net = i64::from(last.word_count) - i64::from(first.word_count);
+        let (word_delta, word_dc, word_line) = if snaps.len() < 2 {
+            ("Baseline".to_owned(), rgba(p.muted), p.sea)
+        } else if word_net >= 25 {
+            (format!("{word_net:+}w"), rgba(p.good), p.sea)
+        } else if word_net <= -25 {
+            (format!("{word_net:+}w"), rgba(p.warn), p.warn)
+        } else {
+            ("Steady".to_owned(), rgba(p.muted), p.sea)
+        };
+        let word_min = snaps.iter().map(|x| x.word_count).min().unwrap_or(0);
+        let word_max = snaps.iter().map(|x| x.word_count).max().unwrap_or(0);
+
+        let inlink_vals: Vec<f32> = snaps.iter().map(|x| x.inlinks_count as f32).collect();
+        let inlink_net = last.inlinks_count as isize - first.inlinks_count as isize;
+        let depth_note = if last.depth != first.depth {
+            format!(" · D{}->D{}", first.depth, last.depth)
+        } else {
+            String::new()
+        };
+        let (in_delta, in_dc, in_line) = if snaps.len() < 2 {
+            (format!("D{}", last.depth), rgba(p.muted), p.sea)
+        } else if inlink_net > 0 || last.depth < first.depth {
+            (format!("{inlink_net:+} in{depth_note}"), rgba(p.good), p.good)
+        } else if inlink_net < 0 || last.depth > first.depth {
+            (format!("{inlink_net:+} in{depth_note}"), rgba(p.coral), p.coral)
+        } else {
+            (format!("D{} steady", last.depth), rgba(p.muted), p.sea)
+        };
+
+        let issue_vals: Vec<f32> = snaps.iter().map(|x| x.issues_count as f32).collect();
+        let issue_net = last.issues_count as isize - first.issues_count as isize;
+        let (iss_delta, iss_dc, iss_line) = if snaps.len() < 2 {
+            ("Baseline".to_owned(), rgba(p.muted), p.warn)
+        } else if issue_net < 0 {
+            (format!("{} fixed", -issue_net), rgba(p.good), p.good)
+        } else if issue_net > 0 {
+            (format!("+{issue_net} new"), rgba(p.coral), p.coral)
+        } else if last.issues_count == 0 {
+            ("0 faults".to_owned(), rgba(p.good), p.good)
+        } else {
+            ("Unchanged".to_owned(), rgba(p.muted), p.warn)
+        };
+
+        let c_ttfb = history_sparkline_card(
+            "spark-ttfb",
+            "RESPONSE (TTFB)",
+            format!("{}ms", last.response_time_ms),
+            ttfb_delta,
+            ttfb_dc,
+            ttfb_vals,
+            run_ids.clone(),
+            detail.run_id,
+            ttfb_line,
+            format!("{ttfb_min}..{ttfb_max}ms"),
+            s.dark,
+            p,
+        );
+        let c_words = history_sparkline_card(
+            "spark-words",
+            "WORD COUNT",
+            format!("{} words", last.word_count),
+            word_delta,
+            word_dc,
+            word_vals,
+            run_ids.clone(),
+            detail.run_id,
+            word_line,
+            format!("{word_min}..{word_max}w"),
+            s.dark,
+            p,
+        );
+        let c_inlinks = history_sparkline_card(
+            "spark-inlinks",
+            "INLINKS & DEPTH",
+            format!("{} in · D{}", last.inlinks_count, last.depth),
+            in_delta,
+            in_dc,
+            inlink_vals,
+            run_ids.clone(),
+            detail.run_id,
+            in_line,
+            format!("{} out", last.internal_links_count),
+            s.dark,
+            p,
+        );
+        let c_issues = history_sparkline_card(
+            "spark-issues",
+            "ISSUES",
+            format!("{} open", last.issues_count),
+            iss_delta,
+            iss_dc,
+            issue_vals,
+            run_ids,
+            detail.run_id,
+            iss_line,
+            format!("{} crit", last.critical_count),
+            s.dark,
+            p,
+        );
+
+        let spark_grid = if vp.width >= 1060.0 {
+            row()
+                .key("history-sparkline-grid")
+                .w_full()
+                .gap(10.0)
+                .child(c_ttfb)
+                .child(c_words)
+                .child(c_inlinks)
+                .child(c_issues)
+        } else if vp.width >= 660.0 {
+            col()
+                .key("history-sparkline-grid")
+                .w_full()
+                .gap(10.0)
+                .child(row().w_full().gap(10.0).child(c_ttfb).child(c_words))
+                .child(row().w_full().gap(10.0).child(c_inlinks).child(c_issues))
+        } else {
+            col()
+                .key("history-sparkline-grid")
+                .w_full()
+                .gap(8.0)
+                .child(c_ttfb)
+                .child(c_words)
+                .child(c_inlinks)
+                .child(c_issues)
+        };
+        content = content.child(spark_grid);
+
+        if snaps.len() == 1 {
+            content = content.child(
+                el().w_full()
+                    .px(12.0)
+                    .py(9.0)
+                    .radius(8.0)
+                    .fill(rgba(p.sea_soft))
+                    .border(1.0, with_alpha(p.sea, 0.35))
+                    .child(
+                        text("Baseline crawl recorded for this URL. Re-crawl the site later to track speed, content, click depth, and HTML diffs across runs.")
+                            .font(TY_LABEL)
+                            .color(rgba(p.ink2))
+                            .w_full()
+                            .wrap(),
+                    ),
+            );
+        }
+
+        // Chronological Run-by-Run Evolution Timeline (newest first)
+        let mut timeline = col().key("history-timeline-list").w_full().gap(8.0);
+        let chips_per_row = if vp.width >= 1120.0 {
+            3
+        } else if vp.width >= 700.0 {
+            2
+        } else {
+            1
+        };
+
+        for (rev_idx, snap) in snaps.iter().rev().enumerate() {
+            let is_viewing = snap.page_id == detail.row.id;
+            let is_earliest = rev_idx + 1 == snaps.len();
+            let stamp_ts = if snap.fetched_at_unix_ms > 0 {
+                snap.fetched_at_unix_ms
+            } else {
+                snap.started_at_unix_ms
+            };
+            let date_txt = format_unix_ms_short(stamp_ts);
+            let rel_txt = format_relative_unix_ms(stamp_ts, now_ms);
+            let stamp_str = if rel_txt.is_empty() {
+                date_txt
+            } else {
+                format!("{date_txt} · {rel_txt}")
+            };
+
+            let mut left_meta = row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    el().px(8.0)
+                        .py(2.5)
+                        .radius(5.0)
+                        .fill(if is_viewing {
+                            rgba(p.primary_bg)
+                        } else {
+                            rgba(p.sunk)
+                        })
+                        .child(
+                            text(format!("Run #{}", snap.run_id))
+                                .font(TY_LABEL)
+                                .color(if is_viewing {
+                                    rgba(p.primary_fg)
+                                } else {
+                                    rgba(p.ink)
+                                }),
+                        ),
+                )
+                .child(status_badge(snap.status_code, 0, p))
+                .child(text(stamp_str).font(TY_MONO_SM).color(rgba(p.muted)));
+
+            if is_viewing {
+                left_meta = left_meta.child(
+                    el().px(6.5)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(rgba(p.sea_soft))
+                        .border(1.0, rgba(p.sea))
+                        .child(text("Viewing").font(TY_EYEBROW).color(rgba(p.sea))),
+                );
+            }
+
+            let sha_pill = snap.raw_html_sha256.as_deref().map(|h| {
+                let clean = h
+                    .strip_prefix("sha256:")
+                    .or_else(|| h.strip_prefix("sha256-"))
+                    .or_else(|| h.strip_prefix("sha256_"))
+                    .unwrap_or(h);
+                format!("sha {}", &clean[..clean.len().min(7)])
+            });
+
+            let mut metrics = row()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    text(format!("D{}", snap.depth))
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.ink)),
+                )
+                .child(
+                    text(format!("{}ms", snap.response_time_ms))
+                        .font(TY_MONO_SM)
+                        .color(if snap.response_time_ms >= 800 {
+                            rgba(p.coral)
+                        } else if snap.response_time_ms >= 350 {
+                            rgba(p.warn)
+                        } else {
+                            rgba(p.good)
+                        }),
+                )
+                .child(
+                    text(format!("{}w", snap.word_count))
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.ink2)),
+                )
+                .child(
+                    text(format!("{} in", snap.inlinks_count))
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.sea)),
+                )
+                .child(
+                    text(format!("{} iss", snap.issues_count))
+                        .font(TY_MONO_SM)
+                        .color(if snap.issues_count == 0 {
+                            rgba(p.good)
+                        } else if snap.critical_count > 0 {
+                            rgba(p.coral)
+                        } else {
+                            rgba(p.warn)
+                        }),
+                );
+            if let Some(sha) = sha_pill
+                && vp.width >= 960.0
+            {
+                metrics = metrics.child(text(sha).font(TY_MONO_SM).color(rgba(p.muted)));
+            }
+
+            let mut top_row = row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(10.0)
+                .child(left_meta)
+                .child(metrics);
+
+            if !is_viewing {
+                let open_pid = snap.page_id;
+                let cmp_pid = snap.page_id;
+                let open_key = format!("hist-open-{}", snap.run_id);
+                let cmp_key = format!("hist-compare-{}", snap.run_id);
+                top_row = top_row.child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            el().key(open_key)
+                                .role("button")
+                                .label(format!("Open Run #{}", snap.run_id))
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .h(24.0)
+                                .px(9.0)
+                                .center()
+                                .radius(6.0)
+                                .fill(rgba(p.panel))
+                                .border(
+                                    1.0,
+                                    with_alpha(p.line, if s.dark { 0.34 } else { 0.22 }),
+                                )
+                                .hover_fill(rgba(p.sunk))
+                                .on_press(move |s: &mut State| {
+                                    s.open_page_in_pane(pane, open_pid, OpenHint::ReplacePane);
+                                })
+                                .child(text("Open").font(TY_MONO_SM).color(rgba(p.ink2))),
+                        )
+                        .child(
+                            el().key(cmp_key)
+                                .role("button")
+                                .label(format!("Compare Run #{} side-by-side", snap.run_id))
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .h(24.0)
+                                .px(9.0)
+                                .center()
+                                .radius(6.0)
+                                .fill(rgba(p.sea_soft))
+                                .border(1.0, with_alpha(p.sea, 0.55))
+                                .hover_fill(rgba(p.sea))
+                                .on_press(move |s: &mut State| {
+                                    s.open_page_in_pane(pane, cmp_pid, OpenHint::InSplit);
+                                })
+                                .child(text("|| Compare").font(TY_MONO_SM).color(rgba(p.sea))),
+                        ),
+                );
+            }
+
+            let mut diff_area = col().w_full().gap(5.0);
+            if is_earliest {
+                diff_area = diff_area.child(
+                    text("Baseline crawl (first time this URL was captured in local storage).")
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.muted)),
+                );
+            } else if let Some(tr) = history.transition_for_run(snap.run_id) {
+                if tr.changes.is_empty() {
+                    diff_area = diff_area.child(
+                        text(format!("No measurable changes vs Run #{}.", tr.from_run_id))
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.muted)),
+                    );
+                } else {
+                    for chunk in tr.changes.chunks(chips_per_row) {
+                        let mut r = row().w_full().gap(6.0);
+                        for ch in chunk {
+                            r = r.child(change_item_chip(ch, p));
+                        }
+                        diff_area = diff_area.child(r);
+                    }
+                }
+            }
+
+            let run_card = col()
+                .key(format!("hist-run-{}", snap.run_id))
+                .w_full()
+                .padding(11.0)
+                .gap(7.0)
+                .radius(9.0)
+                .fill(if is_viewing {
+                    with_alpha(p.sea_soft, if s.dark { 0.45 } else { 0.60 })
+                } else {
+                    rgba(p.panel)
+                })
+                .border(
+                    if is_viewing { 1.5 } else { 1.0 },
+                    if is_viewing {
+                        rgba(p.sea)
+                    } else {
+                        with_alpha(p.line, if s.dark { 0.28 } else { 0.18 })
+                    },
+                )
+                .child(top_row)
+                .child(diff_area);
+
+            timeline = timeline.child(run_card);
+        }
+
+        content = content
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .child(
+                        text("CHRONOLOGICAL RUN-BY-RUN DIFF TIMELINE")
+                            .font(TY_EYEBROW)
+                            .color(rgba(p.muted)),
+                    )
+                    .child(
+                        text("Click Open to inspect a snapshot or || Compare for side-by-side Split View")
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.muted)),
+                    ),
+            )
+            .child(timeline);
+    }
+
+    card_col("detail-full-history-card", s.dark, p)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .padding(14.0)
+        .gap(10.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(8.0)
+                .child(calm_heading(
+                    format!(
+                        "Page Evolution Across {} Crawl{}",
+                        snaps.len().max(1),
+                        if snaps.len() == 1 { "" } else { "s" }
+                    ),
+                    p,
+                ))
+                .child(header_right),
+        )
+        .child(
+            content
+                .scroll(ScrollSpec::default())
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0),
+        )
+}
+
 /// Full-width dedicated Incoming Links tab table.
 fn detail_full_inlinks_view(
     s: &State,
@@ -1497,7 +2758,12 @@ fn detail_full_inlinks_view(
                         .color(rgba(p.muted))
                         .grow(1.0),
                 )
-                .child(text("PLACEMENT").font(TY_EYEBROW).color(rgba(p.muted)).w(125.0)),
+                .child(
+                    text("PLACEMENT")
+                        .font(TY_EYEBROW)
+                        .color(rgba(p.muted))
+                        .w(125.0),
+                ),
         )
         .child(
             list.scroll(ScrollSpec::default())
@@ -1635,9 +2901,11 @@ fn detail_full_outlinks_view(
                     p,
                 ))
                 .child(
-                    text(format!("{internal_count} internal · {external_count} external"))
-                        .font(TY_MONO_SM)
-                        .color(rgba(p.sea)),
+                    text(format!(
+                        "{internal_count} internal · {external_count} external"
+                    ))
+                    .font(TY_MONO_SM)
+                    .color(rgba(p.sea)),
                 ),
         )
         .child(
@@ -1674,6 +2942,7 @@ fn detail_full_outlinks_view(
 fn detail_right_column(
     s: &State,
     detail: &PageInspectorData,
+    history: &PageHistoryReport,
     pane: PaneSlot,
     p: InkwakePalette,
     vp: ViewportLayout,
@@ -1682,14 +2951,19 @@ fn detail_right_column(
     let benchmark_card = detail_benchmark_card(s, detail, p);
     let cloud_card = detail_cloud_card(s, detail, pane, p);
 
-    col()
+    let mut rail = col()
         .key("detail-right-scroll")
         .w_full()
         .pr(6.0)
         .pb(6.0)
-        .gap(14.0)
-        .child(issues_card)
-        .child(benchmark_card)
+        .gap(12.0)
+        .child(issues_card);
+
+    if history.snapshots.len() >= 2 {
+        rail = rail.child(detail_evolution_preview_card(s, detail, history, pane, p));
+    }
+
+    rail.child(benchmark_card)
         .child(cloud_card)
         .scroll(ScrollSpec::default())
         .w(vp.rail_width().max(326.0))
@@ -1702,7 +2976,7 @@ fn detail_issues_card(s: &State, detail: &PageInspectorData, p: InkwakePalette) 
     if detail.issues.is_empty() {
         items = items.child(
             el().w_full()
-                .padding(12.0)
+                .padding(11.0)
                 .radius(7.0)
                 .fill(rgba(p.good_soft))
                 .child(
@@ -1758,7 +3032,11 @@ fn detail_issues_card(s: &State, detail: &PageInspectorData, p: InkwakePalette) 
                 .w_full()
                 .padding(10.0)
                 .radius(7.0)
-                .fill(if passed { rgba(p.good_soft) } else { rgba(p.coral_soft) })
+                .fill(if passed {
+                    rgba(p.good_soft)
+                } else {
+                    rgba(p.coral_soft)
+                })
                 .child(
                     text(if let Some(out) = vr.outcomes.first() {
                         format!(
@@ -1778,8 +3056,8 @@ fn detail_issues_card(s: &State, detail: &PageInspectorData, p: InkwakePalette) 
 
     card_col("detail-issues-card", s.dark, p)
         .w_full()
-        .padding(16.0)
-        .gap(10.0)
+        .padding(14.0)
+        .gap(9.0)
         .child(
             row()
                 .w_full()
@@ -1842,7 +3120,11 @@ fn detail_benchmark_card(s: &State, detail: &PageInspectorData, p: InkwakePalett
     };
 
     let words_ratio = (page_w as f32 / (med_w as f32 * 1.6)).clamp(0.05, 1.0);
-    let words_color = if page_w < 300 { rgba(p.warn) } else { rgba(p.sea) };
+    let words_color = if page_w < 300 {
+        rgba(p.warn)
+    } else {
+        rgba(p.sea)
+    };
 
     let sha_line = detail
         .raw_html_sha256
@@ -1852,8 +3134,8 @@ fn detail_benchmark_card(s: &State, detail: &PageInspectorData, p: InkwakePalett
 
     card_col("detail-benchmark-card", s.dark, p)
         .w_full()
-        .padding(16.0)
-        .gap(10.0)
+        .padding(14.0)
+        .gap(9.0)
         .child(calm_heading("Page vs Site Median", p))
         .child(bench_bar(
             "RESPONSE TIME",
@@ -1875,7 +3157,12 @@ fn detail_benchmark_card(s: &State, detail: &PageInspectorData, p: InkwakePalett
                 .py(6.0)
                 .radius(6.0)
                 .fill(rgba(p.sunk))
-                .child(text(sha_line).font(TY_MONO_SM).color(rgba(p.muted)).truncate()),
+                .child(
+                    text(sha_line)
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.muted))
+                        .truncate(),
+                ),
         )
 }
 
@@ -1888,8 +3175,8 @@ fn detail_cloud_card(
     if let Some(ov) = &detail.overlay {
         let mut c = card_col("detail-cloud-card", s.dark, p)
             .w_full()
-            .padding(16.0)
-            .gap(10.0)
+            .padding(14.0)
+            .gap(9.0)
             .border(1.2, with_alpha(p.gold, if s.dark { 0.45 } else { 0.55 }))
             .child(
                 row()
@@ -1980,7 +3267,7 @@ fn detail_cloud_card(
     let connected = !matches!(s.app.cloud_state(), CloudConnectionState::OfflineOss);
     card_col("detail-cloud-card", s.dark, p)
         .w_full()
-        .padding(16.0)
+        .padding(14.0)
         .gap(8.0)
         .fill(with_alpha(p.gold, if s.dark { 0.10 } else { 0.14 }))
         .border(1.0, with_alpha(p.gold, if s.dark { 0.36 } else { 0.45 }))

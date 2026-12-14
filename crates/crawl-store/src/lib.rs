@@ -1,3 +1,4 @@
+pub mod history;
 pub mod sounding;
 
 use std::collections::HashMap;
@@ -10,6 +11,10 @@ use rusqlite::{Connection, OptionalExtension, params, types::Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use history::{
+    ChangeDirection, PageChangeItem, PageHistoryReport, PageRunDelta, PageRunSnapshot,
+    PageTransitionEvent, assemble_page_history, format_relative_unix_ms, format_unix_ms_short,
+};
 pub use sounding::{
     AnomalyBucket, BridgeSimulation, CannibalizationArc, DEPTH_LABELS, DepthCell, DepthFlowEdge,
     LatencyHistogram, LinkCorridor, PathHop, ProofKind, RootCause, RunSilhouette,
@@ -162,6 +167,10 @@ pub struct InlinkRef {
 /// Full page inspector payload shown in detail sidebars or CLI inspect views.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PageInspectorData {
+    #[serde(default)]
+    pub run_id: i64,
+    #[serde(default)]
+    pub fetched_at_unix_ms: i64,
     pub row: PageRow,
     pub content_type: Option<String>,
     pub meta_description: Option<String>,
@@ -287,6 +296,7 @@ impl CrawlStore {
             CREATE INDEX IF NOT EXISTS idx_pages_run_status ON pages(run_id, status_code);
             CREATE INDEX IF NOT EXISTS idx_pages_run_issues ON pages(run_id, issues_count);
             CREATE INDEX IF NOT EXISTS idx_pages_run_depth ON pages(run_id, depth);
+            CREATE INDEX IF NOT EXISTS idx_pages_url_run ON pages(url, run_id);
 
             CREATE TABLE IF NOT EXISTS links (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -769,7 +779,7 @@ impl CrawlStore {
                         p.content_type, p.meta_description, p.canonical_url, p.robots_meta,
                         p.heading_count, p.images_count, p.images_missing_alt,
                         p.json_ld_json, p.redirect_chain_json, p.issues_json,
-                        p.raw_html_sha256, p.raw_html_gzip IS NOT NULL,
+                        p.raw_html_sha256, p.raw_html_gzip IS NOT NULL, p.fetched_at_unix_ms,
                         COALESCE(o1.url, o2.url),
                         COALESCE(o1.gsc_clicks_28d, o2.gsc_clicks_28d),
                         COALESCE(o1.gsc_impressions_28d, o2.gsc_impressions_28d),
@@ -782,7 +792,7 @@ impl CrawlStore {
                  WHERE p.id = ?1",
                 params![page_id],
                 |r| {
-                    let overlay = read_overlay_from_row(r, 27)?;
+                    let overlay = read_overlay_from_row(r, 28)?;
                     Ok((
                         r.get::<_, i64>(0)?,
                         PageRow {
@@ -814,6 +824,7 @@ impl CrawlStore {
                         r.get::<_, String>(24)?,
                         r.get::<_, Option<String>>(25)?,
                         r.get::<_, bool>(26)?,
+                        r.get::<_, i64>(27)?,
                         overlay,
                     ))
                 },
@@ -835,6 +846,7 @@ impl CrawlStore {
             issues_json,
             raw_html_sha256,
             has_raw_snapshot,
+            fetched_at_unix_ms,
             overlay,
         )) = base
         else {
@@ -872,6 +884,8 @@ impl CrawlStore {
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(Some(PageInspectorData {
+            run_id,
+            fetched_at_unix_ms,
             row,
             content_type,
             meta_description,
@@ -1062,6 +1076,33 @@ impl CrawlStore {
         to_template: &str,
     ) -> Result<BridgeSimulation, StoreError> {
         sounding::simulate_link_bridge(&self.conn, run_id, from_template, to_template)
+    }
+
+    /// Longitudinal evolution of a single URL across all saved crawl runs.
+    pub fn page_history(
+        &self,
+        url: &str,
+        active_run_id: i64,
+    ) -> Result<PageHistoryReport, StoreError> {
+        history::build_page_history(&self.conn, url, active_run_id)
+    }
+
+    /// Stamp explicit run timestamps (used for reproducible historical demos and imports).
+    pub fn set_run_timestamps(
+        &self,
+        run_id: i64,
+        started_at_unix_ms: i64,
+        finished_at_unix_ms: Option<i64>,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE crawl_runs SET started_at_unix_ms = ?2, finished_at_unix_ms = ?3 WHERE id = ?1",
+            params![run_id, started_at_unix_ms, finished_at_unix_ms],
+        )?;
+        self.conn.execute(
+            "UPDATE pages SET fetched_at_unix_ms = ?2 WHERE run_id = ?1",
+            params![run_id, started_at_unix_ms],
+        )?;
+        Ok(())
     }
 }
 

@@ -1,8 +1,10 @@
 use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crawl_app_api::{
     CloudConnectionState, CrawlPreset, DEPTH_LABELS, InkwakePalette, IssueSeverity, OpenHint,
-    PaneSlot, SamplePageSummary, TemplateColumn, WorkspaceRoute, short_host_label, short_url_path,
+    PaneSlot, SamplePageSummary, TemplateColumn, WorkspaceRoute, format_relative_unix_ms,
+    format_unix_ms_short, short_host_label, short_url_path,
 };
 use rune::shape::{LineCap, Shape, StrokeStyle};
 use rune::tok::{radius, type_};
@@ -241,74 +243,58 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
         .child(launch_card);
 
     if !s.silhouettes.is_empty() {
-        let mut cards = row().key("silhouette-row").w_full().gap(10.0);
-        for sil in s.silhouettes.iter().take(4) {
-            let rid = sil.run_id;
-            let is_current = s.active_run_id == Some(rid);
-            let host = short_host_label(&sil.start_url);
-            let mut mini_bars = row().w_full().h(26.0).gap(3.0).center_y();
-            for (b_idx, (_name, share, has_err)) in sil.template_bars.iter().enumerate() {
-                let bar_color = if *has_err { rgba(p.coral) } else { rgba(p.sea) };
-                let bar_h = (8.0 + share * 18.0).clamp(6.0, 26.0);
-                mini_bars = mini_bars.child(
-                    el().key(format!("sil-bar-{rid}-{b_idx}"))
-                        .grow((*share).max(0.12))
-                        .h(bar_h)
-                        .radius(3.0)
-                        .fill(bar_color),
-                );
-            }
-            cards = cards.child(
-                col()
-                    .key(format!("silhouette-{rid}"))
-                    .role("button")
-                    .label(format!("Open crawl {host} Run #{rid}"))
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .padding(11.0)
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let per_row = if vp.is_compact() { 1 } else { 3 };
+        let visible: Vec<_> = s.silhouettes.iter().take(6).collect();
+        let mut grid = col().key("silhouette-row").w_full().gap(10.0);
+
+        for (chunk_idx, chunk) in visible.chunks(per_row).enumerate() {
+            let mut row_cards = row().key(format!("sil-row-{chunk_idx}")).w_full().gap(10.0);
+            for sil in chunk {
+                let rid = sil.run_id;
+                let is_current = s.active_run_id == Some(rid);
+                let host = short_host_label(&sil.start_url);
+                let ts_short = format_unix_ms_short(sil.started_at_unix_ms);
+                let ts_age = format_relative_unix_ms(sil.started_at_unix_ms, now_ms);
+
+                let mut mini_bars = row().w_full().h(22.0).gap(3.0).center_y();
+                for (b_idx, (_name, share, has_err)) in sil.template_bars.iter().enumerate() {
+                    let bar_color = if *has_err { rgba(p.coral) } else { rgba(p.sea) };
+                    let bar_h = (7.0 + share * 15.0).clamp(5.0, 22.0);
+                    mini_bars = mini_bars.child(
+                        el().key(format!("sil-bar-{rid}-{b_idx}"))
+                            .grow((*share).max(0.12))
+                            .h(bar_h)
+                            .radius(3.0)
+                            .fill(bar_color),
+                    );
+                }
+
+                let delta_txt = match (sil.pages_delta, sil.errors_delta) {
+                    (Some(pd), Some(ed)) if pd != 0 || ed != 0 => {
+                        let mut parts = Vec::new();
+                        if pd != 0 {
+                            parts.push(format!("{pd:+}p"));
+                        }
+                        if ed != 0 {
+                            parts.push(format!("{ed:+} err"));
+                        }
+                        Some((parts.join(" · "), ed > 0))
+                    }
+                    _ => None,
+                };
+
+                let mut meta_row = row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
                     .gap(6.0)
-                    .radius(10.0)
-                    .fill(rgba(p.panel))
-                    .border(
-                        if is_current { 1.8 } else { 1.0 },
-                        if is_current {
-                            rgba(p.sea)
-                        } else {
-                            with_alpha(p.line, if s.dark { 0.30 } else { 0.20 })
-                        },
-                    )
-                    .hover_fill(rgba(p.sunk))
-                    .on_press(move |s: &mut State| {
-                        s.cold_start_mode = false;
-                        s.select_run(rid);
-                    })
-                    .child(mini_bars)
-                    .child(
-                        row()
-                            .w_full()
-                            .center_y()
-                            .justify_between()
-                            .gap(6.0)
-                            .child(
-                                text(host)
-                                    .font(TY_LABEL)
-                                    .color(rgba(p.ink))
-                                    .grow(1.0)
-                                    .shrink()
-                                    .truncate(),
-                            )
-                            .child(
-                                text(if is_current { "Open" } else { "View ->" })
-                                    .font(TY_MONO_SM)
-                                    .color(rgba(p.sea)),
-                            ),
-                    )
                     .child(
                         text(format!(
-                            "Run #{rid} · {} URLs · {} err",
+                            "#{rid} · {}p · {} err",
                             sil.total_pages, sil.error_pages
                         ))
                         .font(TY_MONO_SM)
@@ -316,9 +302,112 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                             rgba(p.coral)
                         } else {
                             rgba(p.muted)
-                        }),
-                    ),
-            );
+                        })
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                    );
+                if let Some((dtxt, regressed)) = delta_txt {
+                    meta_row = meta_row.child(
+                        el().px(5.0)
+                            .py(1.0)
+                            .radius(4.0)
+                            .fill(if regressed {
+                                rgba(p.coral_soft)
+                            } else {
+                                rgba(p.good_soft)
+                            })
+                            .child(
+                                text(dtxt).font(TY_EYEBROW).color(if regressed {
+                                    rgba(p.coral)
+                                } else {
+                                    rgba(p.good)
+                                }),
+                            ),
+                    );
+                }
+
+                row_cards = row_cards.child(
+                    col()
+                        .key(format!("silhouette-{rid}"))
+                        .role("button")
+                        .label(format!("Open crawl {host} Run #{rid}"))
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .padding(11.0)
+                        .gap(5.0)
+                        .radius(10.0)
+                        .fill(rgba(p.panel))
+                        .border(
+                            if is_current { 1.8 } else { 1.0 },
+                            if is_current {
+                                rgba(p.sea)
+                            } else {
+                                with_alpha(p.line, if s.dark { 0.30 } else { 0.20 })
+                            },
+                        )
+                        .hover_fill(rgba(p.sunk))
+                        .on_press(move |s: &mut State| {
+                            s.cold_start_mode = false;
+                            s.select_run(rid);
+                        })
+                        .child(mini_bars)
+                        .child(
+                            row()
+                                .w_full()
+                                .center_y()
+                                .justify_between()
+                                .gap(6.0)
+                                .child(
+                                    text(host)
+                                        .font(TY_LABEL)
+                                        .color(rgba(p.ink))
+                                        .grow(1.0)
+                                        .shrink()
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(if is_current { "Open" } else { "View ->" })
+                                        .font(TY_MONO_SM)
+                                        .color(rgba(p.sea)),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .center_y()
+                                .justify_between()
+                                .gap(6.0)
+                                .child(
+                                    text(format!("{ts_short} · {ts_age}"))
+                                        .font(TY_MONO_SM)
+                                        .color(rgba(p.ink2))
+                                        .grow(1.0)
+                                        .shrink()
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(format!("{}ms", sil.avg_response_ms))
+                                        .font(TY_MONO_SM)
+                                        .color(rgba(p.muted)),
+                                ),
+                        )
+                        .child(meta_row),
+                );
+            }
+            // Keep incomplete trailing row card widths aligned with full 3-column rows.
+            for pad_i in chunk.len()..per_row {
+                row_cards = row_cards.child(
+                    el().key(format!("sil-pad-{chunk_idx}-{pad_i}"))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                );
+            }
+            grid = grid.child(row_cards);
         }
 
         content = content.child(
@@ -341,7 +430,7 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                                 .color(rgba(p.muted)),
                         ),
                 )
-                .child(cards),
+                .child(grid),
         );
     }
 

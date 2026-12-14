@@ -4,7 +4,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crawl_app_api::{
     ActivityLevel, CloudConnectionState, CrawlPreset, InkwakePalette, IssueSeverity, OpenBehavior,
     OpenHint, PageComparisonDelta, PageRow, PaneSlot, Rgba8, RootCause, SortColumn, VerdictTone,
-    WorkspaceRoute, short_host_label, short_url_path,
+    WorkspaceRoute, format_relative_unix_ms, format_unix_ms_short, short_host_label,
+    short_url_path,
 };
 use rune::tok::{radius, type_};
 use rune::{
@@ -190,7 +191,11 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
             .child(cloud_btn);
     }
 
-    // Active Crawl Identity Pill: makes it immediately clear which crawl run is open.
+    // Active Crawl Identity Pill: makes it immediately clear which crawl run is open and when it ran.
+    let now_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
     let (host_lbl, run_meta, status_dot, status_txt) = if let Some(run) = s.active_run() {
         let host = short_host_label(&run.start_url);
         let status_label = if s.running {
@@ -207,9 +212,11 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
         } else {
             rgba(good_bright)
         };
+        let ts_short = format_unix_ms_short(run.started_at_unix_ms);
+        let ts_age = format_relative_unix_ms(run.started_at_unix_ms, now_unix_ms);
         (
             host,
-            format!("Run #{} · {} pages", run.id, run.pages_crawled),
+            format!("Run #{} · {} pages · {} ({})", run.id, run.pages_crawled, ts_short, ts_age),
             dot,
             status_label.to_owned(),
         )
@@ -376,6 +383,38 @@ pub fn workspace_tab_bar(
     let bar_border = with_alpha(p.line, if s.dark { 0.24 } else { 0.14 });
     let split_active = s.workspace.is_split() && vp.width >= 1040.0;
 
+    let focused = s.workspace.focused_pane;
+    let can_back = s.workspace.can_go_back(focused);
+    let can_fwd = s.workspace.can_go_forward(focused);
+
+    let nav_arrow = |key: &'static str, lbl: &'static str, a11y: &'static str, enabled: bool| {
+        el().key(key)
+            .role("button")
+            .label(a11y)
+            .focusable(enabled)
+            .cursor(if enabled {
+                Cursor::Pointer
+            } else {
+                Cursor::Default
+            })
+            .h(22.0)
+            .w(22.0)
+            .center()
+            .radius(5.0)
+            .hover_fill(if enabled {
+                rgba(p.panel)
+            } else {
+                Color::TRANSPARENT
+            })
+            .child(
+                text(lbl).font(TY_MONO_SM).color(if enabled {
+                    rgba(p.ink)
+                } else {
+                    with_alpha(p.muted, 0.45)
+                }),
+            )
+    };
+
     let mut tab_strip = row()
         .key("ws-tab-strip")
         .grow(1.0)
@@ -396,6 +435,27 @@ pub fn workspace_tab_bar(
                 .hover_fill(rgba(p.panel))
                 .on_press(|s: &mut State| s.open_crawls_hub())
                 .child(text("< Crawls").font(TY_LABEL).color(rgba(p.sea))),
+        )
+        .child(
+            el().w(1.0)
+                .h(14.0)
+                .fill(with_alpha(p.line, if s.dark { 0.28 } else { 0.18 })),
+        )
+        .child(
+            nav_arrow("ws-nav-back", "<", "Back (Alt+Left)", can_back).on_press(
+                move |s: &mut State| {
+                    let pane = s.workspace.focused_pane;
+                    s.go_back_in_pane(pane);
+                },
+            ),
+        )
+        .child(
+            nav_arrow("ws-nav-forward", ">", "Forward (Alt+Right)", can_fwd).on_press(
+                move |s: &mut State| {
+                    let pane = s.workspace.focused_pane;
+                    s.go_forward_in_pane(pane);
+                },
+            ),
         )
         .child(
             el().w(1.0)
@@ -908,6 +968,21 @@ pub fn page_comparison_delta_bar(
 
     let left_short = short_url_path(&delta.left_url);
     let right_short = short_url_path(&delta.right_url);
+    let same_url_runs =
+        delta.left_url == delta.right_url && delta.left_run_id != delta.right_run_id;
+    let compare_eyebrow = if same_url_runs {
+        format!(
+            "RUN DIFF (R #{} vs L #{})",
+            delta.right_run_id, delta.left_run_id
+        )
+    } else {
+        "COMPARE (R vs L)".to_owned()
+    };
+    let compare_subject = if same_url_runs {
+        left_short
+    } else {
+        format!("{left_short}  vs  {right_short}")
+    };
 
     let mut bar = row()
         .key("page-comparison-delta")
@@ -928,9 +1003,9 @@ pub fn page_comparison_delta_bar(
                 .shrink()
                 .min_w(0.0)
                 .child(glint_dot(p))
-                .child(text("COMPARE (R vs L)").font(TY_EYEBROW).color(rgba(p.sea)))
+                .child(text(compare_eyebrow).font(TY_EYEBROW).color(rgba(p.sea)))
                 .child(if vp.width >= 1220.0 {
-                    text(format!("{left_short}  vs  {right_short}"))
+                    text(compare_subject)
                         .font(TY_MONO_SM)
                         .color(rgba(p.ink2))
                         .grow(1.0)

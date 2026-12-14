@@ -5,6 +5,9 @@ use crate::PageInspectorData;
 /// Maximum number of open workspace tabs before the oldest inactive non-pinned tab is recycled.
 pub const MAX_WORKSPACE_TABS: usize = 10;
 
+/// Maximum per-pane Back/Forward jump history entries (`Alt+Left` / `Alt+Right`).
+pub const MAX_JUMP_HISTORY: usize = 32;
+
 /// Active sub-section inside a Page Detail view.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PageSection {
@@ -12,12 +15,13 @@ pub enum PageSection {
     Overview,
     Inlinks,
     Outlinks,
+    History,
 }
 
 /// Structural navigation destination inside AnchorGenius Crawl.
 ///
 /// Follows a fixed site hierarchy (`Overview -> Template -> Page`, `Overview -> [Template ->] Ledger`)
-/// rather than a chronological browser history stack.
+/// while also supporting IDE-style `Alt+Left` / `Alt+Right` per-pane jump history.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkspaceRoute {
     Overview,
@@ -26,6 +30,8 @@ pub enum WorkspaceRoute {
     },
     Page {
         page_id: i64,
+        #[serde(default)]
+        run_id: Option<i64>,
         template_id: String,
         url: String,
         status_code: u16,
@@ -182,13 +188,17 @@ impl WorkspaceRoute {
             Self::Overview => "Site Summary".to_owned(),
             Self::Template { template_id } => template_id.clone(),
             Self::Page {
-                url, status_code, ..
+                run_id,
+                url,
+                status_code,
+                ..
             } => {
                 let path = short_url_path(url);
+                let run_prefix = run_id.map(|r| format!("#{r} · ")).unwrap_or_default();
                 if *status_code > 0 {
-                    format!("{status_code} {path}")
+                    format!("{run_prefix}{status_code} {path}")
                 } else {
-                    path
+                    format!("{run_prefix}{path}")
                 }
             }
             Self::Ledger {
@@ -265,7 +275,8 @@ pub struct WorkspaceTab {
     pub route: WorkspaceRoute,
 }
 
-/// Pure, UI-agnostic workspace navigation state: structural hierarchy, tabs, and split panes.
+/// Pure, UI-agnostic workspace navigation state: structural hierarchy, tabs, split panes,
+/// and per-pane `Alt+Left` / `Alt+Right` jump history.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceState {
     next_tab_id: u64,
@@ -274,6 +285,14 @@ pub struct WorkspaceState {
     pub primary_tab_id: u64,
     pub secondary_tab_id: Option<u64>,
     pub focused_pane: PaneSlot,
+    #[serde(default)]
+    primary_back: Vec<WorkspaceRoute>,
+    #[serde(default)]
+    primary_forward: Vec<WorkspaceRoute>,
+    #[serde(default)]
+    secondary_back: Vec<WorkspaceRoute>,
+    #[serde(default)]
+    secondary_forward: Vec<WorkspaceRoute>,
 }
 
 impl Default for WorkspaceState {
@@ -295,6 +314,10 @@ impl WorkspaceState {
             primary_tab_id: 1,
             secondary_tab_id: None,
             focused_pane: PaneSlot::Primary,
+            primary_back: Vec::new(),
+            primary_forward: Vec::new(),
+            secondary_back: Vec::new(),
+            secondary_forward: Vec::new(),
         }
     }
 
@@ -364,7 +387,121 @@ impl WorkspaceState {
                 return;
             }
         }
+        if let Some(target) = self.tab(tab_id).map(|t| t.route.clone()) {
+            self.record_jump(self.focused_pane, &target);
+        }
         self.assign_pane_tab(self.focused_pane, tab_id);
+    }
+
+    pub fn can_go_back(&self, pane: PaneSlot) -> bool {
+        !self.back_stack(pane).is_empty()
+    }
+
+    pub fn can_go_forward(&self, pane: PaneSlot) -> bool {
+        !self.forward_stack(pane).is_empty()
+    }
+
+    /// IDE-style Back navigation (`Alt+Left`) inside `pane`.
+    pub fn go_back(&mut self, pane: PaneSlot) -> bool {
+        let Some(prev) = self.back_stack_mut(pane).pop() else {
+            return false;
+        };
+        if let Some(cur) = self.pane_route(pane).cloned() {
+            let fwd = self.forward_stack_mut(pane);
+            fwd.push(cur);
+            if fwd.len() > MAX_JUMP_HISTORY {
+                fwd.remove(0);
+            }
+        }
+        self.apply_history_route(pane, prev);
+        true
+    }
+
+    /// IDE-style Forward navigation (`Alt+Right`) inside `pane`.
+    pub fn go_forward(&mut self, pane: PaneSlot) -> bool {
+        let Some(next) = self.forward_stack_mut(pane).pop() else {
+            return false;
+        };
+        if let Some(cur) = self.pane_route(pane).cloned() {
+            let back = self.back_stack_mut(pane);
+            back.push(cur);
+            if back.len() > MAX_JUMP_HISTORY {
+                back.remove(0);
+            }
+        }
+        self.apply_history_route(pane, next);
+        true
+    }
+
+    fn back_stack(&self, pane: PaneSlot) -> &Vec<WorkspaceRoute> {
+        match pane {
+            PaneSlot::Primary => &self.primary_back,
+            PaneSlot::Secondary => &self.secondary_back,
+        }
+    }
+
+    fn forward_stack(&self, pane: PaneSlot) -> &Vec<WorkspaceRoute> {
+        match pane {
+            PaneSlot::Primary => &self.primary_forward,
+            PaneSlot::Secondary => &self.secondary_forward,
+        }
+    }
+
+    fn back_stack_mut(&mut self, pane: PaneSlot) -> &mut Vec<WorkspaceRoute> {
+        match pane {
+            PaneSlot::Primary => &mut self.primary_back,
+            PaneSlot::Secondary => &mut self.secondary_back,
+        }
+    }
+
+    fn forward_stack_mut(&mut self, pane: PaneSlot) -> &mut Vec<WorkspaceRoute> {
+        match pane {
+            PaneSlot::Primary => &mut self.primary_forward,
+            PaneSlot::Secondary => &mut self.secondary_forward,
+        }
+    }
+
+    fn record_jump(&mut self, pane: PaneSlot, next: &WorkspaceRoute) {
+        let Some(cur) = self.pane_route(pane).cloned() else {
+            return;
+        };
+        if cur.identity_key() == next.identity_key() {
+            return;
+        }
+        let back = self.back_stack_mut(pane);
+        if back
+            .last()
+            .is_none_or(|last| last.identity_key() != cur.identity_key())
+        {
+            back.push(cur);
+            if back.len() > MAX_JUMP_HISTORY {
+                back.remove(0);
+            }
+        }
+        self.forward_stack_mut(pane).clear();
+    }
+
+    fn apply_history_route(&mut self, pane: PaneSlot, target: WorkspaceRoute) {
+        if target == WorkspaceRoute::Overview {
+            self.assign_pane_tab(pane, self.overview_tab_id());
+            self.focused_pane = pane;
+            return;
+        }
+        let key = target.identity_key();
+        if let Some(existing) = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.route.identity_key() == key)
+        {
+            existing.route = target;
+            let id = existing.id;
+            self.assign_pane_tab(pane, id);
+            self.focused_pane = pane;
+            return;
+        }
+        let id = self.replace_pane_route(pane, target);
+        self.assign_pane_tab(pane, id);
+        self.focused_pane = pane;
     }
 
     /// Open a route originating from `source_pane` according to `hint` and `self.open_behavior`.
@@ -377,12 +514,14 @@ impl WorkspaceState {
         if route == WorkspaceRoute::Overview {
             let target_pane = match hint {
                 OpenHint::InSplit => {
+                    self.record_jump(PaneSlot::Secondary, &route);
                     self.secondary_tab_id = Some(self.overview_tab_id());
                     self.focused_pane = PaneSlot::Secondary;
                     return self.overview_tab_id();
                 }
                 _ => source_pane,
             };
+            self.record_jump(target_pane, &route);
             self.assign_pane_tab(target_pane, self.overview_tab_id());
             self.focused_pane = target_pane;
             return self.overview_tab_id();
@@ -414,29 +553,33 @@ impl WorkspaceState {
 
         match hint {
             OpenHint::InSplit => {
-                let tab_id = self.upsert_tab(route, false);
                 let target_pane = if !self.is_split() {
                     PaneSlot::Secondary
                 } else {
                     source_pane.other()
                 };
+                self.record_jump(target_pane, &route);
+                let tab_id = self.upsert_tab(route, false);
                 self.assign_pane_tab(target_pane, tab_id);
                 self.focused_pane = target_pane;
                 tab_id
             }
             OpenHint::NewTab => {
+                self.record_jump(source_pane, &route);
                 let tab_id = self.upsert_tab(route, false);
                 self.assign_pane_tab(source_pane, tab_id);
                 self.focused_pane = source_pane;
                 tab_id
             }
             OpenHint::ReplacePane => {
+                self.record_jump(source_pane, &route);
                 let tab_id = self.replace_pane_route(source_pane, route);
                 self.focused_pane = source_pane;
                 tab_id
             }
             OpenHint::Auto => match self.open_behavior {
                 OpenBehavior::InPlace => {
+                    self.record_jump(source_pane, &route);
                     let tab_id = self.replace_pane_route(source_pane, route);
                     self.focused_pane = source_pane;
                     tab_id
@@ -452,6 +595,7 @@ impl WorkspaceState {
                         && source_is_container
                         && matches!(route, WorkspaceRoute::Page { .. })
                     {
+                        self.record_jump(PaneSlot::Secondary, &route);
                         let tab_id = self.upsert_tab(route, false);
                         self.assign_pane_tab(PaneSlot::Secondary, tab_id);
                         self.focused_pane = PaneSlot::Secondary;
@@ -461,11 +605,13 @@ impl WorkspaceState {
                     // Walking an internal link from Page -> Page updates the current page tab cleanly
                     // without spawning an unbounded trail of browser-style tabs.
                     if source_is_page && matches!(route, WorkspaceRoute::Page { .. }) {
+                        self.record_jump(source_pane, &route);
                         let tab_id = self.replace_pane_route(source_pane, route);
                         self.focused_pane = source_pane;
                         return tab_id;
                     }
 
+                    self.record_jump(source_pane, &route);
                     let tab_id = self.upsert_tab(route, false);
                     self.assign_pane_tab(source_pane, tab_id);
                     self.focused_pane = source_pane;
@@ -488,6 +634,7 @@ impl WorkspaceState {
     /// Jump directly to a structural ancestor breadcrumb inside `pane`.
     /// Reuses an existing tab for that route if one is open, or steps the current non-pinned tab.
     pub fn navigate_to_crumb(&mut self, pane: PaneSlot, target: WorkspaceRoute) {
+        self.record_jump(pane, &target);
         if target == WorkspaceRoute::Overview {
             self.assign_pane_tab(pane, self.overview_tab_id());
             self.focused_pane = pane;
@@ -680,6 +827,8 @@ impl WorkspaceState {
 /// Pure comparison delta between two pages open side-by-side in Split View (`right - left`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageComparisonDelta {
+    pub left_run_id: i64,
+    pub right_run_id: i64,
     pub left_url: String,
     pub right_url: String,
     pub left_ttfb_ms: u64,
@@ -707,6 +856,8 @@ pub struct PageComparisonDelta {
 impl PageComparisonDelta {
     pub fn compute(left: &PageInspectorData, right: &PageInspectorData) -> Self {
         Self {
+            left_run_id: left.run_id,
+            right_run_id: right.run_id,
             left_url: left.row.url.clone(),
             right_url: right.row.url.clone(),
             left_ttfb_ms: left.row.response_time_ms,
@@ -760,6 +911,7 @@ mod tests {
     fn sample_page(id: i64, tpl: &str, path: &str) -> WorkspaceRoute {
         WorkspaceRoute::Page {
             page_id: id,
+            run_id: Some(1),
             template_id: tpl.to_owned(),
             url: format!("https://example.test{path}"),
             status_code: 200,
@@ -887,8 +1039,49 @@ mod tests {
     }
 
     #[test]
+    fn alt_back_and_forward_navigation_replays_per_pane_jump_trail() {
+        let mut ws = WorkspaceState::new();
+        assert!(!ws.can_go_back(PaneSlot::Primary));
+        assert!(!ws.can_go_forward(PaneSlot::Primary));
+
+        // Overview -> Page 10 -> Page 11 -> Up to Template
+        ws.open_from_pane(
+            PaneSlot::Primary,
+            sample_page(10, "/software/*", "/software/a"),
+            OpenHint::Auto,
+        );
+        ws.open_from_pane(
+            PaneSlot::Primary,
+            sample_page(11, "/software/*", "/software/b"),
+            OpenHint::Auto,
+        );
+        ws.go_up(PaneSlot::Primary);
+        assert!(matches!(
+            ws.pane_route(PaneSlot::Primary),
+            Some(WorkspaceRoute::Template { .. })
+        ));
+
+        // Alt+Left steps back: Template -> Page 11 -> Page 10 -> Overview
+        assert!(ws.go_back(PaneSlot::Primary));
+        assert_eq!(ws.pane_route(PaneSlot::Primary).and_then(WorkspaceRoute::page_id), Some(11));
+        assert!(ws.go_back(PaneSlot::Primary));
+        assert_eq!(ws.pane_route(PaneSlot::Primary).and_then(WorkspaceRoute::page_id), Some(10));
+        assert!(ws.go_back(PaneSlot::Primary));
+        assert_eq!(ws.pane_route(PaneSlot::Primary), Some(&WorkspaceRoute::Overview));
+        assert!(!ws.go_back(PaneSlot::Primary));
+
+        // Alt+Right steps forward: Overview -> Page 10 -> Page 11
+        assert!(ws.go_forward(PaneSlot::Primary));
+        assert_eq!(ws.pane_route(PaneSlot::Primary).and_then(WorkspaceRoute::page_id), Some(10));
+        assert!(ws.go_forward(PaneSlot::Primary));
+        assert_eq!(ws.pane_route(PaneSlot::Primary).and_then(WorkspaceRoute::page_id), Some(11));
+    }
+
+    #[test]
     fn page_comparison_delta_computes_exact_signed_differences() {
         let make = |id: i64, ms: u64, words: u32, depth: u32| PageInspectorData {
+            run_id: 1,
+            fetched_at_unix_ms: 1_765_000_000_000,
             row: PageRow {
                 id,
                 url: format!("https://example.test/p/{id}"),
