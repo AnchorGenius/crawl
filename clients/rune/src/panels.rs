@@ -1,9 +1,10 @@
 use std::borrow::Cow;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crawl_app_api::{
-    CloudConnectionState, CrawlPreset, InkwakePalette, IssueSeverity, OpenHint,
-    PageComparisonDelta, PageRow, PaneSlot, Rgba8, RootCause, SortColumn, VerdictTone,
-    WorkspaceRoute, short_url_path,
+    ActivityLevel, CloudConnectionState, CrawlPreset, InkwakePalette, IssueSeverity, OpenBehavior,
+    OpenHint, PageComparisonDelta, PageRow, PaneSlot, Rgba8, RootCause, SortColumn, VerdictTone,
+    WorkspaceRoute, short_host_label, short_url_path,
 };
 use rune::tok::{radius, type_};
 use rune::{
@@ -11,14 +12,15 @@ use rune::{
 };
 
 use crate::theme::{
-    LayoutTier, TY_BODY, TY_BRAND, TY_CARD_TITLE, TY_EYEBROW, TY_HERO, TY_LABEL, TY_MONO_SM,
-    ViewportLayout, action_button, brand_emblem_tile, calm_heading, card_col, contract_meter,
-    cta_shadow_color, glint_dot, hard_shadow, health_ring_gauge, hero_card_col, ink_shadow_color,
-    pill, rgba, screentone_shape, section_heading, status_badge, verdict_tone_colors, with_alpha,
+    LayoutTier, TY_BRAND, TY_CARD_TITLE, TY_EYEBROW, TY_HERO, TY_LABEL, TY_MONO_SM, ViewportLayout,
+    action_button, brand_emblem_tile, calm_heading, card_col, contract_meter, cta_shadow_color,
+    glint_dot, hard_shadow, health_ring_gauge, hero_card_col, ink_shadow_color, pill, rgba,
+    screentone_shape, section_heading, status_badge, verdict_tone_colors, with_alpha,
 };
 use crate::{OpticalLens, State, UnlockIntent};
 
-/// Full-bleed AnchorGenius Inkwake Dark-Navy Brand Topbar (adapts cleanly from 1 row to 2 rows).
+/// Full-bleed AnchorGenius Inkwake Dark-Navy Brand Topbar.
+/// Shows unmistakable Active Crawl identity when viewing a crawl, or clean Hub chrome on Crawls Home.
 pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
     let nav_bg = if s.dark {
         Rgba8::rgb(0x03, 0x0C, 0x16)
@@ -28,17 +30,31 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
     let cream = Rgba8::rgb(0xF7, 0xF4, 0xEC);
     let navy = Rgba8::rgb(0x0B, 0x1F, 0x3A);
     let sea_light = Rgba8::rgb(0x7F, 0xA8, 0xC9);
+    let mist = Rgba8::rgb(0xB8, 0xCB, 0xDD);
+    let good_bright = Rgba8::rgb(0x7F, 0xDC, 0xA8);
     let btn_border = Color {
         r: 1.0,
         g: 1.0,
         b: 1.0,
-        a: 0.18,
+        a: 0.20,
     };
     let btn_hover = Color {
         r: 1.0,
         g: 1.0,
         b: 1.0,
         a: 0.12,
+    };
+    let pill_bg = Color {
+        r: 1.0,
+        g: 1.0,
+        b: 1.0,
+        a: 0.08,
+    };
+    let pill_hover = Color {
+        r: 1.0,
+        g: 1.0,
+        b: 1.0,
+        a: 0.14,
     };
 
     let nav_ctrl_btn = |key: &'static str, lbl: &str| {
@@ -78,16 +94,26 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
             } else {
                 format!("Cloud: {org_slug} ({plan_tier})")
             },
-            with_alpha(Rgba8::rgb(0x7F, 0xDC, 0xA8), 0.18),
-            rgba(Rgba8::rgb(0x7F, 0xDC, 0xA8)),
-            rgba(Rgba8::rgb(0x7F, 0xDC, 0xA8)),
+            with_alpha(good_bright, 0.18),
+            rgba(good_bright),
+            rgba(good_bright),
         ),
     };
 
-    let show_crawl_pill = vp.width >= 1020.0 || vp.width < 900.0;
+    let show_crawl_pill = vp.width >= 960.0 || vp.width < 820.0;
     let mut brand_wordmark = row()
+        .key("brand-home-btn")
+        .role("button")
+        .label("Go to Crawls Hub")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
         .gap(9.0)
         .center_y()
+        .px(4.0)
+        .py(2.0)
+        .radius(8.0)
+        .hover_fill(btn_hover)
+        .on_press(|s: &mut State| s.open_crawls_hub())
         .child(brand_emblem_tile(p))
         .child(
             row()
@@ -107,69 +133,6 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
         );
     }
 
-    let cta_bg = if s.running {
-        rgba(p.coral)
-    } else {
-        rgba(p.gold)
-    };
-    let cta_fg = if s.running {
-        rgba(cream)
-    } else {
-        rgba(navy)
-    };
-
-    let url_bar = text_input(&s.url_input, TY_BODY)
-        .key("url-input")
-        .label("Start URL")
-        .placeholder("https://your-site.com", rgba(p.muted))
-        .color(rgba(p.ink))
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .h(32.0)
-        .px(11.0)
-        .py(5.0)
-        .radius(8.0)
-        .fill(rgba(p.panel))
-        .border(1.5, if s.dark { rgba(p.line) } else { rgba(navy) })
-        .focus_border(rgba(p.gold))
-        .on_edit(|s: &mut State| &mut s.url_input);
-
-    let crawl_cta = el()
-        .key("crawl-action")
-        .role("button")
-        .label(if s.running { "Stop Crawl" } else { "Start Crawl" })
-        .focusable(true)
-        .press_on_return()
-        .cursor(Cursor::Pointer)
-        .h(32.0)
-        .px(14.0)
-        .center()
-        .radius(8.0)
-        .fill(cta_bg)
-        .border(1.5, rgba(navy))
-        .box_shadow(hard_shadow(2.0, 2.0, rgba(sea_light)))
-        .hover_fill(cta_bg.brightness(1.08))
-        .on_press(|s: &mut State| s.start_or_stop_crawl())
-        .child(
-            text(if s.running { "Stop Crawl" } else { "Start Crawl" })
-                .font(TY_LABEL)
-                .color(cta_fg),
-        );
-
-    let new_btn = nav_ctrl_btn(
-        "new-crawl-btn",
-        if s.cold_start_mode { "Overview" } else { "+ New" },
-    )
-    .on_press(|s: &mut State| {
-        if s.active_run_id.is_some() {
-            s.cold_start_mode = !s.cold_start_mode;
-        }
-    });
-
-    let theme_btn = nav_ctrl_btn("theme-toggle", if s.dark { "Light" } else { "Dark" })
-        .on_press(|s: &mut State| s.dark = !s.dark);
-
     let cloud_btn = el()
         .key("cloud-sync-btn")
         .role("button")
@@ -187,8 +150,171 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
         .child(text(cloud_label).font(TY_LABEL).color(cloud_fg));
 
     let border_col = if s.dark { rgba(p.line) } else { rgba(p.gold) };
+    let is_cold = s.cold_start_mode || s.active_run_id.is_none();
 
-    if vp.width >= 900.0 {
+    if is_cold {
+        let mut center_hub = row()
+            .gap(10.0)
+            .center_y()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .child(
+                text("Crawls & Launchpad")
+                    .font(TY_LABEL)
+                    .color(rgba(mist))
+                    .truncate(),
+            );
+        if let Some(run) = s.active_run() {
+            let host = short_host_label(&run.start_url);
+            center_hub = center_hub.child(
+                nav_ctrl_btn(
+                    "return-active-crawl-btn",
+                    &format!("Return to {host} · Run #{} ->", run.id),
+                )
+                .on_press(|s: &mut State| s.return_to_active_crawl()),
+            );
+        }
+        return row()
+            .key("top-bar")
+            .w_full()
+            .gap(12.0)
+            .center_y()
+            .justify_between()
+            .px(14.0)
+            .py(7.0)
+            .fill(rgba(nav_bg))
+            .border_sides([0.0, 0.0, 2.5, 0.0], border_col)
+            .child(brand_wordmark)
+            .child(center_hub)
+            .child(cloud_btn);
+    }
+
+    // Active Crawl Identity Pill: makes it immediately clear which crawl run is open.
+    let (host_lbl, run_meta, status_dot, status_txt) = if let Some(run) = s.active_run() {
+        let host = short_host_label(&run.start_url);
+        let status_label = if s.running {
+            "Crawling"
+        } else if run.status.eq_ignore_ascii_case("completed") {
+            "Completed"
+        } else {
+            run.status.as_str()
+        };
+        let dot = if s.running {
+            rgba(p.gold)
+        } else if s.sounding.verdict.status_4xx_5xx > 0 {
+            rgba(p.coral)
+        } else {
+            rgba(good_bright)
+        };
+        (
+            host,
+            format!("Run #{} · {} pages", run.id, run.pages_crawled),
+            dot,
+            status_label.to_owned(),
+        )
+    } else {
+        (
+            short_host_label(&s.url_input.text),
+            format!("{} pages", s.sounding.verdict.total_pages),
+            rgba(good_bright),
+            "Active".to_owned(),
+        )
+    };
+
+    let mut active_pill = row()
+        .key("active-crawl-pill")
+        .role("button")
+        .label("Switch crawl or start a new crawl")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .h(32.0)
+        .px(11.0)
+        .gap(8.0)
+        .center_y()
+        .radius(8.0)
+        .fill(pill_bg)
+        .border(1.0, btn_border)
+        .hover_fill(pill_hover)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .on_press(|s: &mut State| s.open_crawls_hub())
+        .child(el().size(7.5, 7.5).radius(4.0).fill(status_dot))
+        .child(
+            text("CRAWL")
+                .font(TY_EYEBROW)
+                .color(rgba(sea_light)),
+        )
+        .child(
+            text(host_lbl)
+                .font(TY_LABEL)
+                .color(rgba(cream))
+                .shrink()
+                .truncate(),
+        )
+        .child(
+            text(run_meta)
+                .font(TY_MONO_SM)
+                .color(rgba(mist))
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        );
+    if vp.width >= 760.0 {
+        active_pill = active_pill.child(
+            el().px(6.5)
+                .py(1.5)
+                .radius(4.0)
+                .fill(if s.running {
+                    with_alpha(p.gold, 0.22)
+                } else {
+                    with_alpha(good_bright, 0.16)
+                })
+                .child(
+                    text(status_txt)
+                        .font(TY_EYEBROW)
+                        .color(if s.running { rgba(p.gold) } else { rgba(good_bright) }),
+                ),
+        );
+    }
+
+    let cta_bg = if s.running {
+        rgba(p.coral)
+    } else {
+        rgba(p.gold)
+    };
+    let cta_fg = if s.running {
+        rgba(cream)
+    } else {
+        rgba(navy)
+    };
+    let cta_lbl = if s.running { "Stop Crawl" } else { "Re-crawl" };
+
+    let crawl_cta = el()
+        .key("crawl-action")
+        .role("button")
+        .label(cta_lbl)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .h(30.0)
+        .px(12.0)
+        .center()
+        .radius(8.0)
+        .fill(cta_bg)
+        .border(1.5, rgba(navy))
+        .box_shadow(hard_shadow(2.0, 2.0, rgba(sea_light)))
+        .hover_fill(cta_bg.brightness(1.08))
+        .on_press(|s: &mut State| s.recrawl_active_site())
+        .child(text(cta_lbl).font(TY_LABEL).color(cta_fg));
+
+    let new_btn = nav_ctrl_btn(
+        "new-crawl-btn",
+        if vp.is_compact() { "+ New" } else { "+ New Crawl" },
+    )
+    .on_press(|s: &mut State| s.open_crawls_hub());
+
+    if vp.width >= 880.0 {
         row()
             .key("top-bar")
             .w_full()
@@ -199,16 +325,15 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
             .fill(rgba(nav_bg))
             .border_sides([0.0, 0.0, 2.5, 0.0], border_col)
             .child(brand_wordmark)
-            .child(url_bar)
+            .child(active_pill)
             .child(crawl_cta)
             .child(new_btn)
-            .child(theme_btn)
             .child(cloud_btn)
     } else {
         col()
             .key("top-bar")
             .w_full()
-            .gap(8.0)
+            .gap(7.0)
             .px(12.0)
             .py(8.0)
             .fill(rgba(nav_bg))
@@ -225,7 +350,6 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                             .gap(6.0)
                             .center_y()
                             .child(new_btn)
-                            .child(theme_btn)
                             .child(cloud_btn),
                     ),
             )
@@ -234,7 +358,7 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                     .w_full()
                     .gap(8.0)
                     .center_y()
-                    .child(url_bar)
+                    .child(active_pill)
                     .child(crawl_cta),
             )
     }
@@ -258,7 +382,26 @@ pub fn workspace_tab_bar(
         .shrink()
         .min_w(0.0)
         .gap(4.0)
-        .center_y();
+        .center_y()
+        .child(
+            el().key("ws-home-crawls")
+                .role("button")
+                .label("All Crawls & Launchpad")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .h(24.0)
+                .px(8.0)
+                .center()
+                .radius(6.0)
+                .hover_fill(rgba(p.panel))
+                .on_press(|s: &mut State| s.open_crawls_hub())
+                .child(text("< Crawls").font(TY_LABEL).color(rgba(p.sea))),
+        )
+        .child(
+            el().w(1.0)
+                .h(14.0)
+                .fill(with_alpha(p.line, if s.dark { 0.28 } else { 0.18 })),
+        );
 
     let max_tabs_visible = if vp.width < 680.0 {
         3
@@ -926,7 +1069,7 @@ pub fn crawl_config_ribbon(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
     let speed_controls = row()
         .gap(4.0)
         .center_y()
-        .child(text("SPEED").font(TY_EYEBROW).color(rgba(p.muted)))
+        .child(text("CRAWL SPEED").font(TY_EYEBROW).color(rgba(p.muted)))
         .child(quick_preset(CrawlPreset::Conservative, "Safe"))
         .child(quick_preset(CrawlPreset::Balanced, "Balanced"))
         .child(quick_preset(CrawlPreset::Fast, "Fast"))
@@ -2348,14 +2491,15 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette) -> Option<El> {
                     .child(dock_header)
                     .child(
                         text_input(&s.search_input, type_::BODY)
+                            .single_line()
                             .key("search-input")
                             .label("Filter scoped URLs")
                             .placeholder("Filter URL or title...", rgba(p.muted))
                             .color(rgba(p.ink))
                             .w(210.0)
-                            .h(26.0)
+                            .h(28.0)
                             .px(8.0)
-                            .py(4.0)
+                            .py(5.5)
                             .radius(radius::SM)
                             .fill(rgba(p.sunk))
                             .border(1.0, rgba(p.line_soft))
@@ -2532,10 +2676,15 @@ pub fn optical_bezel(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                 .on_press(|s: &mut State| s.ledger_open = !s.ledger_open),
         )
         .child(
-            action_button("export-csv-btn", "CSV", false, p)
-                .h(26.0)
-                .px(8.0)
-                .on_press(|s: &mut State| s.export_current_csv()),
+            action_button(
+                "export-csv-btn",
+                if s.csv_picker_open { "Saving..." } else { "CSV" },
+                false,
+                p,
+            )
+            .h(26.0)
+            .px(8.0)
+            .on_press(|s: &mut State| s.export_current_csv()),
         );
 
     let bezel_bg = with_alpha(p.sunk, if s.dark { 0.72 } else { 0.78 });
@@ -2587,13 +2736,14 @@ pub fn config_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
             .child(text(lbl).font(type_::LABEL).color(rgba(p.ink2)))
             .child(
                 text_input(edit, type_::BODY)
+                    .single_line()
                     .key(key)
                     .label(lbl)
                     .color(rgba(p.ink))
                     .w_full()
-                    .h(32.0)
+                    .h(34.0)
                     .px(9.0)
-                    .py(6.0)
+                    .py(8.0)
                     .radius(radius::SM)
                     .fill(rgba(p.sunk))
                     .border(1.0, rgba(p.line_soft))
@@ -2797,14 +2947,15 @@ pub fn config_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                 .center_y()
                 .child(
                     text_input(&s.cfg_weir_input, type_::BODY)
+                        .single_line()
                         .key("cfg-weir-input")
                         .label("Weir exclude pattern")
                         .placeholder("Add Weir exclude pattern (e.g. ?sort= or /tag/)", rgba(p.muted))
                         .color(rgba(p.ink))
                         .grow(1.0)
-                        .h(32.0)
+                        .h(34.0)
                         .px(9.0)
-                        .py(6.0)
+                        .py(8.0)
                         .radius(radius::SM)
                         .fill(rgba(p.sunk))
                         .border(1.0, rgba(p.line_soft))
@@ -2863,14 +3014,15 @@ pub fn connect_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
             .child(text(lbl).font(type_::LABEL).color(rgba(p.ink2)))
             .child(
                 text_input(edit, type_::BODY)
+                    .single_line()
                     .key(key)
                     .label(lbl)
                     .placeholder(placeholder, rgba(p.muted))
                     .color(rgba(p.ink))
                     .w_full()
-                    .h(34.0)
+                    .h(36.0)
                     .px(10.0)
-                    .py(7.0)
+                    .py(9.0)
                     .radius(radius::SM)
                     .fill(rgba(p.sunk))
                     .border(1.0, rgba(p.line_soft))
@@ -2964,6 +3116,488 @@ pub fn connect_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
         );
 
     el().key("connect-modal-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .fill(Color {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.52,
+        })
+        .child(card)
+}
+
+fn activity_level_color(level: ActivityLevel, p: InkwakePalette) -> Rgba8 {
+    match level {
+        ActivityLevel::Info => p.muted,
+        ActivityLevel::Working => p.sea,
+        ActivityLevel::Success => p.good,
+        ActivityLevel::Warning => p.warn,
+        ActivityLevel::Error => p.coral,
+    }
+}
+
+fn activity_level_tag(level: ActivityLevel) -> &'static str {
+    match level {
+        ActivityLevel::Info => "INFO",
+        ActivityLevel::Working => "ACTIVE",
+        ActivityLevel::Success => "DONE",
+        ActivityLevel::Warning => "WARN",
+        ActivityLevel::Error => "ERROR",
+    }
+}
+
+/// Persistent flush bottom Status Area: live operational status + Activity Log drawer toggle + Settings.
+pub fn status_area_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
+    let latest = s.activity.latest();
+    let is_working = s.running || s.verify_in_progress || s.sync_in_progress || s.csv_picker_open;
+
+    let (dot_rgb, headline, tone_fg) = if let Some(err) = &s.error_line {
+        (p.coral, err.clone(), rgba(p.coral))
+    } else if s.running {
+        (p.sea, s.status_line.clone(), rgba(p.ink))
+    } else if let Some(entry) = latest {
+        let fg = match entry.level {
+            ActivityLevel::Error => rgba(p.coral),
+            ActivityLevel::Warning => rgba(p.warn),
+            ActivityLevel::Success => rgba(p.ink),
+            ActivityLevel::Working => rgba(p.sea),
+            ActivityLevel::Info => rgba(p.ink2),
+        };
+        (activity_level_color(entry.level, p), entry.title.clone(), fg)
+    } else {
+        (p.muted, s.status_line.clone(), rgba(p.muted))
+    };
+
+    let unread = s.activity.unread_count;
+    let act_count_lbl = if s.activity_drawer_open {
+        format!("v Activity ({})", s.activity.len())
+    } else if unread > 0 {
+        format!("^ Activity ({unread} new)")
+    } else {
+        format!("^ Activity ({})", s.activity.len())
+    };
+
+    let mut left_btn = row()
+        .key("activity-toggle-btn")
+        .role("button")
+        .label("Toggle Activity Log")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h(22.0)
+        .px(7.0)
+        .gap(7.0)
+        .center_y()
+        .radius(5.0)
+        .fill(if s.activity_drawer_open {
+            rgba(p.panel)
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(rgba(p.panel))
+        .on_press(|s: &mut State| s.toggle_activity_drawer())
+        .child(
+            el().size(7.5, 7.5)
+                .radius(4.0)
+                .fill(rgba(dot_rgb)),
+        )
+        .child(
+            text(headline)
+                .font(TY_MONO_SM)
+                .color(tone_fg)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        );
+
+    if is_working {
+        left_btn = left_btn.child(
+            el().px(5.5)
+                .py(1.0)
+                .radius(4.0)
+                .fill(rgba(p.sea_soft))
+                .child(text("WORKING").font(TY_EYEBROW).color(rgba(p.sea))),
+        );
+    }
+
+    left_btn = left_btn.child(
+        el().px(6.5)
+            .py(1.5)
+            .radius(4.0)
+            .fill(if unread > 0 && !s.activity_drawer_open {
+                rgba(p.sea_soft)
+            } else {
+                rgba(p.paper)
+            })
+            .border(1.0, with_alpha(p.line, if s.dark { 0.24 } else { 0.14 }))
+            .child(
+                text(act_count_lbl)
+                    .font(TY_MONO_SM)
+                    .color(if unread > 0 && !s.activity_drawer_open {
+                        rgba(p.sea)
+                    } else {
+                        rgba(p.muted)
+                    }),
+            ),
+    );
+
+    let settings_btn = el()
+        .key("open-settings-btn")
+        .role("button")
+        .label("Open Settings and Appearance")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .h(22.0)
+        .px(8.0)
+        .center()
+        .radius(5.0)
+        .fill(if s.settings_modal_open {
+            rgba(p.sea_soft)
+        } else {
+            rgba(p.panel)
+        })
+        .border(1.0, with_alpha(p.line, if s.dark { 0.24 } else { 0.14 }))
+        .hover_fill(rgba(p.sea_soft))
+        .on_press(|s: &mut State| s.settings_modal_open = !s.settings_modal_open)
+        .child(
+            text(if s.dark {
+                "Settings · Dark"
+            } else {
+                "Settings · Light"
+            })
+            .font(TY_MONO_SM)
+            .color(rgba(p.ink2)),
+        );
+
+    let mut right = row().gap(8.0).center_y();
+    if vp.width >= 960.0 {
+        right = right.child(
+            text("Client: Rune · Core: crawl-app-api")
+                .font(TY_MONO_SM)
+                .color(rgba(p.muted)),
+        );
+    }
+    right = right.child(settings_btn);
+
+    let bar_bg = with_alpha(p.sunk, if s.dark { 0.90 } else { 0.92 });
+    let bar_border = with_alpha(p.line, if s.dark { 0.24 } else { 0.15 });
+
+    row()
+        .key("status-bar")
+        .w_full()
+        .h(28.0)
+        .px(10.0)
+        .gap(10.0)
+        .center_y()
+        .justify_between()
+        .fill(bar_bg)
+        .border_sides([1.0, 0.0, 0.0, 0.0], bar_border)
+        .child(left_btn)
+        .child(right)
+}
+
+/// Expandable Activity & Operations Drawer docked cleanly right above the bottom Status Area.
+pub fn activity_log_drawer(s: &State, p: InkwakePalette, _vp: ViewportLayout) -> Option<El> {
+    if !s.activity_drawer_open {
+        return None;
+    }
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let divider = with_alpha(p.line_soft, 0.42);
+
+    let mut list = col().w_full().gap(2.0);
+    if s.activity.is_empty() {
+        list = list.child(
+            text("No activity recorded yet.")
+                .font(TY_MONO_SM)
+                .color(rgba(p.muted))
+                .py(12.0),
+        );
+    } else {
+        for (idx, entry) in s.activity.entries().iter().rev().enumerate() {
+            if idx > 0 {
+                list = list.child(el().w_full().h(1.0).fill(divider));
+            }
+            let tone = activity_level_color(entry.level, p);
+            let mut text_col = col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text(entry.title.clone())
+                        .font(TY_LABEL)
+                        .color(rgba(p.ink))
+                        .truncate(),
+                );
+            if let Some(detail) = &entry.detail {
+                text_col = text_col.child(
+                    text(detail.clone())
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.muted))
+                        .truncate(),
+                );
+            }
+            list = list.child(
+                row()
+                    .key(format!("activity-row-{}", entry.id))
+                    .w_full()
+                    .px(8.0)
+                    .py(5.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(el().size(7.0, 7.0).radius(3.5).fill(rgba(tone)))
+                    .child(
+                        el().w(48.0).child(
+                            text(activity_level_tag(entry.level))
+                                .font(TY_EYEBROW)
+                                .color(rgba(tone)),
+                        ),
+                    )
+                    .child(text_col)
+                    .child(
+                        text(entry.age_label(now_secs))
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.muted)),
+                    ),
+            );
+        }
+    }
+
+    Some(
+        col()
+            .key("activity-log-drawer")
+            .w_full()
+            .h(180.0)
+            .px(12.0)
+            .py(8.0)
+            .gap(6.0)
+            .fill(rgba(p.panel))
+            .border_sides(
+                [1.5, 0.0, 0.0, 0.0],
+                with_alpha(p.line, if s.dark { 0.34 } else { 0.22 }),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .child(calm_heading("Activity & Operations Log", p))
+                            .child(
+                                text(format!("{} events", s.activity.len()))
+                                    .font(TY_MONO_SM)
+                                    .color(rgba(p.muted)),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .center_y()
+                            .child(
+                                action_button("activity-clear-btn", "Clear", false, p)
+                                    .h(22.0)
+                                    .px(8.0)
+                                    .on_press(|s: &mut State| s.activity.clear()),
+                            )
+                            .child(
+                                action_button("activity-hide-btn", "Hide", false, p)
+                                    .h(22.0)
+                                    .px(8.0)
+                                    .on_press(|s: &mut State| s.activity_drawer_open = false),
+                            ),
+                    ),
+            )
+            .child(
+                list.scroll(ScrollSpec::default())
+                    .w_full()
+                    .grow(1.0)
+                    .shrink()
+                    .min_h(0.0),
+            ),
+    )
+}
+
+/// Settings & Preferences Modal (Appearance Light/Dark, Navigation Policy, Default Crawl Profile).
+pub fn settings_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
+    let modal_w = (vp.width - 32.0).clamp(320.0, 500.0);
+
+    let option_card = |key: &'static str, title: &'static str, desc: &'static str, active: bool| {
+        col()
+            .key(key)
+            .role("button")
+            .label(title)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .padding(10.0)
+            .gap(3.0)
+            .radius(8.0)
+            .fill(if active { rgba(p.sea_soft) } else { rgba(p.sunk) })
+            .border(
+                if active { 1.5 } else { 1.0 },
+                if active {
+                    rgba(p.sea)
+                } else {
+                    with_alpha(p.line, if s.dark { 0.24 } else { 0.14 })
+                },
+            )
+            .hover_fill(rgba(p.sea_soft))
+            .child(text(title).font(TY_LABEL).color(rgba(p.ink)))
+            .child(
+                text(desc)
+                    .font(TY_MONO_SM)
+                    .color(rgba(p.muted))
+                    .w_full()
+                    .wrap(),
+            )
+    };
+
+    let card = col()
+        .key("settings-modal-card")
+        .w(modal_w)
+        .padding(if vp.is_compact() { 14.0 } else { 20.0 })
+        .gap(14.0)
+        .radius(12.0)
+        .fill(rgba(p.panel))
+        .border(2.0, rgba(p.line))
+        .box_shadow(hard_shadow(4.0, 4.0, ink_shadow_color(s.dark, p)))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(section_heading("Settings & Preferences", p))
+                .child(
+                    text("Local Workspace")
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.muted)),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(text("APPEARANCE").font(TY_EYEBROW).color(rgba(p.muted)))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            option_card(
+                                "settings-theme-light",
+                                "Light · Inkwake Paper",
+                                "Warm parchment canvas with deep navy ink.",
+                                !s.dark,
+                            )
+                            .on_press(|s: &mut State| s.dark = false),
+                        )
+                        .child(
+                            option_card(
+                                "settings-theme-dark",
+                                "Dark · Midnight Ocean",
+                                "Low-glare deep ocean canvas with cyan accents.",
+                                s.dark,
+                            )
+                            .on_press(|s: &mut State| s.dark = true),
+                        ),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    text("NAVIGATION & TAB POLICY")
+                        .font(TY_EYEBROW)
+                        .color(rgba(p.muted)),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            option_card(
+                                "settings-policy-smart",
+                                "Smart Tabs & Master-Detail",
+                                "Opens deduplicated tabs; left-pane clicks update split right pane.",
+                                s.workspace.open_behavior == OpenBehavior::SmartTabsAndMasterDetail,
+                            )
+                            .on_press(|s: &mut State| {
+                                s.workspace.open_behavior = OpenBehavior::SmartTabsAndMasterDetail;
+                            }),
+                        )
+                        .child(
+                            option_card(
+                                "settings-policy-inplace",
+                                "In-Place Single Pane",
+                                "Reuses current tab unless you explicitly open Split View.",
+                                s.workspace.open_behavior == OpenBehavior::InPlace,
+                            )
+                            .on_press(|s: &mut State| {
+                                s.workspace.open_behavior = OpenBehavior::InPlace;
+                            }),
+                        ),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .padding(10.0)
+                .radius(8.0)
+                .fill(rgba(p.sunk))
+                .center_y()
+                .justify_between()
+                .gap(8.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .gap(2.0)
+                        .child(
+                            text("DEFAULT CRAWL PROFILE")
+                                .font(TY_EYEBROW)
+                                .color(rgba(p.muted)),
+                        )
+                        .child(
+                            text(s.crawl_config.profile_summary())
+                                .font(TY_MONO_SM)
+                                .color(rgba(p.ink))
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    action_button("settings-open-crawl-cfg", "Edit Limits...", false, p)
+                        .h(26.0)
+                        .on_press(|s: &mut State| {
+                            s.settings_modal_open = false;
+                            s.open_config_modal();
+                        }),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .child(spacer())
+                .child(
+                    action_button("settings-close", "Done", true, p)
+                        .on_press(|s: &mut State| s.settings_modal_open = false),
+                ),
+        );
+
+    el().key("settings-modal-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
         .fill(Color {

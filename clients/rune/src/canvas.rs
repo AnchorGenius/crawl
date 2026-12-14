@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crawl_app_api::{
     CloudConnectionState, CrawlPreset, DEPTH_LABELS, InkwakePalette, IssueSeverity, OpenHint,
-    PaneSlot, SamplePageSummary, TemplateColumn, WorkspaceRoute, short_url_path,
+    PaneSlot, SamplePageSummary, TemplateColumn, WorkspaceRoute, short_host_label, short_url_path,
 };
 use rune::shape::{LineCap, Shape, StrokeStyle};
 use rune::tok::{radius, type_};
@@ -97,7 +97,7 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
         .on_press(move |s: &mut State| s.apply_preset(preset))
     };
 
-    let card_w = (vp.width - 40.0).clamp(320.0, 680.0);
+    let card_w = (vp.width - 40.0).clamp(320.0, 720.0);
     let tone_dot = if s.dark {
         with_alpha(p.sea, 0.10)
     } else {
@@ -124,7 +124,7 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                         .center_y()
                         .child(brand_emblem_tile(p))
                         .child(
-                            text("AnchorGenius Crawl · The Sounding Desk")
+                            text("Start a New Crawl")
                                 .font(TY_BRAND)
                                 .color(rgba(p.ink)),
                         ),
@@ -143,7 +143,7 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                 ),
         )
         .child(
-            text("Map your site into templates, click depth strata, and compressed root causes instead of staring at ten thousand raw spreadsheet rows.")
+            text("Map any site into templates, true BFS click depth, speed outliers, and compressed root causes. Pick a recent crawl below or enter a URL to start fresh.")
                 .font(type_::BODY)
                 .color(rgba(p.ink2))
                 .w_full()
@@ -156,6 +156,7 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                 .center_y()
                 .child(
                     text_input(&s.url_input, type_::BODY)
+                        .single_line()
                         .key("cold-url-input")
                         .label("Target URL")
                         .placeholder("https://your-site.com", rgba(p.muted))
@@ -164,18 +165,24 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                         .shrink()
                         .h(38.0)
                         .px(12.0)
-                        .py(8.0)
+                        .py(9.5)
                         .radius(radius::SM)
                         .fill(rgba(p.sunk))
                         .border(1.5, rgba(p.line_soft))
                         .focus_border(rgba(p.gold))
-                        .on_edit(|s: &mut State| &mut s.url_input),
+                        .on_edit(|s: &mut State| &mut s.url_input)
+                        .on_submit(|s: &mut State, _| s.start_or_stop_crawl()),
                 )
                 .child(
-                    action_button("cold-start-crawl", "Start Sounding", true, p)
-                        .h(38.0)
-                        .px(16.0)
-                        .on_press(|s: &mut State| s.start_or_stop_crawl()),
+                    action_button(
+                        "cold-start-crawl",
+                        if s.running { "Stop Crawl" } else { "Start Crawl" },
+                        true,
+                        p,
+                    )
+                    .h(38.0)
+                    .px(16.0)
+                    .on_press(|s: &mut State| s.start_or_stop_crawl()),
                 ),
         )
         .child(
@@ -210,7 +217,7 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                         .gap(6.0)
                         .center_y()
                         .child(
-                            text("Speed preset:")
+                            text("Crawl speed:")
                                 .font(type_::LABEL)
                                 .color(rgba(p.muted)),
                         )
@@ -237,6 +244,8 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
         let mut cards = row().key("silhouette-row").w_full().gap(10.0);
         for sil in s.silhouettes.iter().take(4) {
             let rid = sil.run_id;
+            let is_current = s.active_run_id == Some(rid);
+            let host = short_host_label(&sil.start_url);
             let mut mini_bars = row().w_full().h(26.0).gap(3.0).center_y();
             for (b_idx, (_name, share, has_err)) in sil.template_bars.iter().enumerate() {
                 let bar_color = if *has_err { rgba(p.coral) } else { rgba(p.sea) };
@@ -253,16 +262,24 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                 col()
                     .key(format!("silhouette-{rid}"))
                     .role("button")
-                    .label(format!("Open Run #{rid}"))
+                    .label(format!("Open crawl {host} Run #{rid}"))
                     .focusable(true)
                     .cursor(Cursor::Pointer)
                     .grow(1.0)
                     .shrink()
+                    .min_w(0.0)
                     .padding(11.0)
                     .gap(6.0)
                     .radius(10.0)
                     .fill(rgba(p.panel))
-                    .border(1.0, with_alpha(p.line, if s.dark { 0.30 } else { 0.20 }))
+                    .border(
+                        if is_current { 1.8 } else { 1.0 },
+                        if is_current {
+                            rgba(p.sea)
+                        } else {
+                            with_alpha(p.line, if s.dark { 0.30 } else { 0.20 })
+                        },
+                    )
                     .hover_fill(rgba(p.sunk))
                     .on_press(move |s: &mut State| {
                         s.cold_start_mode = false;
@@ -270,17 +287,31 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                     })
                     .child(mini_bars)
                     .child(
-                        text(sil.start_url.clone())
-                            .font(type_::LABEL)
-                            .color(rgba(p.ink))
-                            .truncate(),
+                        row()
+                            .w_full()
+                            .center_y()
+                            .justify_between()
+                            .gap(6.0)
+                            .child(
+                                text(host)
+                                    .font(TY_LABEL)
+                                    .color(rgba(p.ink))
+                                    .grow(1.0)
+                                    .shrink()
+                                    .truncate(),
+                            )
+                            .child(
+                                text(if is_current { "Open" } else { "View ->" })
+                                    .font(TY_MONO_SM)
+                                    .color(rgba(p.sea)),
+                            ),
                     )
                     .child(
                         text(format!(
                             "Run #{rid} · {} URLs · {} err",
                             sil.total_pages, sil.error_pages
                         ))
-                        .font(type_::LABEL)
+                        .font(TY_MONO_SM)
                         .color(if sil.error_pages > 0 {
                             rgba(p.coral)
                         } else {
@@ -295,9 +326,20 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                 .w_full()
                 .gap(8.0)
                 .child(
-                    text("Recent Site Silhouettes (click any shape to reopen)")
-                        .font(type_::LABEL)
-                        .color(rgba(p.muted)),
+                    row()
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .child(
+                            text("RECENT CRAWLS (click any crawl to inspect)")
+                                .font(TY_EYEBROW)
+                                .color(rgba(p.muted)),
+                        )
+                        .child(
+                            text(format!("{} saved", s.runs.len()))
+                                .font(TY_MONO_SM)
+                                .color(rgba(p.muted)),
+                        ),
                 )
                 .child(cards),
         );

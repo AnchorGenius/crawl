@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod theme;
 pub mod workspace;
 
@@ -31,10 +32,12 @@ pub use crawl_sync::{
     LOCAL_CRAWLER_SOURCE, OpenCrawlRequest, OpenCrawlResponse, RawPageBatchRequest, RawPageUpload,
     SyncError, SyncTransport, UrlCloudOverlay, encode_gzip_base64,
 };
+pub use activity::{ActivityEntry, ActivityLevel, ActivityLog, MAX_ACTIVITY_ENTRIES};
 pub use theme::{InkwakePalette, Rgba8};
 pub use workspace::{
     MAX_WORKSPACE_TABS, OpenBehavior, OpenHint, PageComparisonDelta, PageSection, PaneSlot,
-    StructuralCrumb, WorkspaceRoute, WorkspaceState, WorkspaceTab, short_url_path,
+    StructuralCrumb, WorkspaceRoute, WorkspaceState, WorkspaceTab, short_host_label,
+    short_url_path,
 };
 
 const SYNC_BATCH_MAX_PAGES: usize = 50;

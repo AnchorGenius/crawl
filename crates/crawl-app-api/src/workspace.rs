@@ -107,13 +107,13 @@ impl WorkspaceRoute {
     pub fn structural_path(&self) -> Vec<StructuralCrumb> {
         match self {
             Self::Overview => vec![StructuralCrumb {
-                label: "Site Overview".to_owned(),
+                label: "Site Summary".to_owned(),
                 target: Self::Overview,
                 is_current: true,
             }],
             Self::Template { template_id } => vec![
                 StructuralCrumb {
-                    label: "Site Overview".to_owned(),
+                    label: "Site Summary".to_owned(),
                     target: Self::Overview,
                     is_current: false,
                 },
@@ -127,7 +127,7 @@ impl WorkspaceRoute {
                 template_id, url, ..
             } => vec![
                 StructuralCrumb {
-                    label: "Site Overview".to_owned(),
+                    label: "Site Summary".to_owned(),
                     target: Self::Overview,
                     is_current: false,
                 },
@@ -149,7 +149,7 @@ impl WorkspaceRoute {
                 issue_scope,
             } => {
                 let mut crumbs = vec![StructuralCrumb {
-                    label: "Site Overview".to_owned(),
+                    label: "Site Summary".to_owned(),
                     target: Self::Overview,
                     is_current: false,
                 }];
@@ -179,7 +179,7 @@ impl WorkspaceRoute {
     /// Compact label for workspace tabs.
     pub fn tab_title(&self) -> String {
         match self {
-            Self::Overview => "Overview".to_owned(),
+            Self::Overview => "Site Summary".to_owned(),
             Self::Template { template_id } => template_id.clone(),
             Self::Page {
                 url, status_code, ..
@@ -739,6 +739,19 @@ pub fn short_url_path(url: &str) -> String {
         .unwrap_or_else(|| url.to_owned())
 }
 
+/// Extract clean domain/host label from a crawl start URL (e.g. `https://example.com/` -> `example.com`).
+pub fn short_host_label(url: &str) -> String {
+    let rest = url
+        .find("://")
+        .map(|i| &url[i + 3..])
+        .unwrap_or(url);
+    rest.split('/')
+        .next()
+        .unwrap_or(rest)
+        .trim_end_matches('/')
+        .to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -760,7 +773,7 @@ mod tests {
         let page = sample_page(42, "/software/*", "/software/rustfs");
         let path = page.structural_path();
         assert_eq!(path.len(), 3);
-        assert_eq!(path[0].label, "Site Overview");
+        assert_eq!(path[0].label, "Site Summary");
         assert_eq!(path[1].label, "Template: /software/*");
         assert_eq!(path[2].label, "/software/rustfs");
         assert!(path[2].is_current);

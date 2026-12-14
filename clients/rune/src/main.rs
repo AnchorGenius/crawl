@@ -19,18 +19,17 @@ mod theme;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use crawl_app_api::{
-    AppEvent, AppHandle, BridgeSimulation, CloudSyncConfig, Command, CrawlConfig, CrawlPreset,
-    InkwakePalette, OpenHint, PageComparisonDelta, PageInspectorData, PageQuery, PageSection,
-    PageSlice, PaneSlot, PathHop, RunRecord, RunSilhouette, SortColumn, SoundingReport,
-    StatusFilter, VerifyReport, WorkspaceRoute, WorkspaceState, classify_url_template,
-    detect_chrome_binary,
+    ActivityLevel, ActivityLog, AppEvent, AppHandle, BridgeSimulation, CloudSyncConfig, Command,
+    CrawlConfig, CrawlPreset, InkwakePalette, OpenHint, PageComparisonDelta, PageInspectorData,
+    PageQuery, PageSection, PageSlice, PaneSlot, PathHop, RunRecord, RunSilhouette, SortColumn,
+    SoundingReport, StatusFilter, VerifyReport, WorkspaceRoute, WorkspaceState,
+    classify_url_template, detect_chrome_binary, short_host_label,
 };
-use rune::tok::type_;
-use rune::{App, AppSpec, Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, text};
+use rune::{App, AppSpec, Cx, El, ScrollSpec, TextEdit, Tx, col, el, row};
 
 use crate::theme::{ViewportLayout, rgba, with_alpha};
 
@@ -149,6 +148,14 @@ pub struct State {
     pub cloud_org_input: TextEdit,
     pub cloud_token_input: TextEdit,
 
+    // Settings Modal, Status Area & Non-Blocking CSV Save Picker
+    pub settings_modal_open: bool,
+    pub activity: ActivityLog,
+    pub activity_drawer_open: bool,
+    csv_pick_tx: Sender<(i64, Option<PathBuf>)>,
+    csv_pick_rx: Receiver<(i64, Option<PathBuf>)>,
+    pub csv_picker_open: bool,
+
     pub running: bool,
     pub status_line: String,
     pub error_line: Option<String>,
@@ -181,6 +188,13 @@ impl State {
         cloud_org_input.replace_text("my-workspace");
 
         let chrome_available = detect_chrome_binary().is_some();
+        let (csv_pick_tx, csv_pick_rx) = mpsc::channel();
+        let mut activity = ActivityLog::new();
+        activity.push(
+            ActivityLevel::Info,
+            "Ready · Safe crawl defaults active (1.5 req/s, 2 workers, 250 pages).",
+            None,
+        );
 
         let mut state = Self {
             app,
@@ -233,8 +247,14 @@ impl State {
             cloud_website_input,
             cloud_org_input,
             cloud_token_input: TextEdit::default(),
+            settings_modal_open: false,
+            activity,
+            activity_drawer_open: false,
+            csv_pick_tx,
+            csv_pick_rx,
+            csv_picker_open: false,
             running: false,
-            status_line: "Safe conservative crawl defaults active. Enter a URL or reopen a silhouette.".into(),
+            status_line: "Ready · Safe crawl defaults active.".into(),
             error_line: None,
         };
 
@@ -265,13 +285,48 @@ impl State {
         s.url_input.replace_text("https://example-shop.test/");
         if connected {
             s.lens = OpticalLens::Demand;
-            s.status_line =
-                "Synced via ADR-0033 (0 fetch credits). Demand morph and Layer 2 bridges active."
-                    .into();
+            s.record_activity(
+                ActivityLevel::Success,
+                "Synced via ADR-0033 (0 fetch credits). Demand morph active.",
+                Some("Workspace: example-shop (pro)".into()),
+            );
         } else {
-            s.status_line = "Sounding complete: 20 URLs mapped into 6 templates.".into();
+            s.record_activity(
+                ActivityLevel::Success,
+                "Crawl Run #1 finished: 20 URLs mapped into 6 templates.",
+                Some("https://example-shop.test/".into()),
+            );
         }
+        s.activity.mark_seen();
         s.reload_runs_and_view();
+        s
+    }
+
+    fn seeded_activity_drawer(dark: bool) -> Self {
+        let mut s = Self::seeded_sounding(dark, false);
+        s.record_activity(
+            ActivityLevel::Info,
+            "Crawl speed preset set to Safe (1.5 req/s, 2 workers).",
+            None,
+        );
+        s.record_activity(
+            ActivityLevel::Success,
+            "Verify complete: 5/5 sample URLs checked live.",
+            Some("4 fixed, 1 still failing (canonical_mismatch)".into()),
+        );
+        s.record_activity(
+            ActivityLevel::Success,
+            "Exported 20 rows to CSV.",
+            Some("~/Downloads/anchorgenius-example-shop.test-run-1.csv".into()),
+        );
+        s.activity_drawer_open = true;
+        s.activity.mark_seen();
+        s
+    }
+
+    fn seeded_settings(dark: bool) -> Self {
+        let mut s = Self::seeded_sounding(dark, false);
+        s.settings_modal_open = true;
         s
     }
 
@@ -427,7 +482,12 @@ impl State {
     pub fn apply_preset(&mut self, preset: CrawlPreset) {
         preset.apply(&mut self.crawl_config);
         self.sync_config_inputs();
-        self.status_line = format!("Crawl profile set: {}", self.crawl_config.profile_summary());
+        let summary = self.crawl_config.profile_summary();
+        self.record_activity(
+            ActivityLevel::Info,
+            format!("Crawl speed set to {}", preset.short_label()),
+            Some(summary),
+        );
     }
 
     pub fn apply_config_modal(&mut self) {
@@ -444,7 +504,12 @@ impl State {
             self.crawl_config.max_depth = d.clamp(1, 25);
         }
         self.config_modal_open = false;
-        self.status_line = format!("Applied profile: {}", self.crawl_config.profile_summary());
+        let summary = self.crawl_config.profile_summary();
+        self.record_activity(
+            ActivityLevel::Success,
+            "Applied custom crawl profile.",
+            Some(summary),
+        );
     }
 
     pub fn drop_weir(&mut self, pattern: String) {
@@ -463,8 +528,10 @@ impl State {
         let _ = self.app.dispatch(Command::AddLiveWeir {
             pattern: trimmed.clone(),
         });
-        self.status_line = format!(
-            "Weir dropped for '{trimmed}': skipped during active and future crawls."
+        self.record_activity(
+            ActivityLevel::Info,
+            format!("Weir dropped for '{trimmed}'."),
+            Some("Skipped during active and future crawls.".into()),
         );
     }
 
@@ -472,7 +539,7 @@ impl State {
         self.crawl_config
             .exclude_patterns
             .retain(|p| !p.eq_ignore_ascii_case(pattern));
-        self.status_line = format!("Removed weir '{pattern}'.");
+        self.record_activity(ActivityLevel::Info, format!("Removed weir '{pattern}'."), None);
     }
 
     pub fn open_connect_modal(&mut self, intent: UnlockIntent) {
@@ -938,14 +1005,72 @@ impl State {
         self.refresh_ledger();
     }
 
+    pub fn active_run(&self) -> Option<&RunRecord> {
+        self.active_run_id
+            .and_then(|id| self.runs.iter().find(|r| r.id == id))
+    }
+
+    pub fn record_activity(
+        &mut self,
+        level: ActivityLevel,
+        title: impl Into<String>,
+        detail: Option<String>,
+    ) {
+        let title_str = title.into();
+        self.activity.push(level, title_str.clone(), detail);
+        if level == ActivityLevel::Error {
+            self.error_line = Some(title_str);
+        } else {
+            self.error_line = None;
+            self.status_line = title_str;
+        }
+    }
+
+    pub fn toggle_activity_drawer(&mut self) {
+        self.activity_drawer_open = !self.activity_drawer_open;
+        if self.activity_drawer_open {
+            self.activity.mark_seen();
+        }
+    }
+
+    pub fn open_crawls_hub(&mut self) {
+        self.cold_start_mode = true;
+        self.ledger_open = false;
+    }
+
+    pub fn return_to_active_crawl(&mut self) {
+        if self.active_run_id.is_some() {
+            self.cold_start_mode = false;
+        }
+    }
+
+    pub fn recrawl_active_site(&mut self) {
+        if self.running {
+            self.start_or_stop_crawl();
+            return;
+        }
+        if let Some(url) = self.active_run().map(|r| r.start_url.clone()) {
+            self.url_input.replace_text(&url);
+        }
+        self.start_or_stop_crawl();
+    }
+
     pub fn verify_cause(&mut self, cause_id: String, issue_code: String, urls: Vec<String>) {
         if urls.is_empty() {
-            self.status_line = "No sample URLs to verify for this cause.".into();
+            self.record_activity(
+                ActivityLevel::Warning,
+                "No sample URLs to verify for this cause.",
+                None,
+            );
             return;
         }
         self.verify_in_progress = true;
-        self.error_line = None;
-        self.status_line = format!("Verifying {} sample URL(s) live...", urls.len().min(5));
+        let sample_count = urls.len().min(5);
+        self.record_activity(
+            ActivityLevel::Working,
+            format!("Verifying {sample_count} sample URL(s) live..."),
+            Some(issue_code.clone()),
+        );
         if let Err(err) = self.app.dispatch(Command::VerifyUrls {
             cause_id,
             issue_code,
@@ -953,31 +1078,71 @@ impl State {
             render_js: self.crawl_config.render_js,
         }) {
             self.verify_in_progress = false;
-            self.error_line = Some(err.to_string());
+            self.record_activity(ActivityLevel::Error, err.to_string(), None);
         }
     }
 
     pub fn copy_artifact(&mut self, notice: &str, content: String) {
         let _ = content;
-        self.status_line = notice.to_owned();
+        self.record_activity(ActivityLevel::Success, notice.to_owned(), None);
     }
 
     pub fn export_current_csv(&mut self) {
-        self.error_line = None;
+        if self.csv_picker_open {
+            return;
+        }
         let Some(run_id) = self.active_run_id else {
-            self.error_line = Some("No crawl run selected to export.".into());
+            self.record_activity(
+                ActivityLevel::Warning,
+                "No crawl run open to export.",
+                None,
+            );
             return;
         };
-        let path = PathBuf::from(format!("anchorgenius-crawl-run-{run_id}.csv"));
+        let host = self
+            .active_run()
+            .map(|r| short_host_label(&r.start_url))
+            .unwrap_or_else(|| "site".into())
+            .replace([':', '/', '\\', ' '], "-");
+        let default_name = format!("anchorgenius-{host}-run-{run_id}.csv");
+        self.csv_picker_open = true;
+        self.record_activity(
+            ActivityLevel::Working,
+            "Choose save location for CSV export...",
+            Some(default_name.clone()),
+        );
+
+        let tx = self.csv_pick_tx.clone();
+        thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .set_title("Export Crawl CSV")
+                .set_file_name(&default_name)
+                .add_filter("CSV Spreadsheet", &["csv"])
+                .save_file();
+            let _ = tx.send((run_id, picked));
+        });
+    }
+
+    pub fn export_csv_to_path(&mut self, run_id: i64, path: PathBuf) {
+        let path_str = path.display().to_string();
+        self.record_activity(
+            ActivityLevel::Working,
+            format!("Exporting Run #{run_id} to CSV..."),
+            Some(path_str),
+        );
         if let Err(err) = self.app.dispatch(Command::ExportCsv { run_id, path }) {
-            self.error_line = Some(err.to_string());
+            self.record_activity(ActivityLevel::Error, err.to_string(), None);
         }
     }
 
     pub fn submit_cloud_sync(&mut self) {
         self.error_line = None;
         let Some(run_id) = self.active_run_id else {
-            self.error_line = Some("Run a local crawl before syncing to AnchorGenius Cloud.".into());
+            self.record_activity(
+                ActivityLevel::Warning,
+                "Run a local crawl before syncing to AnchorGenius Cloud.",
+                None,
+            );
             return;
         };
         let base_url = self.cloud_url_input.text.trim().to_owned();
@@ -985,7 +1150,11 @@ impl State {
         let org_slug = self.cloud_org_input.text.trim().to_owned();
         let bearer_token = self.cloud_token_input.text.trim().to_owned();
         if base_url.is_empty() || website_id.is_empty() || bearer_token.is_empty() {
-            self.error_line = Some("Fill API URL, Website ID, and API token to sync.".into());
+            self.record_activity(
+                ActivityLevel::Error,
+                "Fill API URL, Website ID, and API token to sync.",
+                None,
+            );
             return;
         }
         let cfg = CloudSyncConfig {
@@ -1003,10 +1172,14 @@ impl State {
             Ok(()) => {
                 self.sync_in_progress = true;
                 self.connect_modal_open = false;
-                self.status_line = format!("Syncing Run #{run_id} via ADR-0033...");
+                self.record_activity(
+                    ActivityLevel::Working,
+                    format!("Syncing Run #{run_id} via ADR-0033..."),
+                    None,
+                );
             }
             Err(err) => {
-                self.error_line = Some(err.to_string());
+                self.record_activity(ActivityLevel::Error, err.to_string(), None);
             }
         }
     }
@@ -1015,13 +1188,17 @@ impl State {
         self.error_line = None;
         if self.running {
             let _ = self.app.dispatch(Command::CancelCrawl);
-            self.status_line = "Cancelling active crawl...".into();
+            self.record_activity(ActivityLevel::Warning, "Cancelling active crawl...", None);
             return;
         }
 
         let target = self.url_input.text.trim().to_owned();
         if target.is_empty() {
-            self.error_line = Some("Enter a full http:// or https:// URL first.".into());
+            self.record_activity(
+                ActivityLevel::Error,
+                "Enter a full http:// or https:// URL first.",
+                None,
+            );
             return;
         }
 
@@ -1036,16 +1213,20 @@ impl State {
                 self.bridge_sim = None;
                 self.last_verify = None;
                 self.running = true;
-                self.status_line = format!(
-                    "Sounding {target} ({:.1} req/s, {} workers, max {} pages)...",
-                    self.crawl_config.requests_per_second,
-                    self.crawl_config.concurrency,
-                    self.crawl_config.max_pages
+                self.record_activity(
+                    ActivityLevel::Working,
+                    format!("Started Crawl Run #{run_id} on {}", short_host_label(&target)),
+                    Some(format!(
+                        "{:.1} req/s · {} workers · max {} pages",
+                        self.crawl_config.requests_per_second,
+                        self.crawl_config.concurrency,
+                        self.crawl_config.max_pages
+                    )),
                 );
                 self.reload_runs_and_view();
             }
             Err(err) => {
-                self.error_line = Some(err.to_string());
+                self.record_activity(ActivityLevel::Error, err.to_string(), None);
             }
         }
     }
@@ -1060,6 +1241,16 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
         dirty = true;
     }
 
+    while let Ok((run_id, picked)) = s.csv_pick_rx.try_recv() {
+        dirty = true;
+        s.csv_picker_open = false;
+        if let Some(path) = picked {
+            s.export_csv_to_path(run_id, path);
+        } else {
+            s.record_activity(ActivityLevel::Info, "CSV export cancelled.", None);
+        }
+    }
+
     while let Ok(ev) = s.events_rx.try_recv() {
         dirty = true;
         match ev {
@@ -1067,7 +1258,11 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 s.active_run_id = Some(run_id);
                 s.cold_start_mode = false;
                 s.running = true;
-                s.status_line = format!("Sounding #{run_id} live on {start_url}");
+                s.record_activity(
+                    ActivityLevel::Working,
+                    format!("Crawling Run #{run_id} on {}", short_host_label(&start_url)),
+                    Some(start_url),
+                );
                 s.reload_runs_and_view();
             }
             AppEvent::CrawlProgress {
@@ -1078,9 +1273,8 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
             } => {
                 s.active_run_id = Some(run_id);
                 s.status_line = format!(
-                    "Mapped {pages_crawled} pages ({pages_failed} failed) | {last_url}"
+                    "Crawling {pages_crawled} pages ({pages_failed} failed) · {last_url}"
                 );
-                // Recompute Sounding Canvas smoothly during live crawl (every page up to 25, then every 5)
                 if pages_crawled <= 25 || pages_crawled.is_multiple_of(5) {
                     s.refresh_sounding_and_ledger();
                 }
@@ -1093,24 +1287,47 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
             } => {
                 s.active_run_id = Some(run_id);
                 s.running = false;
-                s.status_line = format!(
-                    "Run #{run_id} {status}: {pages_crawled} pages ({pages_failed} failed)."
+                s.record_activity(
+                    if pages_failed > 0 {
+                        ActivityLevel::Warning
+                    } else {
+                        ActivityLevel::Success
+                    },
+                    format!("Run #{run_id} {status}: {pages_crawled} pages ({pages_failed} failed)."),
+                    None,
                 );
                 s.reload_runs_and_view();
             }
             AppEvent::WeirAdded { pattern } => {
-                s.status_line = format!("Active Weir clamping '{pattern}'.");
+                s.record_activity(
+                    ActivityLevel::Info,
+                    format!("Active Weir clamping '{pattern}'."),
+                    None,
+                );
             }
             AppEvent::VerifyCompleted(report) => {
                 s.verify_in_progress = false;
-                s.status_line = format!(
-                    "Verify complete: {}/{} passed ({} still failing).",
-                    report.fixed, report.checked, report.still_failing
+                let level = if report.still_failing == 0 {
+                    ActivityLevel::Success
+                } else {
+                    ActivityLevel::Warning
+                };
+                s.record_activity(
+                    level,
+                    format!(
+                        "Verify complete: {}/{} passed ({} still failing).",
+                        report.fixed, report.checked, report.still_failing
+                    ),
+                    Some(report.issue_code.clone()),
                 );
                 s.last_verify = Some(report);
             }
             AppEvent::CsvExported { rows, path, .. } => {
-                s.status_line = format!("Exported {rows} rows to {}.", path.display());
+                s.record_activity(
+                    ActivityLevel::Success,
+                    format!("Exported {rows} rows to CSV."),
+                    Some(path.display().to_string()),
+                );
             }
             AppEvent::SyncCompleted {
                 run_id,
@@ -1121,15 +1338,17 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 s.sync_in_progress = false;
                 s.active_run_id = Some(run_id);
                 s.lens = OpticalLens::Demand;
-                s.status_line = format!(
-                    "Synced run #{run_id}: {pages_uploaded} pages uploaded, {overlays_applied} GSC/Layer 2 overlays active."
+                s.record_activity(
+                    ActivityLevel::Success,
+                    format!("Synced Run #{run_id}: {pages_uploaded} pages uploaded."),
+                    Some(format!("{overlays_applied} GSC / Layer 2 overlays active")),
                 );
                 s.refresh_sounding_and_ledger();
             }
             AppEvent::Error { message } => {
                 s.sync_in_progress = false;
                 s.verify_in_progress = false;
-                s.error_line = Some(message);
+                s.record_activity(ActivityLevel::Error, message, None);
             }
         }
     }
@@ -1283,38 +1502,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let p = InkwakePalette::for_mode(s.dark);
     let vp = ViewportLayout::from_size(cx.window_size());
 
-    let mut status_bar = row()
-        .key("status-bar")
-        .w_full()
-        .center_y()
-        .justify_between()
-        .gap(8.0)
-        .px(4.0)
-        .child(
-            text(
-                s.error_line
-                    .as_deref()
-                    .unwrap_or(s.status_line.as_str())
-                    .to_owned(),
-            )
-            .font(type_::LABEL)
-            .color(if s.error_line.is_some() {
-                rgba(p.coral)
-            } else {
-                rgba(p.muted)
-            })
-            .grow(1.0)
-            .shrink()
-            .truncate(),
-        );
-    if vp.width >= 780.0 {
-        status_bar = status_bar.child(
-            text("The Sounding Desk · Client: Rune · Core: crawl-app-api")
-                .font(type_::LABEL)
-                .color(rgba(p.muted)),
-        );
-    }
-
     let is_cold = s.cold_start_mode || s.active_run_id.is_none();
     let split_active = !is_cold && s.workspace.is_split() && vp.width >= 1040.0;
     let active_pane = if s.workspace.is_split() {
@@ -1340,16 +1527,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .gap(vp.gap());
 
     if is_cold {
-        workspace = workspace
-            .child(panels::crawl_config_ribbon(s, p, vp))
-            .child(canvas::cold_start_view(s, p, vp))
-            .child(status_bar);
+        workspace = workspace.child(canvas::cold_start_view(s, p, vp));
     } else if split_active {
         if let Some(delta) = s.active_comparison_delta() {
             workspace = workspace.child(panels::page_comparison_delta_bar(&delta, s.dark, p, vp));
         }
         let pane_w = ((vp.width - vp.shell_pad() * 2.0 - 10.0) * 0.5 - 14.0).max(340.0);
-        let pane_h = (vp.height - 155.0).max(400.0);
+        let pane_h = (vp.height - 160.0).max(400.0);
         let pane_vp = ViewportLayout::from_size((pane_w, pane_h));
         workspace = workspace.child(
             row()
@@ -1374,9 +1558,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         if either_is_overview {
             workspace = workspace.child(panels::optical_bezel(s, p, vp));
         }
-        workspace = workspace.child(status_bar);
     } else {
-        let single_vp = ViewportLayout::from_size((vp.width, (vp.height - 32.0).max(420.0)));
+        let drawer_h = if s.activity_drawer_open { 180.0 } else { 0.0 }
+            + if s.ledger_open { 215.0 } else { 0.0 };
+        let single_vp =
+            ViewportLayout::from_size((vp.width, (vp.height - 38.0 - drawer_h).max(320.0)));
         workspace = workspace.child(render_pane(s, p, active_pane, single_vp, false));
         if let Some(drawer) = panels::scoped_ledger_drawer(s, p) {
             workspace = workspace.child(drawer);
@@ -1387,7 +1573,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         ) {
             workspace = workspace.child(panels::optical_bezel(s, p, vp));
         }
-        workspace = workspace.child(status_bar);
     }
 
     let mut shell = col()
@@ -1405,6 +1590,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         ));
     }
     shell = shell.child(workspace);
+    if let Some(act_drawer) = panels::activity_log_drawer(s, p, vp) {
+        shell = shell.child(act_drawer);
+    }
+    shell = shell.child(panels::status_area_bar(s, p, vp));
 
     let mut root = el().key("root").w_full().h_full().child(shell);
     if s.config_modal_open {
@@ -1412,6 +1601,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     if s.connect_modal_open {
         root = root.child(panels::connect_modal(s, p, vp));
+    }
+    if s.settings_modal_open {
+        root = root.child(panels::settings_modal(s, p, vp));
     }
     root
 }
@@ -1437,6 +1629,8 @@ fn spec() -> AppSpec<State> {
             ("split-compare-dark", |s| {
                 *s = State::seeded_split_compare(true)
             }),
+            ("activity-drawer", |s| *s = State::seeded_activity_drawer(false)),
+            ("settings", |s| *s = State::seeded_settings(false)),
             ("flow", |s| *s = State::seeded_flow(false)),
             ("connected", |s| *s = State::seeded_sounding(false, true)),
             ("connected-dark", |s| *s = State::seeded_sounding(true, true)),
@@ -1469,11 +1663,11 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crawl_app_api::PageRow;
+    use crawl_app_api::{OpenBehavior, PageRow};
     use rune::{Env, Runtime};
 
     #[test]
-    fn sounding_desk_renders_templates_verdict_and_toggles_theme() {
+    fn sounding_desk_renders_active_crawl_header_settings_and_activity_drawer() {
         let mut rt = Runtime::new(
             State::seeded_sounding(false, false),
             view,
@@ -1485,19 +1679,59 @@ mod tests {
         );
         rt.frame(0.0);
 
+        assert!(rt.find("active-crawl-pill").is_some());
+        assert!(rt.find("theme-toggle").is_none(), "Dark button removed from top bar");
+        assert!(rt.find("ws-home-crawls").is_some());
         assert!(rt.find("workspace-tab-bar").is_some());
         assert!(rt.find("verdict-strip").is_some());
         assert!(rt.find("crawl-config-ribbon").is_some());
         assert!(rt.find("sounding-canvas-pane").is_some());
         assert!(rt.find("cause-card-1").is_some());
         assert!(rt.find("proof-bench").is_some());
+        assert!(rt.find("status-bar").is_some());
         assert!(!rt.state.ledger_open, "raw ledger stays tucked by default");
 
-        let (dx, dy) = rt.find("theme-toggle").expect("theme toggle");
+        // Open Settings modal from bottom Status Area and switch theme + navigation policy
+        let (sx, sy) = rt.find("open-settings-btn").expect("settings button");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.settings_modal_open);
+        assert!(rt.find("settings-modal-card").is_some());
+
+        let (dx, dy) = rt.find("settings-theme-dark").expect("dark theme option");
         rt.pointer_down(dx, dy);
         rt.pointer_up(dx, dy);
         rt.frame(1.0 / 60.0);
         assert!(rt.state.dark);
+
+        let (px, py) = rt.find("settings-policy-inplace").expect("in-place policy option");
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.workspace.open_behavior, OpenBehavior::InPlace);
+
+        let (cx, cy) = rt.find("settings-close").expect("close settings");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.settings_modal_open);
+
+        // Expand Activity Log drawer from Status Area
+        let (ax, ay) = rt.find("activity-toggle-btn").expect("activity toggle");
+        rt.pointer_down(ax, ay);
+        rt.pointer_up(ax, ay);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.activity_drawer_open);
+        assert!(rt.find("activity-log-drawer").is_some());
+
+        // Jump to Crawls Hub via < Crawls button
+        let (hx, hy) = rt.find("ws-home-crawls").expect("crawls home button");
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.cold_start_mode);
+        assert!(rt.find("cold-start-sheet").is_some());
     }
 
     #[test]
