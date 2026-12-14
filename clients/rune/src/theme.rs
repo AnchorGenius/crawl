@@ -1,0 +1,435 @@
+use crawl_app_api::{InkwakePalette, Rgba8, VerdictTone};
+use rune::shape::{LineCap, Shape};
+use rune::tok::{Family, TextStyle};
+use rune::{Color, Cursor, El, Icon, Shadow, canvas_with, col, el, icon, row, text};
+
+/// Official AnchorGenius sailboat + golden sun + sea wave emblem (multi-color SVG).
+pub static AG_EMBLEM: Icon = Icon::svg("ag-emblem", include_str!("../assets/emblem.svg"));
+
+/// Self-hosted OFL AnchorGenius brand fonts matching `resources/css/themes/fonts.css`.
+pub const BRAND_FONTS: &[&[u8]] = &[
+    include_bytes!("../assets/fonts/hanken-grotesk-latin-wght-normal.woff2"),
+    include_bytes!("../assets/fonts/space-grotesk-latin-wght-normal.woff2"),
+    include_bytes!("../assets/fonts/jetbrains-mono-regular.woff2"),
+    include_bytes!("../assets/fonts/jetbrains-mono-bold.woff2"),
+];
+
+pub const BRAND_FAMILIES: (&str, &str) = (
+    "Hanken Grotesk, Hanken Grotesk Variable, Inter",
+    "JetBrains Mono, JetBrains Mono Variable, ui-monospace",
+);
+
+const CAPTION_FAMILY: Family =
+    Family::Named("Space Grotesk, Space Grotesk Variable, Hanken Grotesk");
+
+// Authentic AnchorGenius Inkwake Typography Scale (Hanken Grotesk + Space Grotesk + JetBrains Mono)
+pub const TY_HERO: TextStyle = TextStyle::new(28.0, 850.0)
+    .tracking(-0.7)
+    .features("'tnum' 1");
+pub const TY_PAGE_TITLE: TextStyle = TextStyle::new(20.0, 800.0).tracking(-0.35);
+pub const TY_URL_HERO: TextStyle = TextStyle::new(13.5, 600.0)
+    .mono()
+    .features("'tnum' 1");
+pub const TY_SERP_TITLE: TextStyle = TextStyle::new(15.5, 650.0);
+pub const TY_BRAND: TextStyle = TextStyle::new(16.5, 700.0)
+    .family(CAPTION_FAMILY)
+    .tracking(-0.2);
+pub const TY_CARD_TITLE: TextStyle = TextStyle::new(14.0, 750.0)
+    .family(CAPTION_FAMILY)
+    .tracking(-0.15);
+pub const TY_BODY: TextStyle = TextStyle::new(13.0, 450.0);
+pub const TY_LABEL: TextStyle = TextStyle::new(12.0, 600.0).family(CAPTION_FAMILY);
+pub const TY_EYEBROW: TextStyle = TextStyle::new(10.5, 700.0)
+    .family(CAPTION_FAMILY)
+    .tracking(0.65);
+pub const TY_MONO: TextStyle = TextStyle::new(11.5, 500.0)
+    .mono()
+    .features("'tnum' 1");
+pub const TY_MONO_SM: TextStyle = TextStyle::new(10.8, 500.0)
+    .mono()
+    .features("'tnum' 1");
+
+pub fn srgb_byte_to_linear(byte: u8) -> f32 {
+    let s = f32::from(byte) / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+pub fn rgba(c: Rgba8) -> Color {
+    Color {
+        r: srgb_byte_to_linear(c.r),
+        g: srgb_byte_to_linear(c.g),
+        b: srgb_byte_to_linear(c.b),
+        a: f32::from(c.a) / 255.0,
+    }
+}
+
+pub fn with_alpha(c: Rgba8, alpha: f32) -> Color {
+    Color {
+        r: srgb_byte_to_linear(c.r),
+        g: srgb_byte_to_linear(c.g),
+        b: srgb_byte_to_linear(c.b),
+        a: alpha.clamp(0.0, 1.0),
+    }
+}
+
+/// True zero-blur Inkwake hard offset cel shadow (`x y 0 color`).
+pub const fn hard_shadow(x: f32, y: f32, color: Color) -> Shadow {
+    Shadow {
+        x,
+        y,
+        blur: 0.0,
+        spread: 0.0,
+        color,
+        inset: false,
+    }
+}
+
+/// Detects dark mode from the palette token (`paper` is midnight ocean in dark mode).
+pub const fn is_dark_palette(p: InkwakePalette) -> bool {
+    p.paper.r < 0x40
+}
+
+/// Signature Inkwake sheet shadow color (`#0B1F3A` in light, `rgba(98, 199, 234, 0.34)` in dark).
+pub fn ink_shadow_color(dark: bool, p: InkwakePalette) -> Color {
+    if dark {
+        with_alpha(p.sea, 0.34)
+    } else {
+        rgba(p.ink)
+    }
+}
+
+/// Signature Inkwake primary button shadow (`#E8B04B` gold in light, `#62C7EA` cyan in dark).
+pub fn cta_shadow_color(dark: bool, p: InkwakePalette) -> Color {
+    if dark {
+        rgba(p.sea)
+    } else {
+        rgba(p.gold)
+    }
+}
+
+/// Subtle Inkwake halftone screentone dot pattern (`radial-gradient` cel texture, capped under 8%).
+pub fn screentone_shape(size: [f32; 2], dot_color: Color, step: f32, r: f32) -> Shape {
+    let mut shape = Shape::new();
+    let w = size[0];
+    let h = size[1];
+    if w <= 2.0 || h <= 2.0 || step < 4.0 {
+        return shape;
+    }
+    let mut y = step * 0.5;
+    while y < h {
+        let mut x = step * 0.5;
+        while x < w {
+            shape = shape.rounded_rect([x - r, y - r, r * 2.0, r * 2.0], r, dot_color);
+            x += step;
+        }
+        y += step;
+    }
+    shape
+}
+
+/// Authentic Inkwake cel panel: crisp `2px` ink frame + `4px 4px 0` hard offset shadow.
+pub fn card_col(key: impl Into<String>, dark: bool, p: InkwakePalette) -> El {
+    col()
+        .key(key.into())
+        .radius(12.0)
+        .fill(rgba(p.panel))
+        .border(if dark { 1.5 } else { 2.0 }, rgba(p.line))
+        .box_shadow(hard_shadow(4.0, 4.0, ink_shadow_color(dark, p)))
+}
+
+/// Compact Inkwake KPI tile: `1.5px` crisp ink frame + `3px 3px 0` hard offset shadow.
+pub fn kpi_tile_col(key: impl Into<String>, dark: bool, p: InkwakePalette) -> El {
+    col()
+        .key(key.into())
+        .radius(11.0)
+        .fill(rgba(p.panel))
+        .border(1.5, rgba(p.line))
+        .box_shadow(hard_shadow(3.0, 3.0, ink_shadow_color(dark, p)))
+}
+
+/// Official AnchorGenius emblem tile: cream square, ink outline, gold hard offset shadow.
+pub fn brand_emblem_tile(p: InkwakePalette) -> El {
+    let cream = Rgba8::rgb(0xF7, 0xF4, 0xEC);
+    let navy = Rgba8::rgb(0x0B, 0x1F, 0x3A);
+    el().size(34.0, 34.0)
+        .radius(8.0)
+        .fill(rgba(cream))
+        .border(2.0, rgba(navy))
+        .box_shadow(hard_shadow(2.0, 2.0, rgba(p.gold)))
+        .center()
+        .child(icon(&AG_EMBLEM, 26.0))
+}
+
+/// Signature Inkwake gold glint dot (`.glint`: gold fill + crisp ink outline).
+pub fn glint_dot(p: InkwakePalette) -> El {
+    el().size(9.0, 9.0)
+        .radius(5.0)
+        .fill(rgba(p.gold))
+        .border(1.5, rgba(p.line))
+}
+
+/// Section card heading with signature Inkwake gold glint mark.
+pub fn section_heading(title: impl Into<String>, p: InkwakePalette) -> El {
+    row()
+        .gap(7.0)
+        .center_y()
+        .child(glint_dot(p))
+        .child(text(title.into()).font(TY_CARD_TITLE).color(rgba(p.ink)))
+}
+
+/// Crisp GPU radial health score gauge (0..=100) with bold Inkwake ink rim & tabular numeral.
+pub fn health_ring_gauge(score: u8, tone: VerdictTone, dark: bool, p: InkwakePalette) -> El {
+    let frac = (f32::from(score) / 100.0).clamp(0.02, 1.0);
+    let accent = match tone {
+        VerdictTone::Healthy => p.good,
+        VerdictTone::Caution => p.gold,
+        VerdictTone::AtRisk => p.coral,
+    };
+    let track = if dark {
+        with_alpha(p.line, 0.28)
+    } else {
+        rgba(p.sunk)
+    };
+    let fg = rgba(accent);
+    let rim = rgba(p.line);
+
+    let ring = canvas_with(move |size, _| {
+        let mut shape = Shape::new();
+        let cx = size[0] * 0.5;
+        let cy = size[1] * 0.5;
+        let r = (size[0].min(size[1]) * 0.5 - 4.5).max(8.0);
+
+        let build_arc = |steps: usize, end_frac: f32| -> String {
+            let mut path = String::new();
+            let start = -std::f32::consts::FRAC_PI_2;
+            let sweep = std::f32::consts::TAU * end_frac;
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                let a = start + sweep * t;
+                let x = cx + r * a.cos();
+                let y = cy + r * a.sin();
+                if i == 0 {
+                    path.push_str(&format!("M {x:.2} {y:.2}"));
+                } else {
+                    path.push_str(&format!(" L {x:.2} {y:.2}"));
+                }
+            }
+            path
+        };
+
+        // Crisp ink outer rim for comic-instrument gauge look
+        shape = shape.stroke_svg(&build_arc(48, 1.0), 7.6, LineCap::Round, rim);
+        shape = shape.stroke_svg(&build_arc(48, 1.0), 5.0, LineCap::Round, track);
+        shape = shape.stroke_svg(
+            &build_arc((48.0 * frac).ceil().max(6.0) as usize, frac),
+            5.2,
+            LineCap::Round,
+            fg,
+        );
+        shape
+    })
+    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
+
+    el().size(56.0, 56.0)
+        .child(ring)
+        .child(
+            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .center()
+                .child(
+                    text(score.to_string())
+                        .font(TextStyle::new(16.5, 850.0).features("'tnum' 1"))
+                        .color(rgba(p.ink)),
+                ),
+        )
+}
+
+/// Tactile Inkwake button: primary gets `3px 3px 0 #E8B04B` gold hard shadow; secondary gets `2px 2px 0` ink shadow.
+pub fn action_button(key: &'static str, label: &str, primary: bool, p: InkwakePalette) -> El {
+    let dark = is_dark_palette(p);
+    let bg = if primary {
+        rgba(p.primary_bg)
+    } else {
+        rgba(p.panel)
+    };
+    let fg = if primary {
+        rgba(p.primary_fg)
+    } else {
+        rgba(p.ink)
+    };
+    let shadow = if primary {
+        hard_shadow(3.0, 3.0, cta_shadow_color(dark, p))
+    } else {
+        hard_shadow(2.0, 2.0, ink_shadow_color(dark, p))
+    };
+    el().key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .h(30.0)
+        .px(12.0)
+        .center()
+        .radius(8.0)
+        .fill(bg)
+        .border(1.5, rgba(p.line))
+        .box_shadow(shadow)
+        .hover_fill(if primary {
+            bg.brightness(1.12)
+        } else {
+            rgba(p.sunk)
+        })
+        .child(text(label).font(TY_LABEL).color(fg))
+}
+
+/// Tactile Inkwake pill / segmented tab: active state gets bold ink fill + gold hard offset shadow.
+pub fn pill(
+    key: impl Into<String>,
+    label: &str,
+    active: bool,
+    _accent: Rgba8,
+    _accent_soft: Rgba8,
+    p: InkwakePalette,
+) -> El {
+    let dark = is_dark_palette(p);
+    let k = key.into();
+    let mut b = el()
+        .key(k)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .h(27.0)
+        .px(11.0)
+        .center()
+        .radius(999.0)
+        .fill(if active {
+            rgba(p.primary_bg)
+        } else {
+            rgba(p.panel)
+        })
+        .border(
+            1.5,
+            if active {
+                rgba(p.line)
+            } else {
+                with_alpha(p.line, if dark { 0.45 } else { 0.35 })
+            },
+        )
+        .hover_fill(if active {
+            rgba(p.primary_bg).brightness(1.1)
+        } else {
+            rgba(p.sunk)
+        })
+        .child(
+            text(label)
+                .font(TY_LABEL)
+                .color(if active {
+                    rgba(p.primary_fg)
+                } else {
+                    rgba(p.ink2)
+                }),
+        );
+    if active {
+        b = b.box_shadow(hard_shadow(2.0, 2.0, cta_shadow_color(dark, p)));
+    }
+    b
+}
+
+pub fn status_badge(code: u16, hops: usize, p: InkwakePalette) -> El {
+    let (bg, fg, border_c) = if code >= 400 || code == 0 {
+        (rgba(p.coral_soft), rgba(p.coral), rgba(p.coral))
+    } else if hops > 0 || (300..400).contains(&code) {
+        (rgba(p.warn_soft), rgba(p.warn), rgba(p.warn))
+    } else {
+        (rgba(p.good_soft), rgba(p.good), rgba(p.good))
+    };
+    let label = if code == 0 {
+        "ERR".to_owned()
+    } else if hops > 0 {
+        format!("{code} ({hops}h)")
+    } else {
+        code.to_string()
+    };
+    el().px(6.5)
+        .py(2.0)
+        .radius(5.0)
+        .fill(bg)
+        .border(1.0, border_c)
+        .child(text(label).font(TY_MONO_SM).color(fg))
+}
+
+pub fn verdict_tone_colors(tone: VerdictTone, p: InkwakePalette) -> (Color, Color, &'static str) {
+    match tone {
+        VerdictTone::AtRisk => (rgba(p.coral_soft), rgba(p.coral), "AT RISK"),
+        VerdictTone::Caution => (rgba(p.warn_soft), rgba(p.warn), "CAUTION"),
+        VerdictTone::Healthy => (rgba(p.good_soft), rgba(p.good), "HEALTHY"),
+    }
+}
+
+/// Joyful AnchorGenius Inkwake nautical palette per template lane (matches `inkwake.css` chart tokens).
+pub fn template_palette_rgba8(idx: usize, is_trap: bool, dark: bool, p: InkwakePalette) -> Rgba8 {
+    if is_trap {
+        return p.warn;
+    }
+    const LIGHT: [Rgba8; 6] = [
+        Rgba8::rgb(0x0B, 0x1F, 0x3A), // Inkwake Deep Navy (CORE)
+        Rgba8::rgb(0x1F, 0x5A, 0x87), // Inkwake Deep Sea Blue (Primary)
+        Rgba8::rgb(0x1E, 0x6B, 0x45), // Inkwake Kelp Emerald
+        Rgba8::rgb(0xE8, 0xB0, 0x4B), // Inkwake Anchor Gold
+        Rgba8::rgb(0xE0, 0x5A, 0x47), // Inkwake Buoy Coral
+        Rgba8::rgb(0x4C, 0x7E, 0xA8), // Inkwake Coastal Cerulean
+    ];
+    const DARK: [Rgba8; 6] = [
+        Rgba8::rgb(0x7F, 0xA8, 0xC9), // Luminous Sea Mist
+        Rgba8::rgb(0x62, 0xC7, 0xEA), // Luminous Inkwake Cyan
+        Rgba8::rgb(0x7F, 0xDC, 0xA8), // Luminous Kelp Mint
+        Rgba8::rgb(0xF4, 0xC2, 0x5B), // Luminous Anchor Gold
+        Rgba8::rgb(0xFF, 0x8E, 0x7A), // Luminous Buoy Coral
+        Rgba8::rgb(0x93, 0xB8, 0xE6), // Luminous Sky Blue
+    ];
+    let pal = if dark { &DARK } else { &LIGHT };
+    pal[idx % pal.len()]
+}
+
+/// Horizontal consistency meter for the Template X-Ray panel with crisp ink framing.
+pub fn contract_meter(key: &'static str, label: &'static str, pct: f32, p: InkwakePalette) -> El {
+    let clamped = pct.clamp(0.0, 100.0);
+    let tone = if clamped >= 95.0 {
+        rgba(p.good)
+    } else if clamped >= 70.0 {
+        rgba(p.warn)
+    } else {
+        rgba(p.coral)
+    };
+    let filled_grow = (clamped / 100.0).max(0.02);
+    let empty_grow = (1.0 - clamped / 100.0).max(0.0);
+
+    row()
+        .key(key)
+        .w_full()
+        .h(17.0)
+        .gap(8.0)
+        .center_y()
+        .child(text(label).font(TY_MONO_SM).color(rgba(p.ink2)).w(76.0))
+        .child(
+            row()
+                .grow(1.0)
+                .h(7.0)
+                .radius(4.0)
+                .fill(rgba(p.panel))
+                .border(1.0, with_alpha(p.line, 0.35))
+                .child(el().grow(filled_grow).h_full().radius(3.0).fill(tone))
+                .child(el().grow(empty_grow).h_full()),
+        )
+        .child(
+            text(format!("{clamped:.0}%"))
+                .font(TY_MONO_SM)
+                .color(tone)
+                .w(36.0),
+        )
+}

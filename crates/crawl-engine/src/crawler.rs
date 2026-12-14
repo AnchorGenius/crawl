@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
@@ -61,7 +61,59 @@ impl HostPacer {
     }
 }
 
-/// Async breadth-first SEO crawler supporting cancellation, politeness, and pluggable renderers.
+/// Thread-safe set of URL exclude patterns (Weirs) that can be updated mid-crawl.
+#[derive(Clone, Default)]
+pub struct LiveWeirs {
+    patterns: Arc<RwLock<Vec<String>>>,
+}
+
+impl LiveWeirs {
+    pub fn from_patterns(patterns: &[String]) -> Self {
+        let cleaned: Vec<String> = patterns
+            .iter()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect();
+        Self {
+            patterns: Arc::new(RwLock::new(cleaned)),
+        }
+    }
+
+    pub fn add(&self, pattern: impl Into<String>) {
+        let norm = pattern.into().trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.patterns.write()
+            && !guard.contains(&norm)
+        {
+            guard.push(norm);
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<String> {
+        self.patterns
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn is_excluded(&self, url: &str) -> bool {
+        let Ok(guard) = self.patterns.read() else {
+            return false;
+        };
+        if guard.is_empty() {
+            return false;
+        }
+        let lower = url.to_ascii_lowercase();
+        guard.iter().any(|pat| {
+            let trimmed = pat.trim_end_matches('*');
+            !trimmed.is_empty() && lower.contains(trimmed)
+        })
+    }
+}
+
+/// Async breadth-first SEO crawler supporting cancellation, politeness, live weirs, and pluggable renderers.
 pub struct CrawlEngine {
     renderer: Arc<dyn PageRenderer>,
 }
@@ -115,6 +167,17 @@ impl CrawlEngine {
         tx: mpsc::Sender<CrawlProgressEvent>,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<(), CrawlError> {
+        let weirs = LiveWeirs::from_patterns(&config.exclude_patterns);
+        self.run_with_weirs(config, weirs, tx, cancel_rx).await
+    }
+
+    pub async fn run_with_weirs(
+        &self,
+        config: CrawlConfig,
+        weirs: LiveWeirs,
+        tx: mpsc::Sender<CrawlProgressEvent>,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<(), CrawlError> {
         let raw_start = Url::parse(config.start_url.trim())
             .map_err(|e| CrawlError::InvalidStartUrl(e.to_string()))?;
         let start_norm = normalize_url(&raw_start).ok_or_else(|| {
@@ -147,17 +210,18 @@ impl CrawlEngine {
         seen.insert(start_norm.clone());
         queue.push_back((start_norm, 0u32));
 
+        // Discover sitemap URLs up front, but hold them until BFS from D0 finishes
+        // so real internal-link click depth (D0 -> D1 -> D2 -> D3+) is preserved!
+        let mut deferred_sitemaps = VecDeque::new();
         if config.discover_sitemaps && !*cancel_rx.borrow() {
             let sitemap_urls = self
                 .discover_sitemap_urls(&base_url, &robots, &config, &cancel_rx)
                 .await;
             for sm_url in sitemap_urls {
-                if seen.len() >= config.max_pages {
-                    break;
+                if weirs.is_excluded(&sm_url) {
+                    continue;
                 }
-                if seen.insert(sm_url.clone()) {
-                    queue.push_back((sm_url, 1u32));
-                }
+                deferred_sitemaps.push_back(sm_url);
             }
         }
 
@@ -165,7 +229,20 @@ impl CrawlEngine {
         let mut pages_failed = 0usize;
         let mut cancelled = false;
 
-        while !queue.is_empty() && pages_crawled + pages_failed < config.max_pages {
+        loop {
+            if queue.is_empty() {
+                while let Some(sm_url) = deferred_sitemaps.pop_front() {
+                    if seen.insert(sm_url.clone()) {
+                        queue.push_back((sm_url, 1u32));
+                        if queue.len() >= config.concurrency.max(1) {
+                            break;
+                        }
+                    }
+                }
+            }
+            if queue.is_empty() || pages_crawled + pages_failed >= config.max_pages {
+                break;
+            }
             if *cancel_rx.borrow() {
                 cancelled = true;
                 break;
@@ -183,6 +260,9 @@ impl CrawlEngine {
                     continue;
                 };
                 if config.respect_robots && !robots.is_allowed(&parsed_url) {
+                    continue;
+                }
+                if depth > 0 && weirs.is_excluded(&url_str) {
                     continue;
                 }
 
@@ -229,6 +309,7 @@ impl CrawlEngine {
                                 if link.is_internal
                                     && let Ok(u) = Url::parse(&link.target_url)
                                     && is_in_host_scope(&base_url, &u, config.include_subdomains)
+                                    && !weirs.is_excluded(&link.target_url)
                                     && !seen.contains(&link.target_url)
                                 {
                                     seen.insert(link.target_url.clone());

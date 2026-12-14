@@ -4,6 +4,70 @@ fn default_true() -> bool {
     true
 }
 
+/// Speed/safety presets for local crawling. Default is always `Conservative`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrawlPreset {
+    #[default]
+    Conservative,
+    Balanced,
+    Fast,
+    Unlimited,
+}
+
+impl CrawlPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Conservative => "Conservative (Safe default)",
+            Self::Balanced => "Balanced",
+            Self::Fast => "Fast (Own server)",
+            Self::Unlimited => "Unlimited local",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Conservative => "Conservative",
+            Self::Balanced => "Balanced",
+            Self::Fast => "Fast",
+            Self::Unlimited => "Unlimited",
+        }
+    }
+
+    pub fn apply(self, cfg: &mut CrawlConfig) {
+        match self {
+            Self::Conservative => {
+                cfg.max_pages = 250;
+                cfg.max_depth = 5;
+                cfg.concurrency = 2;
+                cfg.requests_per_second = 1.5;
+                cfg.respect_robots = true;
+            }
+            Self::Balanced => {
+                cfg.max_pages = 1_500;
+                cfg.max_depth = 6;
+                cfg.concurrency = 4;
+                cfg.requests_per_second = 5.0;
+                cfg.respect_robots = true;
+            }
+            Self::Fast => {
+                cfg.max_pages = 10_000;
+                cfg.max_depth = 8;
+                cfg.concurrency = 8;
+                cfg.requests_per_second = 15.0;
+                cfg.respect_robots = true;
+            }
+            Self::Unlimited => {
+                cfg.max_pages = 100_000;
+                cfg.max_depth = 10;
+                cfg.concurrency = 12;
+                cfg.requests_per_second = 25.0;
+                cfg.respect_robots = true;
+            }
+        }
+    }
+}
+
 /// Configuration for a single crawl run.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CrawlConfig {
@@ -21,16 +85,21 @@ pub struct CrawlConfig {
     pub capture_raw_html: bool,
     #[serde(default)]
     pub render_js: bool,
+    /// Substring or prefix patterns (Weirs) skipped during crawl frontier expansion.
+    #[serde(default)]
+    pub exclude_patterns: Vec<String>,
 }
 
 impl CrawlConfig {
+    /// Creates a very conservative, polite crawl config by default:
+    /// 1.5 req/s, 2 concurrent workers, max 250 pages, depth 5, robots.txt ON, JS Off.
     pub fn new(start_url: impl Into<String>) -> Self {
-        Self {
+        let mut cfg = Self {
             start_url: start_url.into(),
-            max_pages: 500,
-            max_depth: 6,
-            concurrency: 6,
-            requests_per_second: 8.0,
+            max_pages: 250,
+            max_depth: 5,
+            concurrency: 2,
+            requests_per_second: 1.5,
             respect_robots: true,
             include_subdomains: false,
             discover_sitemaps: true,
@@ -38,7 +107,50 @@ impl CrawlConfig {
             timeout_ms: 15_000,
             capture_raw_html: true,
             render_js: false,
+            exclude_patterns: Vec::new(),
+        };
+        CrawlPreset::Conservative.apply(&mut cfg);
+        cfg
+    }
+
+    /// Infer which named preset matches the current numeric settings, if any.
+    pub fn matching_preset(&self) -> Option<CrawlPreset> {
+        for preset in [
+            CrawlPreset::Conservative,
+            CrawlPreset::Balanced,
+            CrawlPreset::Fast,
+            CrawlPreset::Unlimited,
+        ] {
+            let mut probe = Self::new("");
+            preset.apply(&mut probe);
+            if self.max_pages == probe.max_pages
+                && self.max_depth == probe.max_depth
+                && self.concurrency == probe.concurrency
+                && (self.requests_per_second - probe.requests_per_second).abs() < 0.05
+            {
+                return Some(preset);
+            }
         }
+        None
+    }
+
+    /// Human-readable one-line summary for the Crawl Profile Ribbon.
+    pub fn profile_summary(&self) -> String {
+        let name = self
+            .matching_preset()
+            .map(CrawlPreset::label)
+            .unwrap_or("Custom profile");
+        let robots = if self.respect_robots { "robots ON" } else { "robots OFF" };
+        let js = if self.render_js { "JS On" } else { "JS Off" };
+        let weirs = if self.exclude_patterns.is_empty() {
+            String::new()
+        } else {
+            format!(" · {} weir(s)", self.exclude_patterns.len())
+        };
+        format!(
+            "{name} · {:.1} req/s · {} workers · max {} pages · depth {} · {robots} · {js}{weirs}",
+            self.requests_per_second, self.concurrency, self.max_pages, self.max_depth
+        )
     }
 }
 

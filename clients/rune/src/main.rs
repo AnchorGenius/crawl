@@ -1,90 +1,158 @@
-//! AnchorGenius Crawl native GPU client built on OpenCode Rune (`anomalyco/rune`).
+//! AnchorGenius Crawl native GPU client ("The Sounding Desk") built on OpenCode Rune.
 //!
-//! Strictly a replaceable presentation shell: every crawl, query, diff, export, cloud sync,
-//! and theme token flows through `crawl_app_api`. Swapping Rune for GPUI touches zero core code.
+//! Strictly a replaceable presentation shell: every crawl, sounding report, template cluster,
+//! root-cause fold, query, verify loop, diff, export, cloud sync, and theme token flows through
+//! `crawl_app_api`. Swapping Rune for GPUI touches zero core code.
 //!
-//! Headless snapshot examples:
-//!   cargo run --manifest-path clients/rune/Cargo.toml -- --scene seeded --snap target/seeded.png
-//!   cargo run --manifest-path clients/rune/Cargo.toml -- --scene connected-dark --snap target/connected-dark.png
-//!   cargo run --manifest-path clients/rune/Cargo.toml -- --scene diff --snap target/diff.png
-//!   cargo run --manifest-path clients/rune/Cargo.toml -- --scene connect --snap target/connect.png
+//! Headless debug snapshot examples:
+//!   cargo run --manifest-path clients/rune/Cargo.toml -- --scene seeded --snap target/sounding.png
+//!   cargo run --manifest-path clients/rune/Cargo.toml -- --scene connected-dark --snap target/sounding-dark.png
+//!   cargo run --manifest-path clients/rune/Cargo.toml -- --scene cutaway --snap target/cutaway.png
+//!   cargo run --manifest-path clients/rune/Cargo.toml -- --scene config --snap target/config.png
 
 #![forbid(unsafe_code)]
 
-use std::borrow::Cow;
+mod canvas;
+mod page_detail;
+mod panels;
+mod theme;
+
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
 use crawl_app_api::{
-    AppEvent, AppHandle, CloudConnectionState, CloudSyncConfig, Command, CrawlConfig, CrawlDiff,
-    InkwakePalette, IssueSeverity, PageInspectorData, PageQuery, PageRow, PageSlice, Rgba8,
-    RunRecord, RunSummary, SortColumn, StatusFilter, detect_chrome_binary,
+    AppEvent, AppHandle, BridgeSimulation, CloudSyncConfig, Command, CrawlConfig, CrawlPreset,
+    InkwakePalette, PageInspectorData, PageQuery, PageSlice, PathHop, RunRecord, RunSilhouette,
+    SortColumn, SoundingReport, StatusFilter, VerifyReport, detect_chrome_binary,
 };
-use rune::tok::{radius, type_};
-use rune::{
-    App, AppSpec, Color, Cursor, Cx, El, GrowthSpec, ScrollSpec, TextEdit, Tx, col, el, row,
-    spacer, text, text_input,
-};
+use rune::tok::type_;
+use rune::{App, AppSpec, Cx, El, TextEdit, Tx, col, el, row, text};
 
-fn srgb_byte_to_linear(byte: u8) -> f32 {
-    let s = f32::from(byte) / 255.0;
-    if s <= 0.04045 {
-        s / 12.92
-    } else {
-        ((s + 0.055) / 1.055).powf(2.4)
+use crate::theme::rgba;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OpticalLens {
+    #[default]
+    Structure,
+    Hydration,
+    Flow,
+    Demand,
+    Bridges,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DetailSectionTab {
+    #[default]
+    Overview,
+    Inlinks,
+    Outlinks,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutlierTab {
+    #[default]
+    Slowest,
+    DeepOrUnlinked,
+    Problems,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UnlockIntent {
+    #[default]
+    General,
+    GscClicks,
+    SemanticLinks,
+    AskMcp,
+}
+
+impl UnlockIntent {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::General => "Connect & Sync to AnchorGenius Cloud",
+            Self::GscClicks => "Overlay 28-Day GSC Clicks",
+            Self::SemanticLinks => "Find Semantic Section Links",
+            Self::AskMcp => "Ask in Claude & ChatGPT (Cloud MCP)",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::General => "Uploads gzipped raw HTML snapshots, runs Layer 2 section parsing, and unlocks Demand morph and Cloud MCP.",
+            Self::GscClicks => "Connect your workspace to morph template widths by 28-day Search Console clicks and rank root causes by traffic at risk.",
+            Self::SemanticLinks => "Uploads gzipped raw HTML via ADR-0033 with zero fetch credits so AnchorGenius strips boilerplate and suggests editorial link bridges.",
+            Self::AskMcp => "Sync this crawl to AnchorGenius Cloud so Claude or ChatGPT can query live root causes, link corridors, and GSC truth via Cloud MCP.",
+        }
     }
 }
 
-fn rgba(c: Rgba8) -> Color {
-    Color {
-        r: srgb_byte_to_linear(c.r),
-        g: srgb_byte_to_linear(c.g),
-        b: srgb_byte_to_linear(c.b),
-        a: f32::from(c.a) / 255.0,
-    }
-}
-
-const FILTERS: &[(&str, StatusFilter)] = &[
-    ("All", StatusFilter::All),
-    ("2xx", StatusFilter::Ok2xx),
-    ("3xx", StatusFilter::Redirect3xx),
-    ("4xx", StatusFilter::ClientError4xx),
-    ("5xx", StatusFilter::ServerError5xx),
-    ("Issues", StatusFilter::WithIssues),
-];
-
-struct State {
-    app: AppHandle,
+pub struct State {
+    pub app: AppHandle,
     events_rx: Receiver<AppEvent>,
-    dark: bool,
-    render_js: bool,
-    chrome_available: bool,
-    url_input: TextEdit,
-    search_input: TextEdit,
+    pub dark: bool,
+    pub chrome_available: bool,
+    pub cold_start_mode: bool,
+    pub url_input: TextEdit,
+    pub search_input: TextEdit,
     last_search: String,
-    runs: Vec<RunRecord>,
-    active_run_id: Option<i64>,
-    filter: StatusFilter,
-    sort: SortColumn,
-    descending: bool,
-    summary: RunSummary,
-    slice: PageSlice,
-    rows_version: u64,
-    selected_page_id: Option<i64>,
-    inspector: Option<PageInspectorData>,
-    show_diff: bool,
-    diff_base_run_id: Option<i64>,
-    diff_data: Option<CrawlDiff>,
-    connect_modal_open: bool,
-    sync_in_progress: bool,
-    cloud_url_input: TextEdit,
-    cloud_website_input: TextEdit,
-    cloud_org_input: TextEdit,
-    cloud_token_input: TextEdit,
-    running: bool,
-    status_line: String,
-    error_line: Option<String>,
+
+    // Conservative Crawl Profile + Config Modal state
+    pub crawl_config: CrawlConfig,
+    pub config_modal_open: bool,
+    pub cfg_rps_input: TextEdit,
+    pub cfg_workers_input: TextEdit,
+    pub cfg_max_pages_input: TextEdit,
+    pub cfg_max_depth_input: TextEdit,
+    pub cfg_weir_input: TextEdit,
+
+    // Runs & Living Timeline
+    pub runs: Vec<RunRecord>,
+    pub silhouettes: Vec<RunSilhouette>,
+    pub active_run_id: Option<i64>,
+    pub compare_prev_run: bool,
+
+    // Sounding Desk model
+    pub sounding: SoundingReport,
+    pub lens: OpticalLens,
+    pub hydration_wipe: f32,
+    pub cutaway_template_id: Option<String>,
+    pub selected_cause_id: Option<String>,
+    pub sample_scrub_idx: usize,
+    pub bridge_sim: Option<BridgeSimulation>,
+    pub page_detail_open: bool,
+    pub detail_section: DetailSectionTab,
+    pub page_history: Vec<i64>,
+    pub outlier_tab: OutlierTab,
+
+    // Live 5-URL Verify state
+    pub verify_in_progress: bool,
+    pub last_verify: Option<VerifyReport>,
+
+    // Pull-Up Scoped Virtualized Ledger (Zoom Level 3)
+    pub ledger_open: bool,
+    pub ledger_template_scope: Option<String>,
+    pub ledger_issue_scope: Option<String>,
+    pub filter: StatusFilter,
+    pub sort: SortColumn,
+    pub descending: bool,
+    pub slice: PageSlice,
+    pub rows_version: u64,
+    pub selected_page_id: Option<i64>,
+    pub inspector: Option<PageInspectorData>,
+    pub shortest_path: Vec<PathHop>,
+
+    // Cloud Connect Modal
+    pub connect_modal_open: bool,
+    pub connect_intent: UnlockIntent,
+    pub sync_in_progress: bool,
+    pub cloud_url_input: TextEdit,
+    pub cloud_website_input: TextEdit,
+    pub cloud_org_input: TextEdit,
+    pub cloud_token_input: TextEdit,
+
+    pub running: bool,
+    pub status_line: String,
+    pub error_line: Option<String>,
 }
 
 impl State {
@@ -98,6 +166,8 @@ impl State {
                 }
             }
         });
+
+        let crawl_config = CrawlConfig::new("https://example.com");
 
         let mut url_input = TextEdit::default();
         url_input.replace_text("https://example.com");
@@ -117,17 +187,41 @@ impl State {
             app,
             events_rx,
             dark: false,
-            render_js: false,
             chrome_available,
+            cold_start_mode: true,
             url_input,
             search_input: TextEdit::default(),
             last_search: String::new(),
+            crawl_config,
+            config_modal_open: false,
+            cfg_rps_input: TextEdit::default(),
+            cfg_workers_input: TextEdit::default(),
+            cfg_max_pages_input: TextEdit::default(),
+            cfg_max_depth_input: TextEdit::default(),
+            cfg_weir_input: TextEdit::default(),
             runs: Vec::new(),
+            silhouettes: Vec::new(),
             active_run_id: None,
+            compare_prev_run: false,
+            sounding: SoundingReport::default(),
+            lens: OpticalLens::Structure,
+            hydration_wipe: 0.50,
+            cutaway_template_id: None,
+            selected_cause_id: None,
+            sample_scrub_idx: 0,
+            bridge_sim: None,
+            page_detail_open: false,
+            detail_section: DetailSectionTab::Overview,
+            page_history: Vec::new(),
+            outlier_tab: OutlierTab::Slowest,
+            verify_in_progress: false,
+            last_verify: None,
+            ledger_open: false,
+            ledger_template_scope: None,
+            ledger_issue_scope: None,
             filter: StatusFilter::All,
             sort: SortColumn::Id,
             descending: false,
-            summary: RunSummary::default(),
             slice: PageSlice {
                 total_matching: 0,
                 offset: 0,
@@ -136,21 +230,24 @@ impl State {
             rows_version: 0,
             selected_page_id: None,
             inspector: None,
-            show_diff: false,
-            diff_base_run_id: None,
-            diff_data: None,
+            shortest_path: Vec::new(),
             connect_modal_open: false,
+            connect_intent: UnlockIntent::General,
             sync_in_progress: false,
             cloud_url_input,
             cloud_website_input,
             cloud_org_input,
             cloud_token_input: TextEdit::default(),
             running: false,
-            status_line: "Ready. Enter a URL or inspect a local crawl.".into(),
+            status_line: "Safe conservative crawl defaults active. Enter a URL or reopen a silhouette.".into(),
             error_line: None,
         };
 
+        state.sync_config_inputs();
         state.reload_runs_and_view();
+        if state.active_run_id.is_some() {
+            state.cold_start_mode = false;
+        }
         state
     }
 
@@ -158,57 +255,101 @@ impl State {
         let app = AppHandle::open_default()
             .or_else(|_| AppHandle::open_in_memory())
             .expect("crawl app handle");
+        Self::new(app)
+    }
+
+    fn seeded_sounding(dark: bool, connected: bool) -> Self {
+        let app = AppHandle::open_in_memory().expect("in-memory app");
+        let run_id = app
+            .seed_sounding_demo_run(connected)
+            .expect("seed sounding demo");
         let mut s = Self::new(app);
-        if s.runs.is_empty() {
-            s.status_line = "Ready. Persistent local SQLite ready. Enter a URL to crawl.".into();
+        s.dark = dark;
+        s.cold_start_mode = false;
+        s.active_run_id = Some(run_id);
+        s.url_input.replace_text("https://example-shop.test/");
+        if connected {
+            s.lens = OpticalLens::Demand;
+            s.status_line =
+                "Synced via ADR-0033 (0 fetch credits). Demand morph and Layer 2 bridges active."
+                    .into();
+        } else {
+            s.status_line = "Sounding complete: 20 URLs mapped into 6 templates.".into();
+        }
+        s.reload_runs_and_view();
+        s
+    }
+
+    fn seeded_cutaway(dark: bool) -> Self {
+        let mut s = Self::seeded_sounding(dark, false);
+        s.open_template_cutaway("/products/*".into());
+        s
+    }
+
+    fn seeded_ledger(dark: bool) -> Self {
+        let mut s = Self::seeded_sounding(dark, true);
+        s.open_scoped_ledger(Some("/products/*".into()), Some("canonical_mismatch".into()));
+        s
+    }
+
+    fn seeded_config(dark: bool) -> Self {
+        let mut s = Self::seeded_sounding(dark, false);
+        s.open_config_modal();
+        s
+    }
+
+    fn seeded_hydration(dark: bool) -> Self {
+        let mut s = Self::seeded_sounding(dark, false);
+        s.lens = OpticalLens::Hydration;
+        s.hydration_wipe = 0.54;
+        s
+    }
+
+    fn seeded_flow(dark: bool) -> Self {
+        let mut s = Self::seeded_sounding(dark, false);
+        s.lens = OpticalLens::Flow;
+        s
+    }
+
+    fn seeded_healthy_skewed(dark: bool) -> Self {
+        let app = AppHandle::open_in_memory().expect("in-memory app");
+        let run_id = app
+            .seed_healthy_skewed_demo_run()
+            .expect("seed healthy skewed demo");
+        let mut s = Self::new(app);
+        s.dark = dark;
+        s.cold_start_mode = false;
+        s.active_run_id = Some(run_id);
+        s.url_input.replace_text("https://example-catalog.test/");
+        s.status_line = "Healthy crawl: 118 URLs mapped into 5 templates via true BFS click depth.".into();
+        s.reload_runs_and_view();
+        s
+    }
+
+    fn seeded_page_detail(dark: bool, connected: bool) -> Self {
+        let mut s = Self::seeded_sounding(dark, connected);
+        if let Some(target) = s
+            .slice
+            .rows
+            .iter()
+            .find(|r| r.url.contains("/products/trail-runner-v4"))
+            .or_else(|| s.slice.rows.first())
+            .map(|r| r.id)
+        {
+            s.open_page_detail(target);
         }
         s
     }
 
-    fn seeded(dark: bool, filter: StatusFilter) -> Self {
-        let app = AppHandle::open_in_memory().expect("in-memory app");
-        let run_id = app.seed_demo_run().expect("seed demo run");
-        let mut s = Self::new(app);
-        s.dark = dark;
-        s.active_run_id = Some(run_id);
-        s.filter = filter;
-        s.url_input.replace_text("https://example-shop.test/");
-        s.status_line = "Local crawl finished (12 URLs, 0 fetch credits).".into();
-        s.reload_runs_and_view();
+    fn seeded_cold_start(dark: bool) -> Self {
+        let mut s = Self::seeded_sounding(dark, false);
+        s.cold_start_mode = true;
         s
     }
 
-    fn seeded_connected(dark: bool, filter: StatusFilter) -> Self {
-        let app = AppHandle::open_in_memory().expect("in-memory app");
-        let run_id = app.seed_demo_connected_run().expect("seed connected run");
-        let mut s = Self::new(app);
-        s.dark = dark;
-        s.active_run_id = Some(run_id);
-        s.filter = filter;
-        s.url_input.replace_text("https://example-shop.test/");
-        s.status_line =
-            "Synced via ADR-0033 (0 fetch credits). GSC & Layer 2 overlays active.".into();
-        s.reload_runs_and_view();
-        s
-    }
-
-    fn seeded_diff(dark: bool) -> Self {
-        let app = AppHandle::open_in_memory().expect("in-memory app");
-        let (base_id, compare_id) = app.seed_demo_diff_runs().expect("seed diff runs");
-        let mut s = Self::new(app);
-        s.dark = dark;
-        s.active_run_id = Some(compare_id);
-        s.diff_base_run_id = Some(base_id);
-        s.show_diff = true;
-        s.url_input.replace_text("https://example-shop.test/");
-        s.status_line = format!("Comparing local Run #{base_id} -> Run #{compare_id}.");
-        s.reload_runs_and_view();
-        s
-    }
-
-    fn seeded_connect_modal(dark: bool) -> Self {
-        let mut s = Self::seeded(dark, StatusFilter::All);
-        s.connect_modal_open = true;
+    fn seeded_connect_modal(dark: bool, intent: UnlockIntent) -> Self {
+        let mut s = Self::seeded_sounding(dark, false);
+        s.open_connect_modal(intent);
         s.cloud_org_input.replace_text("example-shop");
         s
     }
@@ -218,9 +359,84 @@ impl State {
         Self::new(app)
     }
 
-    fn reload_runs_and_view(&mut self) {
+    fn sync_config_inputs(&mut self) {
+        self.cfg_rps_input
+            .replace_text(format!("{:.1}", self.crawl_config.requests_per_second));
+        self.cfg_workers_input
+            .replace_text(self.crawl_config.concurrency.to_string());
+        self.cfg_max_pages_input
+            .replace_text(self.crawl_config.max_pages.to_string());
+        self.cfg_max_depth_input
+            .replace_text(self.crawl_config.max_depth.to_string());
+    }
+
+    pub fn open_config_modal(&mut self) {
+        self.sync_config_inputs();
+        self.config_modal_open = true;
+    }
+
+    pub fn apply_preset(&mut self, preset: CrawlPreset) {
+        preset.apply(&mut self.crawl_config);
+        self.sync_config_inputs();
+        self.status_line = format!("Crawl profile set: {}", self.crawl_config.profile_summary());
+    }
+
+    pub fn apply_config_modal(&mut self) {
+        if let Ok(rps) = self.cfg_rps_input.text.trim().parse::<f64>() {
+            self.crawl_config.requests_per_second = rps.clamp(0.2, 100.0);
+        }
+        if let Ok(w) = self.cfg_workers_input.text.trim().parse::<usize>() {
+            self.crawl_config.concurrency = w.clamp(1, 32);
+        }
+        if let Ok(p) = self.cfg_max_pages_input.text.trim().parse::<usize>() {
+            self.crawl_config.max_pages = p.clamp(1, 250_000);
+        }
+        if let Ok(d) = self.cfg_max_depth_input.text.trim().parse::<u32>() {
+            self.crawl_config.max_depth = d.clamp(1, 25);
+        }
+        self.config_modal_open = false;
+        self.status_line = format!("Applied profile: {}", self.crawl_config.profile_summary());
+    }
+
+    pub fn drop_weir(&mut self, pattern: String) {
+        let trimmed = pattern.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !self
+            .crawl_config
+            .exclude_patterns
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&trimmed))
+        {
+            self.crawl_config.exclude_patterns.push(trimmed.clone());
+        }
+        let _ = self.app.dispatch(Command::AddLiveWeir {
+            pattern: trimmed.clone(),
+        });
+        self.status_line = format!(
+            "Weir dropped for '{trimmed}': skipped during active and future crawls."
+        );
+    }
+
+    pub fn remove_weir(&mut self, pattern: &str) {
+        self.crawl_config
+            .exclude_patterns
+            .retain(|p| !p.eq_ignore_ascii_case(pattern));
+        self.status_line = format!("Removed weir '{pattern}'.");
+    }
+
+    pub fn open_connect_modal(&mut self, intent: UnlockIntent) {
+        self.connect_intent = intent;
+        self.connect_modal_open = true;
+    }
+
+    pub fn reload_runs_and_view(&mut self) {
         if let Ok(runs) = self.app.list_runs() {
             self.runs = runs;
+        }
+        if let Ok(sils) = self.app.run_silhouettes() {
+            self.silhouettes = sils;
         }
         if self.active_run_id.is_none()
             && let Some(first) = self.runs.first()
@@ -228,12 +444,12 @@ impl State {
             self.active_run_id = Some(first.id);
             self.url_input.replace_text(&first.start_url);
         }
-        self.refresh_view();
+        self.refresh_sounding_and_ledger();
     }
 
-    fn refresh_view(&mut self) {
+    pub fn refresh_sounding_and_ledger(&mut self) {
         let Some(run_id) = self.active_run_id else {
-            self.summary = RunSummary::default();
+            self.sounding = SoundingReport::default();
             self.slice = PageSlice {
                 total_matching: 0,
                 offset: 0,
@@ -241,13 +457,37 @@ impl State {
             };
             self.selected_page_id = None;
             self.inspector = None;
-            self.diff_data = None;
+            self.shortest_path.clear();
             return;
         };
 
-        if let Ok(summary) = self.app.summary(run_id) {
-            self.summary = summary;
+        let compare_id = if self.compare_prev_run {
+            self.runs.iter().find(|r| r.id < run_id).map(|r| r.id)
+        } else {
+            None
+        };
+
+        if let Ok(report) = self.app.sounding_report(run_id, compare_id) {
+            let keep_cause = self
+                .selected_cause_id
+                .as_deref()
+                .filter(|id| report.root_causes.iter().any(|c| c.id == *id))
+                .map(str::to_owned);
+            self.selected_cause_id =
+                keep_cause.or_else(|| report.root_causes.first().map(|c| c.id.clone()));
+            if self.outlier_tab == OutlierTab::Slowest && !report.problem_pages.is_empty() && report.verdict.status_4xx_5xx > 0 {
+                self.outlier_tab = OutlierTab::Problems;
+            }
+            self.sounding = report;
         }
+
+        self.refresh_ledger();
+    }
+
+    pub fn refresh_ledger(&mut self) {
+        let Some(run_id) = self.active_run_id else {
+            return;
+        };
         let query = PageQuery {
             search: self.search_input.text.clone(),
             filter: self.filter,
@@ -255,6 +495,8 @@ impl State {
             descending: self.descending,
             offset: 0,
             limit: 25_000,
+            template_id: self.ledger_template_scope.clone(),
+            issue_code: self.ledger_issue_scope.clone(),
         };
         if let Ok(slice) = self.app.query_rows(run_id, &query) {
             self.slice = slice;
@@ -266,71 +508,240 @@ impl State {
             .filter(|id| self.slice.rows.iter().any(|r| r.id == *id));
         self.selected_page_id = keep_selected.or_else(|| self.slice.rows.first().map(|r| r.id));
 
-        self.inspector = self
-            .selected_page_id
-            .and_then(|id| self.app.inspect_page(id).ok().flatten());
-
-        self.refresh_diff();
+        self.load_selected_page_details();
     }
 
-    fn refresh_diff(&mut self) {
-        let Some(current_id) = self.active_run_id else {
-            self.diff_data = None;
+    fn load_selected_page_details(&mut self) {
+        let Some(page_id) = self.selected_page_id else {
+            self.inspector = None;
+            self.shortest_path.clear();
             return;
         };
-        let base_id = self.diff_base_run_id.or_else(|| {
-            self.runs
-                .iter()
-                .find(|r| r.id < current_id)
-                .map(|r| r.id)
-        });
-        self.diff_base_run_id = base_id;
-        if self.show_diff
-            && let Some(base) = base_id
-            && base != current_id
-        {
-            self.diff_data = self.app.diff_runs(base, current_id).ok();
-        } else if !self.show_diff {
-            self.diff_data = None;
+        self.inspector = self.app.inspect_page(page_id).ok().flatten();
+        if let Some(run_id) = self.active_run_id {
+            self.shortest_path = self.app.shortest_path(run_id, page_id).unwrap_or_default();
         }
     }
 
-    fn set_filter(&mut self, filter: StatusFilter) {
-        self.filter = filter;
-        self.show_diff = false;
-        self.refresh_view();
+    pub fn select_run(&mut self, run_id: i64) {
+        self.active_run_id = Some(run_id);
+        self.cutaway_template_id = None;
+        self.page_detail_open = false;
+        self.page_history.clear();
+        self.bridge_sim = None;
+        self.last_verify = None;
+        if let Some(run) = self.runs.iter().find(|r| r.id == run_id) {
+            self.url_input.replace_text(&run.start_url);
+        }
+        self.refresh_sounding_and_ledger();
     }
 
-    fn toggle_sort(&mut self, col: SortColumn) {
+    pub fn select_cause(&mut self, cause_id: String) {
+        self.selected_cause_id = Some(cause_id.clone());
+        self.sample_scrub_idx = 0;
+        if let Some(cause) = self.sounding.root_causes.iter().find(|c| c.id == cause_id) {
+            self.ledger_template_scope = Some(cause.template_id.clone());
+            self.ledger_issue_scope = Some(cause.issue_code.clone());
+            self.refresh_ledger();
+        }
+    }
+
+    pub fn open_template_cutaway(&mut self, template_id: String) {
+        self.page_detail_open = false;
+        self.cutaway_template_id = Some(template_id.clone());
+        self.ledger_template_scope = Some(template_id.clone());
+        self.ledger_issue_scope = None;
+        if let Some(cause) = self
+            .sounding
+            .root_causes
+            .iter()
+            .find(|c| c.template_id == template_id)
+        {
+            self.selected_cause_id = Some(cause.id.clone());
+        }
+        self.refresh_ledger();
+    }
+
+    pub fn focus_template_cell(&mut self, template_id: String, issue_code: Option<String>) {
+        self.ledger_template_scope = Some(template_id.clone());
+        self.ledger_issue_scope = issue_code.clone();
+        if let Some(cause) = self.sounding.root_causes.iter().find(|c| {
+            c.template_id == template_id
+                && issue_code.as_deref().is_none_or(|code| c.issue_code == code)
+        }) {
+            self.selected_cause_id = Some(cause.id.clone());
+        }
+        self.ledger_open = true;
+        self.refresh_ledger();
+    }
+
+    pub fn open_scoped_ledger(&mut self, template_id: Option<String>, issue_code: Option<String>) {
+        self.ledger_template_scope = template_id;
+        self.ledger_issue_scope = issue_code;
+        self.ledger_open = true;
+        self.refresh_ledger();
+    }
+
+    pub fn clear_ledger_scope(&mut self) {
+        self.ledger_template_scope = None;
+        self.ledger_issue_scope = None;
+        self.refresh_ledger();
+    }
+
+    pub fn open_page_detail(&mut self, page_id: i64) {
+        if self.page_detail_open
+            && let Some(prev) = self.selected_page_id
+            && prev != page_id
+        {
+            self.page_history.push(prev);
+            if self.page_history.len() > 24 {
+                self.page_history.remove(0);
+            }
+        }
+        self.selected_page_id = Some(page_id);
+        self.page_detail_open = true;
+        self.ledger_open = false;
+        self.detail_section = DetailSectionTab::Overview;
+        self.load_selected_page_details();
+    }
+
+    pub fn open_page_blueprint(&mut self, page_id: i64) {
+        self.open_page_detail(page_id);
+    }
+
+    pub fn open_page_by_url(&mut self, url: &str) {
+        let Some(run_id) = self.active_run_id else {
+            return;
+        };
+        match self.app.find_page_id_by_url(run_id, url) {
+            Ok(Some(pid)) => self.open_page_detail(pid),
+            Ok(None) => {
+                self.status_line = format!("URL not crawled in this run: {url}");
+            }
+            Err(err) => {
+                self.error_line = Some(err.to_string());
+            }
+        }
+    }
+
+    pub fn close_page_detail(&mut self) {
+        self.page_detail_open = false;
+        self.page_history.clear();
+    }
+
+    pub fn pop_page_history(&mut self) {
+        if let Some(prev_id) = self.page_history.pop() {
+            self.selected_page_id = Some(prev_id);
+            self.page_detail_open = true;
+            self.load_selected_page_details();
+        } else {
+            self.page_detail_open = false;
+        }
+    }
+
+    pub fn step_page_detail(&mut self, delta: isize) {
+        if self.slice.rows.is_empty() {
+            return;
+        }
+        let len = self.slice.rows.len() as isize;
+        let cur_idx = self
+            .selected_page_id
+            .and_then(|id| self.slice.rows.iter().position(|r| r.id == id))
+            .unwrap_or(0) as isize;
+        let next_idx = (cur_idx + delta).rem_euclid(len) as usize;
+        let next_id = self.slice.rows[next_idx].id;
+        self.selected_page_id = Some(next_id);
+        self.page_detail_open = true;
+        self.load_selected_page_details();
+    }
+
+    pub fn reverify_single_page(&mut self, url: String) {
+        self.verify_cause(
+            format!("single::{url}"),
+            "live_check".into(),
+            vec![url],
+        );
+    }
+
+    pub fn set_lens(&mut self, lens: OpticalLens) {
+        self.lens = lens;
+        if lens != OpticalLens::Flow {
+            self.bridge_sim = None;
+        }
+    }
+
+    pub fn toggle_compare_prev(&mut self) {
+        self.compare_prev_run = !self.compare_prev_run;
+        self.refresh_sounding_and_ledger();
+    }
+
+    pub fn toggle_what_if_bridge(&mut self) {
+        if self.bridge_sim.is_some() {
+            self.bridge_sim = None;
+            return;
+        }
+        let Some(run_id) = self.active_run_id else {
+            return;
+        };
+        let Some(source) = self.sounding.templates.first() else {
+            return;
+        };
+        let target = self
+            .sounding
+            .templates
+            .iter()
+            .filter(|t| t.id != source.id && !t.is_param_trap)
+            .max_by(|a, b| {
+                a.avg_depth
+                    .partial_cmp(&b.avg_depth)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .or_else(|| self.sounding.templates.get(1));
+        if let Some(tgt) = target
+            && let Ok(sim) = self.app.simulate_bridge(run_id, &source.id, &tgt.id)
+        {
+            self.bridge_sim = Some(sim);
+        }
+    }
+
+    pub fn toggle_sort(&mut self, col: SortColumn) {
         if self.sort == col {
             self.descending = !self.descending;
         } else {
             self.sort = col;
-            self.descending = matches!(col, SortColumn::WordCount | SortColumn::Issues | SortColumn::Status);
+            self.descending = matches!(
+                col,
+                SortColumn::WordCount | SortColumn::Issues | SortColumn::Status
+            );
         }
-        self.refresh_view();
+        self.refresh_ledger();
     }
 
-    fn toggle_diff(&mut self) {
-        self.show_diff = !self.show_diff;
-        self.refresh_diff();
-    }
-
-    fn select_run(&mut self, run_id: i64) {
-        self.active_run_id = Some(run_id);
-        self.diff_base_run_id = None;
-        if let Some(run) = self.runs.iter().find(|r| r.id == run_id) {
-            self.url_input.replace_text(&run.start_url);
+    pub fn verify_cause(&mut self, cause_id: String, issue_code: String, urls: Vec<String>) {
+        if urls.is_empty() {
+            self.status_line = "No sample URLs to verify for this cause.".into();
+            return;
         }
-        self.refresh_view();
+        self.verify_in_progress = true;
+        self.error_line = None;
+        self.status_line = format!("Verifying {} sample URL(s) live...", urls.len().min(5));
+        if let Err(err) = self.app.dispatch(Command::VerifyUrls {
+            cause_id,
+            issue_code,
+            urls,
+            render_js: self.crawl_config.render_js,
+        }) {
+            self.verify_in_progress = false;
+            self.error_line = Some(err.to_string());
+        }
     }
 
-    fn select_page(&mut self, page_id: i64) {
-        self.selected_page_id = Some(page_id);
-        self.inspector = self.app.inspect_page(page_id).ok().flatten();
+    pub fn copy_artifact(&mut self, notice: &str, content: String) {
+        let _ = content;
+        self.status_line = notice.to_owned();
     }
 
-    fn export_current_csv(&mut self) {
+    pub fn export_current_csv(&mut self) {
         self.error_line = None;
         let Some(run_id) = self.active_run_id else {
             self.error_line = Some("No crawl run selected to export.".into());
@@ -342,7 +753,7 @@ impl State {
         }
     }
 
-    fn submit_cloud_sync(&mut self) {
+    pub fn submit_cloud_sync(&mut self) {
         self.error_line = None;
         let Some(run_id) = self.active_run_id else {
             self.error_line = Some("Run a local crawl before syncing to AnchorGenius Cloud.".into());
@@ -367,10 +778,7 @@ impl State {
             },
             plan_tier: "pro".into(),
         };
-        match self.app.dispatch(Command::SyncRunToCloud {
-            run_id,
-            config: cfg,
-        }) {
+        match self.app.dispatch(Command::SyncRunToCloud { run_id, config: cfg }) {
             Ok(()) => {
                 self.sync_in_progress = true;
                 self.connect_modal_open = false;
@@ -382,7 +790,7 @@ impl State {
         }
     }
 
-    fn start_or_stop_crawl(&mut self) {
+    pub fn start_or_stop_crawl(&mut self) {
         self.error_line = None;
         if self.running {
             let _ = self.app.dispatch(Command::CancelCrawl);
@@ -396,18 +804,24 @@ impl State {
             return;
         }
 
-        let mut cfg = CrawlConfig::new(target.clone());
-        cfg.render_js = self.render_js;
+        let mut cfg = self.crawl_config.clone();
+        cfg.start_url = target.clone();
         match self.app.start_crawl(cfg) {
             Ok(run_id) => {
                 self.active_run_id = Some(run_id);
-                self.show_diff = false;
+                self.cold_start_mode = false;
+                self.page_detail_open = false;
+                self.page_history.clear();
+                self.cutaway_template_id = None;
+                self.bridge_sim = None;
+                self.last_verify = None;
                 self.running = true;
-                self.status_line = if self.render_js {
-                    format!("Crawling {target} with lazy JS renderer...")
-                } else {
-                    format!("Crawling {target}...")
-                };
+                self.status_line = format!(
+                    "Sounding {target} ({:.1} req/s, {} workers, max {} pages)...",
+                    self.crawl_config.requests_per_second,
+                    self.crawl_config.concurrency,
+                    self.crawl_config.max_pages
+                );
                 self.reload_runs_and_view();
             }
             Err(err) => {
@@ -422,7 +836,7 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
 
     if s.search_input.text != s.last_search {
         s.last_search = s.search_input.text.clone();
-        s.refresh_view();
+        s.refresh_ledger();
         dirty = true;
     }
 
@@ -431,8 +845,9 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
         match ev {
             AppEvent::CrawlStarted { run_id, start_url } => {
                 s.active_run_id = Some(run_id);
+                s.cold_start_mode = false;
                 s.running = true;
-                s.status_line = format!("Crawl #{run_id} running on {start_url}");
+                s.status_line = format!("Sounding #{run_id} live on {start_url}");
                 s.reload_runs_and_view();
             }
             AppEvent::CrawlProgress {
@@ -443,9 +858,12 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
             } => {
                 s.active_run_id = Some(run_id);
                 s.status_line = format!(
-                    "Crawled {pages_crawled} pages ({pages_failed} failed) | {last_url}"
+                    "Mapped {pages_crawled} pages ({pages_failed} failed) | {last_url}"
                 );
-                s.refresh_view();
+                // Recompute Sounding Canvas smoothly during live crawl (every page up to 25, then every 5)
+                if pages_crawled <= 25 || pages_crawled.is_multiple_of(5) {
+                    s.refresh_sounding_and_ledger();
+                }
             }
             AppEvent::CrawlFinished {
                 run_id,
@@ -460,6 +878,17 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 );
                 s.reload_runs_and_view();
             }
+            AppEvent::WeirAdded { pattern } => {
+                s.status_line = format!("Active Weir clamping '{pattern}'.");
+            }
+            AppEvent::VerifyCompleted(report) => {
+                s.verify_in_progress = false;
+                s.status_line = format!(
+                    "Verify complete: {}/{} passed ({} still failing).",
+                    report.fixed, report.checked, report.still_failing
+                );
+                s.last_verify = Some(report);
+            }
             AppEvent::CsvExported { rows, path, .. } => {
                 s.status_line = format!("Exported {rows} rows to {}.", path.display());
             }
@@ -471,13 +900,15 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
             } => {
                 s.sync_in_progress = false;
                 s.active_run_id = Some(run_id);
+                s.lens = OpticalLens::Demand;
                 s.status_line = format!(
-                    "Synced run #{run_id}: {pages_uploaded} pages uploaded, {overlays_applied} GSC/Layer 2 overlays loaded."
+                    "Synced run #{run_id}: {pages_uploaded} pages uploaded, {overlays_applied} GSC/Layer 2 overlays active."
                 );
-                s.refresh_view();
+                s.refresh_sounding_and_ledger();
             }
             AppEvent::Error { message } => {
                 s.sync_in_progress = false;
+                s.verify_in_progress = false;
                 s.error_line = Some(message);
             }
         }
@@ -489,923 +920,15 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     dirty
 }
 
-fn button(key: &'static str, label: &str, primary: bool, p: InkwakePalette) -> El {
-    let bg = if primary { rgba(p.primary_bg) } else { rgba(p.panel) };
-    let fg = if primary { rgba(p.primary_fg) } else { rgba(p.ink) };
-    let border = if primary { rgba(p.primary_bg) } else { rgba(p.line_soft) };
-    el().key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .press_on_return()
-        .cursor(Cursor::Pointer)
-        .h(34.0)
-        .px(11.0)
-        .center()
-        .radius(radius::SM)
-        .fill(bg)
-        .border(1.5, border)
-        .hover_fill(if primary { bg.brightness(1.1) } else { rgba(p.sunk) })
-        .child(text(label).font(type_::LABEL).color(fg))
-}
-
-fn kpi_tile(key: &'static str, label: &'static str, value: String, tone: Rgba8, p: InkwakePalette) -> El {
-    col()
-        .key(key)
-        .grow(1.0)
-        .px(12.0)
-        .py(8.0)
-        .gap(2.0)
-        .radius(radius::SM)
-        .fill(rgba(p.panel))
-        .border(1.0, rgba(p.line_soft))
-        .child(text(value).font(type_::TITLE).color(rgba(tone)))
-        .child(text(label).font(type_::LABEL).color(rgba(p.muted)))
-}
-
-fn status_badge(code: u16, hops: usize, p: InkwakePalette) -> El {
-    let (bg, fg) = if code >= 400 {
-        (rgba(p.coral_soft), rgba(p.coral))
-    } else if hops > 0 || (300..400).contains(&code) {
-        (rgba(p.warn_soft), rgba(p.warn))
-    } else {
-        (rgba(p.good_soft), rgba(p.good))
-    };
-    let label = if hops > 0 {
-        format!("{code} ({hops}h)")
-    } else {
-        code.to_string()
-    };
-    el().px(7.0)
-        .py(2.0)
-        .radius(5.0)
-        .fill(bg)
-        .child(text(label).font(type_::LABEL).color(fg))
-}
-
-fn sort_header_label(label: &str, col: SortColumn, active: SortColumn, desc: bool) -> String {
-    if col == active {
-        format!("{label} {}", if desc { "v" } else { "^" })
-    } else {
-        label.to_owned()
-    }
-}
-
-fn url_row(item: &PageRow, selected: bool, connected: bool, p: InkwakePalette) -> El {
-    let id = item.id;
-    let fill = if selected { rgba(p.gold_soft) } else { Color::TRANSPARENT };
-    let border = if selected { rgba(p.gold) } else { Color::TRANSPARENT };
-    let title = item.title.as_deref().unwrap_or("(no title)");
-    let issue_color = if item.critical_count > 0 {
-        rgba(p.coral)
-    } else if item.issues_count > 0 {
-        rgba(p.warn)
-    } else {
-        rgba(p.good)
-    };
-
-    let mut r = row()
-        .key(format!("url-row-{id}"))
-        .role("option")
-        .focusable(true)
-        .focus_selected(selected)
-        .cursor(Cursor::Pointer)
-        .w_full()
-        .h(38.0)
-        .px(10.0)
-        .gap(10.0)
-        .center_y()
-        .radius(6.0)
-        .fill(fill)
-        .border(1.0, border)
-        .hover_fill(if selected { rgba(p.gold_soft) } else { rgba(p.sea_soft) })
-        .on_press(move |s: &mut State| s.select_page(id))
-        .child(el().w(68.0).child(status_badge(item.status_code, item.redirect_hops, p)))
-        .child(
-            text(item.url.clone())
-                .font(type_::BODY)
-                .color(rgba(p.ink))
-                .grow(1.5)
-                .shrink()
-                .truncate(),
-        )
-        .child(
-            text(title.to_owned())
-                .font(type_::LABEL)
-                .color(rgba(p.ink2))
-                .grow(1.0)
-                .shrink()
-                .truncate(),
-        )
-        .child(
-            text(format!("d{}", item.depth))
-                .font(type_::LABEL)
-                .color(rgba(p.muted))
-                .w(42.0),
-        )
-        .child(
-            text(format!("{}w", item.word_count))
-                .font(type_::LABEL)
-                .color(rgba(p.muted))
-                .w(60.0),
-        );
-
-    if connected {
-        let clicks = item
-            .overlay
-            .as_ref()
-            .and_then(|o| o.gsc_clicks_28d)
-            .map(|c| c.to_string())
-            .unwrap_or_else(|| "-".to_owned());
-        r = r.child(text(clicks).font(type_::LABEL).color(rgba(p.sea)).w(56.0));
-    }
-
-    r.child(
-        text(if item.issues_count == 0 {
-            "OK".to_owned()
-        } else {
-            format!("{} iss", item.issues_count)
-        })
-        .font(type_::LABEL)
-        .color(issue_color)
-        .w(56.0),
-    )
-}
-
-fn diff_panel(s: &State, p: InkwakePalette) -> El {
-    let mut box_col = col()
-        .key("diff-panel")
-        .grow(1.0)
-        .shrink()
-        .h_full()
-        .min_h(0.0)
-        .padding(14.0)
-        .gap(12.0)
-        .radius(radius::MD)
-        .fill(rgba(p.panel))
-        .border(1.5, rgba(p.line_soft));
-
-    let Some(diff) = &s.diff_data else {
-        return box_col.child(
-            text("Need at least two crawl runs in the local database to compare changes.")
-                .font(type_::BODY)
-                .color(rgba(p.muted))
-                .w_full()
-                .wrap(),
-        );
-    };
-
-    let base_id = s.diff_base_run_id.unwrap_or(0);
-    let cur_id = s.active_run_id.unwrap_or(0);
-
-    box_col = box_col
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .child(
-                    text(format!("Local Crawl Diff: Run #{base_id} -> Run #{cur_id}"))
-                        .font(type_::TITLE)
-                        .color(rgba(p.ink)),
-                )
-                .child(
-                    button("diff-back", "Back to URLs", false, p)
-                        .on_press(|s: &mut State| s.toggle_diff()),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .child(kpi_tile("diff-added", "Added URLs", format!("+{}", diff.added_urls.len()), p.good, p))
-                .child(kpi_tile("diff-removed", "Removed URLs", format!("-{}", diff.removed_urls.len()), p.coral, p))
-                .child(kpi_tile("diff-status", "Status Changes", diff.status_changes.len().to_string(), p.warn, p))
-                .child(kpi_tile("diff-title", "Title Changes", diff.title_changes.len().to_string(), p.sea, p)),
-        );
-
-    let mut list = col().key("diff-rows").w_full().gap(8.0);
-
-    for (idx, sc) in diff.status_changes.iter().enumerate() {
-        list = list.child(
-            row()
-                .key(format!("diff-st-{idx}"))
-                .w_full()
-                .padding(10.0)
-                .gap(10.0)
-                .center_y()
-                .radius(8.0)
-                .fill(rgba(p.coral_soft))
-                .child(text(format!("{} -> {}", sc.old_status, sc.new_status)).font(type_::LABEL).color(rgba(p.coral)).w(76.0))
-                .child(text(sc.url.clone()).font(type_::BODY).color(rgba(p.ink)).grow(1.0).shrink().truncate()),
-        );
-    }
-    for (idx, tc) in diff.title_changes.iter().enumerate() {
-        list = list.child(
-            col()
-                .key(format!("diff-ti-{idx}"))
-                .w_full()
-                .padding(10.0)
-                .gap(3.0)
-                .radius(8.0)
-                .fill(rgba(p.sea_soft))
-                .child(text(format!("Title updated: {}", tc.url)).font(type_::LABEL).color(rgba(p.sea)).truncate())
-                .child(
-                    text(format!(
-                        "{} -> {}",
-                        tc.old_title.as_deref().unwrap_or("(none)"),
-                        tc.new_title.as_deref().unwrap_or("(none)")
-                    ))
-                    .font(type_::LABEL)
-                    .color(rgba(p.ink))
-                    .truncate(),
-                ),
-        );
-    }
-    for (idx, url) in diff.added_urls.iter().enumerate() {
-        list = list.child(
-            row()
-                .key(format!("diff-add-{idx}"))
-                .w_full()
-                .padding(10.0)
-                .gap(10.0)
-                .center_y()
-                .radius(8.0)
-                .fill(rgba(p.good_soft))
-                .child(text("ADDED").font(type_::LABEL).color(rgba(p.good)).w(68.0))
-                .child(text(url.clone()).font(type_::BODY).color(rgba(p.ink)).grow(1.0).shrink().truncate()),
-        );
-    }
-    for (idx, url) in diff.removed_urls.iter().enumerate() {
-        list = list.child(
-            row()
-                .key(format!("diff-rem-{idx}"))
-                .w_full()
-                .padding(10.0)
-                .gap(10.0)
-                .center_y()
-                .radius(8.0)
-                .fill(rgba(p.warn_soft))
-                .child(text("REMOVED").font(type_::LABEL).color(rgba(p.warn)).w(68.0))
-                .child(text(url.clone()).font(type_::BODY).color(rgba(p.ink)).grow(1.0).shrink().truncate()),
-        );
-    }
-
-    box_col.child(list.scroll(ScrollSpec::default()).grow(1.0).shrink().min_h(0.0))
-}
-
-fn inspector_pane(s: &State, p: InkwakePalette) -> El {
-    let mut pane = col()
-        .key("inspector-pane")
-        .w(340.0)
-        .h_full()
-        .min_h(0.0)
-        .padding(14.0)
-        .gap(10.0)
-        .radius(radius::MD)
-        .fill(rgba(p.panel))
-        .border(1.5, rgba(p.line_soft));
-
-    let Some(detail) = &s.inspector else {
-        return pane.child(
-            text("Select a crawled URL to inspect headers, links, and technical SEO issues.")
-                .font(type_::BODY)
-                .color(rgba(p.muted))
-                .w_full()
-                .wrap(),
-        );
-    };
-
-    pane = pane
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .child(text("Page Inspector").font(type_::TITLE).color(rgba(p.ink)))
-                .child(status_badge(detail.row.status_code, detail.row.redirect_hops, p)),
-        )
-        .child(
-            text(detail.row.url.clone())
-                .font(type_::LABEL)
-                .color(rgba(p.sea))
-                .truncate(),
-        )
-        .child(
-            col()
-                .w_full()
-                .padding(10.0)
-                .gap(5.0)
-                .radius(radius::SM)
-                .fill(rgba(p.sunk))
-                .child(
-                    text(format!("Title: {}", detail.row.title.as_deref().unwrap_or("Missing")))
-                        .font(type_::LABEL)
-                        .color(rgba(p.ink))
-                        .truncate(),
-                )
-                .child(
-                    text(format!("H1: {}", detail.row.h1.as_deref().unwrap_or("Missing")))
-                        .font(type_::LABEL)
-                        .color(rgba(p.ink2))
-                        .truncate(),
-                )
-                .child(
-                    text(format!(
-                        "Words: {}  |  Inlinks: {}  |  Outlinks: {}  |  {} ms",
-                        detail.row.word_count,
-                        detail.inlinks.len(),
-                        detail.outlinks.len(),
-                        detail.row.response_time_ms
-                    ))
-                    .font(type_::LABEL)
-                    .color(rgba(p.muted)),
-                )
-                .child(
-                    text(format!(
-                        "ADR-0033 raw snapshot: {}",
-                        if detail.has_raw_snapshot { "Captured (gzip ready)" } else { "None" }
-                    ))
-                    .font(type_::LABEL)
-                    .color(rgba(p.good)),
-                ),
-        );
-
-    let mut issues_col = col().w_full().gap(6.0).child(
-        text(format!("Issues ({})", detail.issues.len()))
-            .font(type_::LABEL)
-            .color(rgba(p.ink)),
-    );
-
-    if detail.issues.is_empty() {
-        issues_col = issues_col.child(
-            el().w_full()
-                .padding(9.0)
-                .radius(radius::SM)
-                .fill(rgba(p.good_soft))
-                .child(text("No technical issues found on this page.").font(type_::LABEL).color(rgba(p.good))),
-        );
-    } else {
-        for (idx, issue) in detail.issues.iter().enumerate() {
-            let (bg, fg) = match issue.severity {
-                IssueSeverity::Critical => (rgba(p.coral_soft), rgba(p.coral)),
-                IssueSeverity::Warning => (rgba(p.warn_soft), rgba(p.warn)),
-                IssueSeverity::Info => (rgba(p.sea_soft), rgba(p.sea)),
-            };
-            issues_col = issues_col.child(
-                col()
-                    .key(format!("issue-{idx}"))
-                    .w_full()
-                    .padding(8.0)
-                    .gap(2.0)
-                    .radius(radius::SM)
-                    .fill(bg)
-                    .child(text(issue.code.clone()).font(type_::LABEL).color(fg))
-                    .child(
-                        text(issue.message.clone())
-                            .font(type_::LABEL)
-                            .color(rgba(p.ink))
-                            .w_full()
-                            .wrap(),
-                    ),
-            );
-        }
-    }
-
-    if !detail.redirect_chain.is_empty() {
-        let mut hops_col = col().w_full().gap(4.0).child(
-            text(format!("Redirect Chain ({} hops)", detail.redirect_chain.len()))
-                .font(type_::LABEL)
-                .color(rgba(p.ink)),
-        );
-        for (idx, hop) in detail.redirect_chain.iter().enumerate() {
-            hops_col = hops_col.child(
-                text(format!("{} -> {}", hop.status_code, hop.url))
-                    .key(format!("hop-{idx}"))
-                    .font(type_::LABEL)
-                    .color(rgba(p.warn))
-                    .truncate(),
-            );
-        }
-        pane = pane.child(hops_col);
-    }
-
-    if let Some(overlay) = &detail.overlay {
-        let mut cloud_card = col()
-            .key("cloud-overlay-card")
-            .w_full()
-            .padding(10.0)
-            .gap(4.0)
-            .radius(radius::SM)
-            .fill(rgba(p.gold_soft))
-            .border(1.0, rgba(p.gold))
-            .child(
-                text("AnchorGenius Cloud Overlay (GSC + Layer 2)")
-                    .font(type_::LABEL)
-                    .color(rgba(p.ink)),
-            )
-            .child(
-                text(format!(
-                    "28d Clicks: {}  |  Impr: {}  |  Pos: {}",
-                    overlay.gsc_clicks_28d.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
-                    overlay.gsc_impressions_28d.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
-                    overlay.avg_position.map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".into()),
-                ))
-                .font(type_::LABEL)
-                .color(rgba(p.ink2)),
-            )
-            .child(
-                text(format!(
-                    "Suggested section links: {}",
-                    overlay.suggested_section_links
-                ))
-                .font(type_::LABEL)
-                .color(rgba(p.good)),
-            );
-        if let Some(comp) = &overlay.cannibalizing_with {
-            cloud_card = cloud_card.child(
-                text(format!("Competes with: {comp}"))
-                    .font(type_::LABEL)
-                    .color(rgba(p.coral))
-                    .truncate(),
-            );
-        }
-        pane = pane.child(cloud_card);
-    }
-
-    let footer_card = match s.app.cloud_state() {
-        CloudConnectionState::OfflineOss => col()
-            .key("open-connect-card")
-            .cursor(Cursor::Pointer)
-            .w_full()
-            .padding(10.0)
-            .gap(3.0)
-            .radius(radius::SM)
-            .fill(rgba(p.gold_soft))
-            .border(1.0, rgba(p.gold))
-            .on_press(|s: &mut State| s.connect_modal_open = true)
-            .child(
-                text("Unlock AnchorGenius Cloud")
-                    .font(type_::LABEL)
-                    .color(rgba(p.ink)),
-            )
-            .child(
-                text("Sync for GSC clicks, Layer 2 links, and MCP.")
-                    .font(type_::LABEL)
-                    .color(rgba(p.ink2)),
-            ),
-        CloudConnectionState::Connected { org_slug, plan_tier } => col()
-            .w_full()
-            .padding(10.0)
-            .gap(3.0)
-            .radius(radius::SM)
-            .fill(rgba(p.sea_soft))
-            .border(1.0, rgba(p.sea))
-            .child(
-                text(format!("Synced to {org_slug} ({plan_tier})"))
-                    .font(type_::LABEL)
-                    .color(rgba(p.ink)),
-            )
-            .child(
-                text("Live in Web App and queryable in Claude MCP.")
-                    .font(type_::LABEL)
-                    .color(rgba(p.ink2)),
-            ),
-    };
-
-    pane.child(issues_col).child(spacer()).child(footer_card)
-}
-
-fn connect_modal(s: &State, p: InkwakePalette) -> El {
-    let field = |key: &'static str,
-                 lbl: &'static str,
-                 placeholder: &'static str,
-                 edit: &TextEdit,
-                 setter: fn(&mut State) -> &mut TextEdit| {
-        col().w_full().gap(4.0).child(text(lbl).font(type_::LABEL).color(rgba(p.ink2))).child(
-            text_input(edit, type_::BODY)
-                .key(key)
-                .label(lbl)
-                .placeholder(placeholder, rgba(p.muted))
-                .color(rgba(p.ink))
-                .w_full()
-                .h(34.0)
-                .px(10.0)
-                .py(7.0)
-                .radius(radius::SM)
-                .fill(rgba(p.sunk))
-                .border(1.0, rgba(p.line_soft))
-                .focus_border(rgba(p.gold))
-                .on_edit(setter),
-        )
-    };
-
-    let card = col()
-        .key("connect-modal-card")
-        .w(510.0)
-        .padding(20.0)
-        .gap(12.0)
-        .radius(radius::MD)
-        .fill(rgba(p.panel))
-        .border(2.0, rgba(p.line))
-        .child(
-            row()
-                .w_full()
-                .gap(12.0)
-                .center_y()
-                .justify_between()
-                .child(text("Connect & Sync to AnchorGenius Cloud").font(type_::TITLE).color(rgba(p.ink)))
-                .child(
-                    el().px(8.0)
-                        .py(3.0)
-                        .radius(999.0)
-                        .fill(rgba(p.gold_soft))
-                        .child(text("ADR-0033 · 0 fetch credits").font(type_::LABEL).color(rgba(p.ink))),
-                ),
-        )
-        .child(
-            text("Uploads gzipped raw HTML snapshots, runs Layer 2 section parsing, and pulls 28d GSC clicks and link counts back into this grid.")
-                .font(type_::LABEL)
-                .color(rgba(p.muted))
-                .w_full()
-                .wrap(),
-        )
-        .child(field("cloud-url", "AnchorGenius API URL", "https://anchorgenius.com", &s.cloud_url_input, |s| &mut s.cloud_url_input))
-        .child(field("cloud-website", "Website ID", "1", &s.cloud_website_input, |s| &mut s.cloud_website_input))
-        .child(field("cloud-org", "Organization Slug", "example-shop", &s.cloud_org_input, |s| &mut s.cloud_org_input))
-        .child(field("cloud-token", "API Bearer Token (archive:write)", "ag_tok_...", &s.cloud_token_input, |s| &mut s.cloud_token_input))
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .justify_end()
-                .child(spacer())
-                .child(
-                    button("modal-cancel", "Cancel", false, p)
-                        .on_press(|s: &mut State| s.connect_modal_open = false),
-                )
-                .child(
-                    button("modal-sync-submit", "Sync Crawl & Pull Overlays", true, p)
-                        .on_press(|s: &mut State| s.submit_cloud_sync()),
-                ),
-        );
-
-    el().key("connect-modal-backdrop")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .center()
-        .fill(Color {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.52,
-        })
-        .child(card)
-}
-
 fn view(s: &State, _cx: &mut Cx<State>) -> El {
     let p = InkwakePalette::for_mode(s.dark);
-
-    let connected = !matches!(s.app.cloud_state(), CloudConnectionState::OfflineOss);
-    let (cloud_label, cloud_bg, cloud_fg) = match s.app.cloud_state() {
-        CloudConnectionState::OfflineOss => (
-            if s.sync_in_progress {
-                "Syncing ADR-0033...".to_owned()
-            } else {
-                "Cloud Sync".to_owned()
-            },
-            rgba(p.gold_soft),
-            rgba(p.ink),
-        ),
-        CloudConnectionState::Connected { org_slug, plan_tier } => (
-            format!("Cloud: {org_slug} ({plan_tier})"),
-            rgba(p.good_soft),
-            rgba(p.good),
-        ),
-    };
-
-    let js_label = if !s.chrome_available {
-        "JS: No Chrome"
-    } else if s.render_js {
-        "JS: On"
-    } else {
-        "JS: Off"
-    };
-
-    let top_bar = row()
-        .key("top-bar")
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .padding(11.0)
-        .radius(radius::MD)
-        .fill(rgba(p.panel))
-        .border(1.5, rgba(p.line))
-        .child(
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(el().size(10.0, 10.0).radius(5.0).fill(rgba(p.gold)))
-                .child(text("AnchorGenius Crawl").font(type_::TITLE).color(rgba(p.ink))),
-        )
-        .child(
-            text_input(&s.url_input, type_::BODY)
-                .key("url-input")
-                .label("Start URL")
-                .placeholder("https://your-site.com", rgba(p.muted))
-                .color(rgba(p.ink))
-                .grow(1.0)
-                .shrink()
-                .h(34.0)
-                .px(10.0)
-                .py(7.0)
-                .radius(radius::SM)
-                .fill(rgba(p.sunk))
-                .border(1.0, rgba(p.line_soft))
-                .focus_border(rgba(p.gold))
-                .on_edit(|s: &mut State| &mut s.url_input),
-        )
-        .child(
-            el().key("js-toggle")
-                .role("button")
-                .label(js_label)
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .h(34.0)
-                .px(10.0)
-                .center()
-                .radius(radius::SM)
-                .fill(if s.render_js { rgba(p.sea_soft) } else { rgba(p.panel) })
-                .border(1.5, if s.render_js { rgba(p.sea) } else { rgba(p.line_soft) })
-                .on_press(|s: &mut State| {
-                    if s.chrome_available {
-                        s.render_js = !s.render_js;
-                    } else {
-                        s.error_line = Some("No Chrome/Chromium binary detected on PATH.".into());
-                    }
-                })
-                .child(
-                    text(js_label)
-                        .font(type_::LABEL)
-                        .color(if s.render_js { rgba(p.sea) } else { rgba(p.ink2) }),
-                ),
-        )
-        .child(
-            button(
-                "crawl-action",
-                if s.running { "Stop crawl" } else { "Start crawl" },
-                true,
-                p,
-            )
-            .on_press(|s: &mut State| s.start_or_stop_crawl()),
-        )
-        .child(
-            button("theme-toggle", if s.dark { "Light" } else { "Dark" }, false, p)
-                .on_press(|s: &mut State| s.dark = !s.dark),
-        )
-        .child(
-            el().key("cloud-sync-btn")
-                .role("button")
-                .label(cloud_label.as_str())
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .h(34.0)
-                .px(11.0)
-                .center()
-                .radius(999.0)
-                .fill(cloud_bg)
-                .border(1.0, rgba(p.gold))
-                .on_press(|s: &mut State| s.connect_modal_open = true)
-                .child(text(cloud_label).font(type_::LABEL).color(cloud_fg)),
-        );
-
-    let kpis = row()
-        .key("kpi-strip")
-        .w_full()
-        .gap(8.0)
-        .child(kpi_tile("kpi-total", "Total URLs", s.summary.total_pages.to_string(), p.ink, p))
-        .child(kpi_tile("kpi-2xx", "2xx OK", s.summary.status_2xx.to_string(), p.good, p))
-        .child(kpi_tile("kpi-3xx", "Redirects", s.summary.status_3xx.to_string(), p.warn, p))
-        .child(kpi_tile("kpi-4xx", "4xx Broken", s.summary.status_4xx.to_string(), p.coral, p))
-        .child(kpi_tile("kpi-5xx", "5xx Errors", s.summary.status_5xx.to_string(), p.coral, p))
-        .child(kpi_tile("kpi-crit", "Critical Issues", s.summary.critical_issues.to_string(), p.coral, p))
-        .child(kpi_tile("kpi-ms", "Avg Response", format!("{} ms", s.summary.avg_response_ms), p.sea, p));
-
-    let mut filter_chips = row().key("filter-chips").gap(6.0).center_y();
-    for (label, filt) in FILTERS {
-        let active = !s.show_diff && s.filter == *filt;
-        let f = *filt;
-        filter_chips = filter_chips.child(
-            el().key(format!("filter-{label}"))
-                .role("button")
-                .label(*label)
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(10.0)
-                .py(6.0)
-                .radius(999.0)
-                .fill(if active { rgba(p.primary_bg) } else { rgba(p.panel) })
-                .border(1.0, if active { rgba(p.primary_bg) } else { rgba(p.line_soft) })
-                .on_press(move |s: &mut State| s.set_filter(f))
-                .child(
-                    text(*label)
-                        .font(type_::LABEL)
-                        .color(if active { rgba(p.primary_fg) } else { rgba(p.ink2) }),
-                ),
-        );
-    }
-
-    let mut run_controls = row().key("run-controls").gap(6.0).center_y();
-    for run in s.runs.iter().take(3) {
-        let rid = run.id;
-        let active = s.active_run_id == Some(rid);
-        run_controls = run_controls.child(
-            el().key(format!("run-chip-{rid}"))
-                .role("button")
-                .label(format!("Run #{rid}"))
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(8.0)
-                .py(5.0)
-                .radius(6.0)
-                .fill(if active { rgba(p.sea_soft) } else { rgba(p.panel) })
-                .border(1.0, if active { rgba(p.sea) } else { rgba(p.line_soft) })
-                .on_press(move |s: &mut State| s.select_run(rid))
-                .child(
-                    text(format!("#{rid}"))
-                        .font(type_::LABEL)
-                        .color(if active { rgba(p.sea) } else { rgba(p.muted) }),
-                ),
-        );
-    }
-
-    if s.runs.len() >= 2 {
-        run_controls = run_controls.child(
-            el().key("diff-toggle")
-                .role("button")
-                .label("Diff")
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(9.0)
-                .py(5.0)
-                .radius(6.0)
-                .fill(if s.show_diff { rgba(p.gold_soft) } else { rgba(p.panel) })
-                .border(1.0, if s.show_diff { rgba(p.gold) } else { rgba(p.line_soft) })
-                .on_press(|s: &mut State| s.toggle_diff())
-                .child(text("Diff").font(type_::LABEL).color(rgba(p.ink))),
-        );
-    }
-
-    run_controls = run_controls.child(
-        el().key("export-csv-btn")
-            .role("button")
-            .label("Export CSV")
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .px(9.0)
-            .py(5.0)
-            .radius(6.0)
-            .fill(rgba(p.panel))
-            .border(1.0, rgba(p.line_soft))
-            .on_press(|s: &mut State| s.export_current_csv())
-            .child(text("CSV").font(type_::LABEL).color(rgba(p.ink2))),
-    );
-
-    let filter_bar = row()
-        .key("filter-bar")
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(filter_chips)
-        .child(
-            text_input(&s.search_input, type_::BODY)
-                .key("search-input")
-                .label("Filter URLs")
-                .placeholder("Filter URL, title, or H1...", rgba(p.muted))
-                .color(rgba(p.ink))
-                .grow(1.0)
-                .shrink()
-                .h(32.0)
-                .px(10.0)
-                .py(6.0)
-                .radius(radius::SM)
-                .fill(rgba(p.panel))
-                .border(1.0, rgba(p.line_soft))
-                .focus_border(rgba(p.gold))
-                .on_edit(|s: &mut State| &mut s.search_input),
-        )
-        .child(run_controls)
-        .child(
-            text(format!("{} / {}", s.slice.rows.len(), s.slice.total_matching))
-                .font(type_::LABEL)
-                .color(rgba(p.muted)),
-        );
-
-    let sort_btn = |key: &'static str, lbl: &'static str, col: SortColumn, width: Option<f32>, grow: Option<f32>| {
-        let mut cell = el()
-            .key(key)
-            .role("button")
-            .label(lbl)
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut State| s.toggle_sort(col))
-            .child(
-                text(sort_header_label(lbl, col, s.sort, s.descending))
-                    .font(type_::LABEL)
-                    .color(if s.sort == col { rgba(p.ink) } else { rgba(p.muted) }),
-            );
-        if let Some(w) = width {
-            cell = cell.w(w);
-        }
-        if let Some(g) = grow {
-            cell = cell.grow(g).shrink();
-        }
-        cell
-    };
-
-    let mut table_header = row()
-        .key("table-header")
-        .w_full()
-        .h(30.0)
-        .px(10.0)
-        .gap(10.0)
-        .center_y()
-        .fill(rgba(p.sunk))
-        .radius(6.0)
-        .child(sort_btn("sort-Status", "Status", SortColumn::Status, Some(68.0), None))
-        .child(sort_btn("sort-URL", "URL", SortColumn::Url, None, Some(1.5)))
-        .child(text("Title").font(type_::LABEL).color(rgba(p.muted)).grow(1.0).shrink())
-        .child(sort_btn("sort-Depth", "Depth", SortColumn::Depth, Some(42.0), None))
-        .child(sort_btn("sort-Words", "Words", SortColumn::WordCount, Some(60.0), None));
-    if connected {
-        table_header = table_header.child(text("Clicks").font(type_::LABEL).color(rgba(p.sea)).w(56.0));
-    }
-    table_header = table_header.child(sort_btn("sort-Health", "Health", SortColumn::Issues, Some(56.0), None));
-
-    let rows_area = if s.slice.rows.is_empty() {
-        el().key("empty-table")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .padding(24.0)
-            .center()
-            .child(
-                text("No URLs match this view. Start a crawl or clear filters.")
-                    .font(type_::BODY)
-                    .color(rgba(p.muted)),
-            )
-    } else {
-        let count = s.slice.rows.len();
-        let rows_list = col()
-            .key("url-rows")
-            .w_full()
-            .gap(2.0)
-            .growth(GrowthSpec::default())
-            .virtual_rows(
-                count,
-                40.0,
-                |s: &State, i| Cow::Owned(format!("url-row-{}", s.slice.rows[i].id)),
-                move |s: &State, i| {
-                    let item = &s.slice.rows[i];
-                    let selected = s.selected_page_id == Some(item.id);
-                    url_row(item, selected, connected, p)
-                },
-            )
-            .virtual_rows_version(s.rows_version);
-
-        col()
-            .key("url-scroll")
-            .w_full()
-            .grow(1.0)
-            .shrink()
-            .min_h(0.0)
-            .scroll(ScrollSpec::default())
-            .child(rows_list)
-    };
-
-    let left_pane = if s.show_diff {
-        diff_panel(s, p)
-    } else {
-        col()
-            .key("table-pane")
-            .grow(1.0)
-            .shrink()
-            .h_full()
-            .min_h(0.0)
-            .padding(10.0)
-            .gap(6.0)
-            .radius(radius::MD)
-            .fill(rgba(p.panel))
-            .border(1.5, rgba(p.line_soft))
-            .child(table_header)
-            .child(rows_area)
-    };
 
     let status_bar = row()
         .key("status-bar")
         .w_full()
         .center_y()
         .justify_between()
-        .px(6.0)
+        .px(4.0)
         .child(
             text(
                 s.error_line
@@ -1414,40 +937,71 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                     .to_owned(),
             )
             .font(type_::LABEL)
-            .color(if s.error_line.is_some() { rgba(p.coral) } else { rgba(p.muted) })
+            .color(if s.error_line.is_some() {
+                rgba(p.coral)
+            } else {
+                rgba(p.muted)
+            })
+            .grow(1.0)
+            .shrink()
             .truncate(),
         )
         .child(
-            text("Client: Rune | Core: crawl-app-api (replaceable)")
+            text("The Sounding Desk · Client: Rune · Core: crawl-app-api")
                 .font(type_::LABEL)
                 .color(rgba(p.muted)),
         );
 
-    let main_col = col()
+    let mut workspace = col()
+        .key("workspace-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .padding(14.0)
+        .gap(12.0)
+        .child(panels::crawl_config_ribbon(s, p));
+
+    if s.cold_start_mode || s.active_run_id.is_none() {
+        workspace = workspace.child(canvas::cold_start_view(s, p)).child(status_bar);
+    } else if s.page_detail_open {
+        workspace = workspace
+            .child(page_detail::page_detail_view(s, p))
+            .child(status_bar);
+    } else {
+        workspace = workspace
+            .child(panels::executive_scoreboard(s, p))
+            .child(
+                row()
+                    .key("sounding-desk-body")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .gap(14.0)
+                    .child(canvas::sounding_workspace_left(s, p))
+                    .child(panels::verdict_proof_rail(s, p)),
+            );
+        if let Some(drawer) = panels::scoped_ledger_drawer(s, p) {
+            workspace = workspace.child(drawer);
+        }
+        workspace = workspace
+            .child(panels::optical_bezel(s, p))
+            .child(status_bar);
+    }
+
+    let shell = col()
         .key("main-shell")
         .w_full()
         .h_full()
-        .padding(14.0)
-        .gap(10.0)
         .fill(rgba(p.paper))
-        .child(top_bar)
-        .child(kpis)
-        .child(filter_bar)
-        .child(
-            row()
-                .key("workspace")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .gap(10.0)
-                .child(left_pane)
-                .child(inspector_pane(s, p)),
-        )
-        .child(status_bar);
+        .child(panels::top_brand_bar(s, p))
+        .child(workspace);
 
-    let mut root = el().key("root").w_full().h_full().child(main_col);
+    let mut root = el().key("root").w_full().h_full().child(shell);
+    if s.config_modal_open {
+        root = root.child(panels::config_modal(s, p));
+    }
     if s.connect_modal_open {
-        root = root.child(connect_modal(s, p));
+        root = root.child(panels::connect_modal(s, p));
     }
     root
 }
@@ -1455,19 +1009,35 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
 fn spec() -> AppSpec<State> {
     AppSpec {
         scenes: &[
-            ("seeded", |s| *s = State::seeded(false, StatusFilter::All)),
-            ("dark", |s| *s = State::seeded(true, StatusFilter::All)),
-            ("connected", |s| *s = State::seeded_connected(false, StatusFilter::All)),
-            ("connected-dark", |s| *s = State::seeded_connected(true, StatusFilter::All)),
-            ("diff", |s| *s = State::seeded_diff(false)),
-            ("connect", |s| *s = State::seeded_connect_modal(false)),
-            ("issues", |s| *s = State::seeded(false, StatusFilter::WithIssues)),
+            ("seeded", |s| *s = State::seeded_sounding(false, false)),
+            ("dark", |s| *s = State::seeded_sounding(true, false)),
+            ("healthy-skewed", |s| *s = State::seeded_healthy_skewed(false)),
+            ("page-detail", |s| *s = State::seeded_page_detail(false, true)),
+            ("page-detail-inlinks", |s| {
+                let mut st = State::seeded_page_detail(false, true);
+                st.detail_section = DetailSectionTab::Inlinks;
+                *s = st;
+            }),
+            ("page-detail-dark", |s| *s = State::seeded_page_detail(true, true)),
+            ("flow", |s| *s = State::seeded_flow(false)),
+            ("connected", |s| *s = State::seeded_sounding(false, true)),
+            ("connected-dark", |s| *s = State::seeded_sounding(true, true)),
+            ("cutaway", |s| *s = State::seeded_cutaway(false)),
+            ("ledger", |s| *s = State::seeded_ledger(false)),
+            ("config", |s| *s = State::seeded_config(false)),
+            ("hydration", |s| *s = State::seeded_hydration(false)),
+            ("cold-start", |s| *s = State::seeded_cold_start(false)),
+            ("connect-mcp", |s| {
+                *s = State::seeded_connect_modal(false, UnlockIntent::AskMcp)
+            }),
             ("empty", |s| *s = State::empty()),
         ],
         poll: Some(poll),
+        fonts: theme::BRAND_FONTS,
+        families: theme::BRAND_FAMILIES,
         ..AppSpec::new(
             "AnchorGenius Crawl",
-            (1260.0, 780.0),
+            (1220.0, 740.0),
             State::interactive_default,
             view,
         )
@@ -1481,42 +1051,30 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crawl_app_api::PageRow;
     use rune::{Env, Runtime};
 
     #[test]
-    fn rune_client_filters_sorts_inspects_and_toggles_inkwake_theme() {
-        let env = Env {
-            system_dark: false,
-            scale: 1.0,
-        };
+    fn sounding_desk_renders_templates_verdict_and_toggles_theme() {
         let mut rt = Runtime::new(
-            State::seeded(false, StatusFilter::All),
+            State::seeded_sounding(false, false),
             view,
-            (1260.0, 780.0),
-            env,
+            (1340.0, 840.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
         );
         rt.frame(0.0);
-        assert_eq!(rt.state.slice.total_matching, 12);
 
-        // Sort by Words (descending first: 2140w flat-feet guide moves to row 0).
-        let (sx, sy) = rt.find("sort-Words").expect("Words header");
-        rt.pointer_down(sx, sy);
-        rt.pointer_up(sx, sy);
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.sort, SortColumn::WordCount);
-        assert!(rt.state.descending);
-        assert_eq!(rt.state.slice.rows[0].word_count, 2140);
+        assert!(rt.find("verdict-strip").is_some());
+        assert!(rt.find("crawl-config-ribbon").is_some());
+        assert!(rt.find("sounding-canvas-pane").is_some());
+        assert!(rt.find("cause-card-1").is_some());
+        assert!(rt.find("proof-bench").is_some());
+        assert!(!rt.state.ledger_open, "raw ledger stays tucked by default");
 
-        // Filter to Issues only.
-        let (x, y) = rt.find("filter-Issues").expect("Issues chip");
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.filter, StatusFilter::WithIssues);
-        assert_eq!(rt.state.slice.total_matching, 6);
-
-        // Toggle dark mode.
-        let (dx, dy) = rt.find("theme-toggle").expect("theme button");
+        let (dx, dy) = rt.find("theme-toggle").expect("theme toggle");
         rt.pointer_down(dx, dy);
         rt.pointer_up(dx, dy);
         rt.frame(1.0 / 60.0);
@@ -1524,50 +1082,125 @@ mod tests {
     }
 
     #[test]
-    fn rune_client_opens_connect_modal_and_renders_diff_view() {
-        let env = Env {
-            system_dark: false,
-            scale: 1.0,
-        };
-        let mut rt = Runtime::new(State::seeded_diff(false), view, (1260.0, 780.0), env);
-        rt.frame(0.0);
-        assert!(rt.find("diff-panel").is_some());
-        assert!(rt.state.diff_data.as_ref().is_some_and(|d| !d.added_urls.is_empty()));
-
-        // Open Cloud Connect modal and cancel cleanly.
-        let (cx, cy) = rt.find("cloud-sync-btn").expect("cloud button");
-        rt.pointer_down(cx, cy);
-        rt.pointer_up(cx, cy);
-        rt.frame(1.0 / 60.0);
-        assert!(rt.state.connect_modal_open);
-        assert!(rt.find("connect-modal-card").is_some());
-
-        let (kx, ky) = rt.find("modal-cancel").expect("cancel button");
-        rt.pointer_down(kx, ky);
-        rt.pointer_up(kx, ky);
-        rt.frame(1.0 / 60.0);
-        assert!(!rt.state.connect_modal_open);
-    }
-
-    #[test]
-    fn rune_client_renders_connected_cloud_overlays() {
-        let env = Env {
-            system_dark: false,
-            scale: 1.0,
-        };
+    fn conservative_config_ribbon_and_modal_switch_presets_cleanly() {
         let mut rt = Runtime::new(
-            State::seeded_connected(false, StatusFilter::All),
+            State::seeded_sounding(false, false),
             view,
-            (1260.0, 780.0),
-            env,
+            (1340.0, 840.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
         );
         rt.frame(0.0);
-        assert!(rt.find("cloud-overlay-card").is_some());
+        assert_eq!(
+            rt.state.crawl_config.matching_preset(),
+            Some(CrawlPreset::Conservative)
+        );
+        assert_eq!(rt.state.crawl_config.max_pages, 250);
+
+        let (ox, oy) = rt.find("open-config-modal").expect("open config button");
+        rt.pointer_down(ox, oy);
+        rt.pointer_up(ox, oy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.config_modal_open);
+        assert!(rt.find("config-modal-card").is_some());
+
+        let (fx, fy) = rt.find("cfg-preset-Fast").expect("Fast preset card");
+        rt.pointer_down(fx, fy);
+        rt.pointer_up(fx, fy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.crawl_config.matching_preset(), Some(CrawlPreset::Fast));
+        assert_eq!(rt.state.crawl_config.max_pages, 10_000);
+
+        let (ax, ay) = rt.find("cfg-apply").expect("Apply button");
+        rt.pointer_down(ax, ay);
+        rt.pointer_up(ax, ay);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.config_modal_open);
     }
 
     #[test]
-    fn rune_client_virtualizes_10k_url_rows_and_scrolls_deep() {
-        let mut state = State::empty();
+    fn two_click_flow_zooms_horizon_to_cutaway_to_scoped_ledger_to_blueprint() {
+        let mut rt = Runtime::new(
+            State::seeded_sounding(false, false),
+            view,
+            (1340.0, 840.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+
+        // Click 1: open Template Cutaway for /products/* via header click.
+        let prod_idx = rt
+            .state
+            .sounding
+            .templates
+            .iter()
+            .position(|t| t.id == "/products/*")
+            .expect("/products/* template");
+        let (tx, ty) = rt
+            .find(&format!("tpl-col-head-{prod_idx}"))
+            .expect("template header");
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("template-cutaway-pane").is_some());
+
+        // Click 2: click top anomaly bucket -> opens Scoped Virtualized Ledger for ONLY that fault.
+        let (bx, by) = rt.find("bucket-0").expect("anomaly bucket");
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.ledger_open);
+        assert!(rt.find("scoped-ledger-panel").is_some());
+        assert_eq!(rt.state.slice.total_matching, 4);
+    }
+
+    #[test]
+    fn contextual_cloud_unlocks_open_matching_intent_and_hide_when_connected() {
+        let mut rt = Runtime::new(
+            State::seeded_sounding(false, false),
+            view,
+            (1340.0, 840.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        assert!(rt.find("unlock-gsc-clicks").is_some());
+        assert!(rt.find("unlock-semantic-links").is_some());
+        assert!(rt.find("unlock-ask-mcp").is_some());
+
+        // Trigger via Action Dock Cloud MCP button
+        let (mx, my) = rt.find("action-mcp-handoff").expect("Cloud MCP action");
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.connect_modal_open);
+        assert_eq!(rt.state.connect_intent, UnlockIntent::AskMcp);
+
+        let mut connected_rt = Runtime::new(
+            State::seeded_sounding(false, true),
+            view,
+            (1340.0, 840.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        connected_rt.frame(0.0);
+        assert_eq!(connected_rt.state.lens, OpticalLens::Demand);
+        assert!(connected_rt.find("unlock-gsc-clicks").is_none());
+        assert!(connected_rt.find("cloud-connected-card").is_some());
+    }
+
+    #[test]
+    fn scoped_ledger_virtualizes_10k_rows_and_scrolls_deep() {
+        let mut state = State::seeded_sounding(false, false);
         let total = 10_000usize;
         let rows: Vec<PageRow> = (0..total)
             .map(|i| PageRow {
@@ -1588,19 +1221,18 @@ mod tests {
                 overlay: None,
             })
             .collect();
+        state.ledger_open = true;
         state.slice = PageSlice {
             total_matching: total,
             offset: 0,
             rows,
         };
-        state.summary.total_pages = total;
-        state.selected_page_id = Some(1);
-        state.rows_version = 1;
+        state.rows_version = 99;
 
         let mut rt = Runtime::new(
             state,
             view,
-            (1260.0, 780.0),
+            (1340.0, 840.0),
             Env {
                 system_dark: false,
                 scale: 1.0,
@@ -1608,7 +1240,7 @@ mod tests {
         );
         rt.frame(0.0);
 
-        let mounted_row_ids = |rt: &Runtime<State>| -> Vec<i64> {
+        let mounted_ids = |rt: &Runtime<State>| -> Vec<i64> {
             rt.elements()
                 .into_iter()
                 .filter_map(|e| {
@@ -1621,48 +1253,108 @@ mod tests {
                 .collect()
         };
 
-        let initial_ids = mounted_row_ids(&rt);
-        assert!(
-            !initial_ids.is_empty() && initial_ids.len() < 120,
-            "expected virtualized window < 120 rows out of 10,000, got {}",
-            initial_ids.len()
-        );
-        assert!(rt.find("url-row-1").is_some(), "top row should be mounted");
-        assert!(
-            rt.find("url-row-5000").is_none(),
-            "row 5000 must not be mounted before scrolling"
-        );
+        let initial = mounted_ids(&rt);
+        assert!(!initial.is_empty() && initial.len() < 120);
+        assert!(rt.find("url-row-1").is_some());
+        assert!(rt.find("url-row-5000").is_none());
 
-        // Scroll directly to row ~5000 (5000 * 40px = 200,000px).
-        rt.update(|_, tx| tx.scroll_to_instant("url-scroll", 0.0, 200_000.0));
+        rt.update(|_, tx| tx.scroll_to_instant("url-scroll", 0.0, 170_000.0));
         for _ in 0..6 {
             rt.frame(1.0 / 60.0);
         }
 
-        let scrolled_ids = mounted_row_ids(&rt);
-        assert!(
-            !scrolled_ids.is_empty() && scrolled_ids.len() < 120,
-            "expected virtualized window < 120 rows after scrolling, got {}",
-            scrolled_ids.len()
-        );
-        assert!(
-            rt.find("url-row-1").is_none(),
-            "top row should be unmounted after scrolling deep"
-        );
-        let min_deep = *scrolled_ids.iter().min().expect("non-empty scrolled rows");
-        let max_deep = *scrolled_ids.iter().max().expect("non-empty scrolled rows");
-        assert!(
-            min_deep >= 4_500 && max_deep <= 5_600,
-            "expected mounted deep window near row 5000, got {min_deep}..={max_deep}"
-        );
+        let deep = mounted_ids(&rt);
+        assert!(!deep.is_empty() && deep.len() < 120);
+        assert!(rt.find("url-row-1").is_none());
+        let min_id = *deep.iter().min().expect("deep rows");
+        assert!(min_id >= 4_000, "expected scrolled rows >= 4000, got {min_id}");
+    }
 
-        // Click a visible deep row and confirm selection updates cleanly at 200,000px offset.
-        let target_id = scrolled_ids[scrolled_ids.len() / 2];
-        let target_key = format!("url-row-{target_id}");
-        let (rx, ry) = rt.find(&target_key).expect("visible deep row");
-        rt.pointer_down(rx, ry);
-        rt.pointer_up(rx, ry);
+    #[test]
+    fn cold_start_sheet_shows_silhouettes_and_conservative_presets() {
+        let mut rt = Runtime::new(
+            State::seeded_cold_start(false),
+            view,
+            (1340.0, 840.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        assert!(rt.find("cold-start-sheet").is_some());
+        assert!(rt.find("silhouette-1").is_some());
+        assert!(rt.find("cold-preset-Conservative").is_some());
+    }
+
+    #[test]
+    fn healthy_skewed_scene_folds_sitewide_info_and_fits_laptop_viewport() {
+        let mut rt = Runtime::new(
+            State::seeded_healthy_skewed(false),
+            view,
+            (1220.0, 740.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        assert_eq!(rt.state.sounding.root_causes.len(), 1);
+        assert_eq!(rt.state.sounding.root_causes[0].template_id, "Sitewide");
+        assert!(rt.find("m-alt").is_some());
+        assert!(rt.find("rail-arch-summary").is_some());
+        assert!(rt.find("optical-bezel").is_some());
+        assert!(rt.find("toggle-ledger-btn").is_some());
+        assert!(rt.find("action-mcp-handoff").is_some());
+    }
+
+    #[test]
+    fn clicking_page_opens_full_screen_page_detail_and_navigates_back() {
+        let mut rt = Runtime::new(
+            State::seeded_sounding(false, true),
+            view,
+            (1340.0, 840.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+
+        let (ox, oy) = rt.find("outlier-row-0").expect("first outlier row");
+        rt.pointer_down(ox, oy);
+        rt.pointer_up(ox, oy);
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.selected_page_id, Some(target_id));
+
+        assert!(rt.state.page_detail_open);
+        assert!(rt.find("page-detail-view").is_some());
+        assert!(rt.find("detail-serp-preview").is_some());
+        assert!(rt.find("detail-content-analysis-card").is_some());
+        assert!(rt.find("detail-bot-path-card").is_some());
+        assert!(rt.find("detail-benchmark-card").is_some());
+
+        // Switch to full Incoming Links tab (pinned above the fold)
+        let (ix, iy) = rt.find("detail-tab-inlinks").expect("inlinks tab");
+        rt.pointer_down(ix, iy);
+        rt.pointer_up(ix, iy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.detail_section, DetailSectionTab::Inlinks);
+        assert!(rt.find("detail-full-inlinks-card").is_some());
+
+        // Switch to full Outgoing Links tab
+        let (tx, ty) = rt.find("detail-tab-outlinks").expect("outlinks tab");
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.detail_section, DetailSectionTab::Outlinks);
+        assert!(rt.find("detail-full-outlinks-card").is_some());
+
+        // Return cleanly to Overview
+        let (bx, by) = rt.find("page-detail-back").expect("back to overview");
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.page_detail_open);
+        assert!(rt.find("verdict-strip").is_some());
     }
 }

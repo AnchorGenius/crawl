@@ -6,14 +6,14 @@ pub mod robots;
 pub mod sitemap;
 pub mod types;
 
-pub use crawler::{CrawlEngine, CrawlError};
+pub use crawler::{CrawlEngine, CrawlError, LiveWeirs};
 pub use js_renderer::{CHROME_BIN_ENV, JsBrowserRenderer, detect_chrome_binary};
 pub use renderer::{FetchOutcome, HttpRenderer, PageRenderer, RenderError};
 pub use robots::RobotsPolicy;
 pub use sitemap::{ParsedSitemap, decode_sitemap_bytes, decode_xml_entities, parse_sitemap_xml};
 pub use types::{
-    CrawlConfig, CrawlProgressEvent, CrawledPage, ExtractedLink, IssueSeverity, PageIssue,
-    RedirectHop,
+    CrawlConfig, CrawlPreset, CrawlProgressEvent, CrawledPage, ExtractedLink, IssueSeverity,
+    PageIssue, RedirectHop,
 };
 
 #[cfg(test)]
@@ -317,5 +317,39 @@ mod tests {
             }
         }
         assert!(urls.iter().any(|u| u.ends_with("/from-fallback-sitemap")));
+    }
+
+    #[tokio::test]
+    async fn conservative_defaults_and_weir_exclude_patterns_work() {
+        let defaults = CrawlConfig::new("https://example.test/");
+        assert_eq!(defaults.max_pages, 250);
+        assert_eq!(defaults.max_depth, 5);
+        assert_eq!(defaults.concurrency, 2);
+        assert!((defaults.requests_per_second - 1.5).abs() < 0.01);
+        assert!(defaults.respect_robots);
+        assert!(!defaults.render_js);
+        assert_eq!(defaults.matching_preset(), Some(CrawlPreset::Conservative));
+        assert!(defaults.profile_summary().contains("Conservative"));
+
+        let start = spawn_fixture_site().await;
+        let mut cfg = CrawlConfig::new(&start);
+        cfg.requests_per_second = 100.0;
+        cfg.exclude_patterns.push("/broken".into());
+        let engine = CrawlEngine::new_http(&cfg).expect("engine");
+        let (tx, mut rx) = mpsc::channel(32);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        engine.run(cfg, tx, cancel_rx).await.expect("run");
+
+        let mut urls = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let CrawlProgressEvent::PageCrawled(p) = ev {
+                urls.push(p.url);
+            }
+        }
+        assert!(urls.iter().any(|u| u.ends_with('/')));
+        assert!(
+            urls.iter().all(|u| !u.contains("/broken")),
+            "weir exclude pattern must skip /broken"
+        );
     }
 }

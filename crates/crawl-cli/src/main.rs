@@ -45,16 +45,16 @@ impl From<FilterArg> for StatusFilter {
 
 #[derive(Subcommand)]
 enum CliCommand {
-    /// Crawl a site and persist results locally.
+    /// Crawl a site and persist results locally (conservative polite defaults).
     Run {
         url: String,
-        #[arg(long, default_value_t = 500)]
+        #[arg(long, default_value_t = 250)]
         max_pages: usize,
-        #[arg(long, default_value_t = 6)]
+        #[arg(long, default_value_t = 5)]
         depth: u32,
-        #[arg(long, default_value_t = 6)]
+        #[arg(long, default_value_t = 2)]
         concurrency: usize,
-        #[arg(long, default_value_t = 8.0)]
+        #[arg(long, default_value_t = 1.5)]
         rps: f64,
         #[arg(long)]
         ignore_robots: bool,
@@ -200,6 +200,7 @@ fn main() -> Result<()> {
                     descending: false,
                     offset: 0,
                     limit,
+                    ..Default::default()
                 },
             )?;
             println!(

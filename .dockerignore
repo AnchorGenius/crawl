@@ -1,0 +1,9 @@
+.git
+target
+clients/rune/target
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.png
+.direnv

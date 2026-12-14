@@ -1,3 +1,5 @@
+pub mod sounding;
+
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
@@ -7,6 +9,14 @@ use crawl_engine::{CrawledPage, ExtractedLink, IssueSeverity, PageIssue, Redirec
 use rusqlite::{Connection, OptionalExtension, params, types::Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use sounding::{
+    AnomalyBucket, BridgeSimulation, CannibalizationArc, DEPTH_LABELS, DepthCell, DepthFlowEdge,
+    LatencyHistogram, LinkCorridor, PathHop, ProofKind, RootCause, RunSilhouette,
+    SamplePageSummary, SemanticBridge, SoundingReport, TemplateColumn, TemplateContract,
+    VerdictSummary, VerdictTone, VerifyReport, VerifyUrlOutcome, WordDepthBreakdown,
+    classify_url_template, human_issue_label,
+};
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -96,6 +106,12 @@ pub struct PageQuery {
     pub descending: bool,
     pub offset: usize,
     pub limit: usize,
+    /// Optional template ID scope (e.g. `"/products/*"` or `"CORE (/)"`).
+    #[serde(default)]
+    pub template_id: Option<String>,
+    /// Optional issue code scope (e.g. `"redirect_chain"`, `"http_4xx"`, `"cannibalization"`).
+    #[serde(default)]
+    pub issue_code: Option<String>,
 }
 
 /// Cloud intelligence overlay metrics persisted per URL for a crawl run.
@@ -580,14 +596,16 @@ impl CrawlStore {
             values.push(Value::Text(pattern));
         }
 
-        let where_sql = clauses.join(" AND ");
-        let count_sql = format!("SELECT COUNT(*) FROM pages p WHERE {where_sql}");
-        let total_matching: usize = self
-            .conn
-            .query_row(&count_sql, rusqlite::params_from_iter(values.iter()), |r| {
-                Ok(r.get::<_, i64>(0)? as usize)
-            })?;
+        if let Some(code) = query.issue_code.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+            if code == "cannibalization" {
+                clauses.push("COALESCE(o1.cannibalizing_with, o2.cannibalizing_with) IS NOT NULL".into());
+            } else if code != "crawl_trap" {
+                clauses.push("p.issues_json LIKE ?".into());
+                values.push(Value::Text(format!("%\"code\":\"{code}\"%")));
+            }
+        }
 
+        let where_sql = clauses.join(" AND ");
         let order_col = match query.sort {
             SortColumn::Id => "p.id",
             SortColumn::Url => "p.url",
@@ -598,12 +616,79 @@ impl CrawlStore {
             SortColumn::ResponseTime => "p.response_time_ms",
         };
         let dir = if query.descending { "DESC" } else { "ASC" };
-        let limit = query.limit.clamp(1, 5_000) as i64;
-        let offset = query.offset as i64;
+        let limit = query.limit.clamp(1, 25_000);
+        let offset = query.offset;
+
+        let join_sql = "FROM pages p
+             LEFT JOIN url_overlays o1 ON o1.run_id = p.run_id AND o1.url = p.url
+             LEFT JOIN url_overlays o2 ON o1.id IS NULL AND o2.run_id = p.run_id AND o2.url = p.final_url";
+
+        if let Some(tpl) = query.template_id.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            let flat_root = self.is_flat_root_run(run_id)?;
+            let rows_sql = format!(
+                "SELECT p.id, p.url, p.final_url, p.status_code, p.depth, p.title, p.h1, p.word_count,
+                        p.internal_links_count, p.external_links_count, p.redirect_hops,
+                        p.issues_count, p.critical_count, p.response_time_ms,
+                        COALESCE(o1.url, o2.url),
+                        COALESCE(o1.gsc_clicks_28d, o2.gsc_clicks_28d),
+                        COALESCE(o1.gsc_impressions_28d, o2.gsc_impressions_28d),
+                        COALESCE(o1.avg_position, o2.avg_position),
+                        COALESCE(o1.cannibalizing_with, o2.cannibalizing_with),
+                        COALESCE(o1.suggested_section_links, o2.suggested_section_links)
+                 {join_sql}
+                 WHERE {where_sql}
+                 ORDER BY {order_col} {dir}, p.id ASC"
+            );
+            let mut stmt = self.conn.prepare(&rows_sql)?;
+            let all_rows = stmt
+                .query_map(rusqlite::params_from_iter(values.iter()), |r| {
+                    Ok(PageRow {
+                        id: r.get(0)?,
+                        url: r.get(1)?,
+                        final_url: r.get(2)?,
+                        status_code: r.get::<_, i64>(3)? as u16,
+                        depth: r.get::<_, i64>(4)? as u32,
+                        title: r.get(5)?,
+                        h1: r.get(6)?,
+                        word_count: r.get::<_, i64>(7)? as u32,
+                        internal_links_count: r.get::<_, i64>(8)? as u32,
+                        external_links_count: r.get::<_, i64>(9)? as u32,
+                        redirect_hops: r.get::<_, i64>(10)? as usize,
+                        issues_count: r.get::<_, i64>(11)? as usize,
+                        critical_count: r.get::<_, i64>(12)? as usize,
+                        response_time_ms: r.get::<_, i64>(13)? as u64,
+                        overlay: read_overlay_from_row(r, 14)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let filtered: Vec<PageRow> = if tpl.starts_with("Other (") {
+                all_rows
+            } else {
+                all_rows
+                    .into_iter()
+                    .filter(|row| sounding::url_matches_template(&row.url, tpl, flat_root))
+                    .collect()
+            };
+            let total_matching = filtered.len();
+            let rows = filtered.into_iter().skip(offset).take(limit).collect();
+            return Ok(PageSlice {
+                total_matching,
+                offset,
+                rows,
+            });
+        }
+
+        let count_sql = format!("SELECT COUNT(*) {join_sql} WHERE {where_sql}");
+        let total_matching: usize = self
+            .conn
+            .query_row(&count_sql, rusqlite::params_from_iter(values.iter()), |r| {
+                Ok(r.get::<_, i64>(0)? as usize)
+            })?;
 
         let mut page_values = values;
-        page_values.push(Value::Integer(limit));
-        page_values.push(Value::Integer(offset));
+        page_values.push(Value::Integer(limit as i64));
+        page_values.push(Value::Integer(offset as i64));
 
         let rows_sql = format!(
             "SELECT p.id, p.url, p.final_url, p.status_code, p.depth, p.title, p.h1, p.word_count,
@@ -615,9 +700,7 @@ impl CrawlStore {
                     COALESCE(o1.avg_position, o2.avg_position),
                     COALESCE(o1.cannibalizing_with, o2.cannibalizing_with),
                     COALESCE(o1.suggested_section_links, o2.suggested_section_links)
-             FROM pages p
-             LEFT JOIN url_overlays o1 ON o1.run_id = p.run_id AND o1.url = p.url
-             LEFT JOIN url_overlays o2 ON o1.id IS NULL AND o2.run_id = p.run_id AND o2.url = p.final_url
+             {join_sql}
              WHERE {where_sql}
              ORDER BY {order_col} {dir}, p.id ASC
              LIMIT ? OFFSET ?"
@@ -650,6 +733,30 @@ impl CrawlStore {
             offset: query.offset,
             rows,
         })
+    }
+
+    pub fn find_page_id_by_url(
+        &self,
+        run_id: i64,
+        url: &str,
+    ) -> Result<Option<i64>, StoreError> {
+        let trimmed = url.trim();
+        let alt = if trimmed.ends_with('/') {
+            trimmed.trim_end_matches('/').to_owned()
+        } else {
+            format!("{trimmed}/")
+        };
+        let found = self
+            .conn
+            .query_row(
+                "SELECT id FROM pages
+                 WHERE run_id = ?1 AND (url = ?2 OR final_url = ?2 OR url = ?3 OR final_url = ?3)
+                 ORDER BY id ASC LIMIT 1",
+                params![run_id, trimmed, alt],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?;
+        Ok(found)
     }
 
     pub fn inspect_page(&self, page_id: i64) -> Result<Option<PageInspectorData>, StoreError> {
@@ -910,6 +1017,51 @@ impl CrawlStore {
             count += 1;
         }
         Ok(count)
+    }
+
+    fn is_flat_root_run(&self, run_id: i64) -> Result<bool, StoreError> {
+        let mut stmt = self.conn.prepare("SELECT url FROM pages WHERE run_id = ?1")?;
+        let urls = stmt
+            .query_map(params![run_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let single_count = urls
+            .iter()
+            .filter(|u| sounding::classify_url_template(u).0 == "__ROOT_SINGLE__")
+            .count();
+        Ok(single_count > 12)
+    }
+
+    /// Build the full Sounding Desk report (templates, depth strata, corridors, compressed root causes).
+    pub fn sounding_report(
+        &self,
+        run_id: i64,
+        compare_run_id: Option<i64>,
+    ) -> Result<SoundingReport, StoreError> {
+        sounding::build_sounding_report(&self.conn, run_id, compare_run_id)
+    }
+
+    /// Miniature cross-section silhouettes of recent crawl runs.
+    pub fn run_silhouettes(&self) -> Result<Vec<RunSilhouette>, StoreError> {
+        sounding::build_run_silhouettes(&self.conn)
+    }
+
+    /// Shortest BFS click path from Depth 0 homepage to `page_id`.
+    pub fn shortest_path_from_root(
+        &self,
+        run_id: i64,
+        page_id: i64,
+    ) -> Result<Vec<PathHop>, StoreError> {
+        sounding::shortest_path_from_root(&self.conn, run_id, page_id)
+    }
+
+    /// Simulate adding an internal link bridge from `from_template` to `to_template`.
+    pub fn simulate_link_bridge(
+        &self,
+        run_id: i64,
+        from_template: &str,
+        to_template: &str,
+    ) -> Result<BridgeSimulation, StoreError> {
+        sounding::simulate_link_bridge(&self.conn, run_id, from_template, to_template)
     }
 }
 
@@ -1176,5 +1328,209 @@ mod tests {
         let ov = detail.overlay.expect("root overlay joined");
         assert_eq!(ov.gsc_clicks_28d, Some(888));
         assert_eq!(ov.suggested_section_links, 5);
+    }
+
+    #[test]
+    fn builds_sounding_report_compresses_causes_scopes_ledger_and_simulates_bridge() {
+        let mut store = CrawlStore::open_in_memory().expect("mem");
+        let run_id = store.create_run("https://shop.test/").expect("run");
+
+        let mut home = sample_page("https://shop.test/", 200, Some("Home"), vec![]);
+        home.depth = 0;
+        home.links = vec![ExtractedLink {
+            target_url: "https://shop.test/products/shoe-1".into(),
+            anchor_text: "Shop shoes".into(),
+            rel: String::new(),
+            is_internal: true,
+            in_boilerplate_landmark: false,
+        }];
+        store.record_page(run_id, &home).expect("home");
+
+        for i in 1..=4 {
+            let mut prod = sample_page(
+                &format!("https://shop.test/products/shoe-{i}"),
+                200,
+                None,
+                vec![PageIssue {
+                    code: "missing_title".into(),
+                    severity: IssueSeverity::Critical,
+                    message: "Page has no <title> element".into(),
+                }],
+            );
+            prod.depth = 3;
+            store.record_page(run_id, &prod).expect("prod");
+        }
+        for i in 1..=3 {
+            let mut trap = sample_page(
+                &format!("https://shop.test/shop?sort=price&page={i}"),
+                200,
+                Some("Catalog"),
+                vec![],
+            );
+            trap.depth = 4;
+            store.record_page(run_id, &trap).expect("trap");
+        }
+
+        let report = store.sounding_report(run_id, None).expect("sounding");
+        assert_eq!(report.verdict.tone, VerdictTone::AtRisk);
+        assert!(report.templates.iter().any(|t| t.id == "/products/*"));
+        assert!(
+            report
+                .templates
+                .iter()
+                .any(|t| t.id == "/shop?*" && t.is_param_trap)
+        );
+        // 4 missing_title symptoms compressed into 1 root cause for /products/*
+        let top = report.root_causes.first().expect("top cause");
+        assert_eq!(top.template_id, "/products/*");
+        assert_eq!(top.issue_code, "missing_title");
+        assert_eq!(top.affected_urls, 4);
+        assert_eq!(top.rank, 1);
+
+        // Scoped PageQuery returns only the 4 /products/* missing_title rows.
+        let scoped = store
+            .query_pages(
+                run_id,
+                &PageQuery {
+                    template_id: Some("/products/*".into()),
+                    issue_code: Some("missing_title".into()),
+                    limit: 50,
+                    ..Default::default()
+                },
+            )
+            .expect("scoped");
+        assert_eq!(scoped.total_matching, 4);
+
+        // What-If Link Bridge lifts /products/* from depth 3 -> depth 1 when linked from CORE (/).
+        let sim = store
+            .simulate_link_bridge(run_id, "CORE (/)", "/products/*")
+            .expect("bridge");
+        assert_eq!(sim.pages_lifted, 4);
+        assert!((sim.old_avg_depth - 3.0).abs() < 0.01);
+        assert!((sim.new_avg_depth - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn sounding_recovers_true_bfs_depths_and_folds_sitewide_info_notices() {
+        let mut store = CrawlStore::open_in_memory().expect("mem");
+        let run_id = store.create_run("https://catalog.test/").expect("run");
+
+        let alt_issue = || {
+            vec![PageIssue {
+                code: "images_missing_alt".into(),
+                severity: IssueSeverity::Info,
+                message: "2 image(s) missing alt text.".into(),
+            }]
+        };
+        let lnk = |to: &str| ExtractedLink {
+            target_url: format!("https://catalog.test{to}"),
+            anchor_text: "Go".into(),
+            rel: String::new(),
+            is_internal: true,
+            in_boilerplate_landmark: false,
+        };
+
+        // Simulate a sitemap-seeded crawl where every non-root page had stored depth = 1,
+        // even though real internal links descend D0 -> D1 -> D2 -> D3 and 1 page is unlinked.
+        let mut home = sample_page("https://catalog.test/", 200, Some("Home"), alt_issue());
+        home.depth = 0;
+        home.images_missing_alt = 2;
+        home.links = vec![lnk("/hub/alpha"), lnk("/compare/a-vs-b"), lnk("/docs/intro")];
+        store.record_page(run_id, &home).expect("home");
+
+        let mut hub = sample_page("https://catalog.test/hub/alpha", 200, Some("Hub"), alt_issue());
+        hub.depth = 1;
+        hub.images_missing_alt = 2;
+        hub.links = vec![lnk("/item/one"), lnk("/item/two")];
+        store.record_page(run_id, &hub).expect("hub");
+
+        let mut cmp = sample_page(
+            "https://catalog.test/compare/a-vs-b",
+            200,
+            Some("Compare"),
+            alt_issue(),
+        );
+        cmp.depth = 1;
+        cmp.images_missing_alt = 2;
+        cmp.links = vec![lnk("/item/one")];
+        store.record_page(run_id, &cmp).expect("cmp");
+
+        let mut doc = sample_page("https://catalog.test/docs/intro", 200, Some("Docs"), alt_issue());
+        doc.depth = 1;
+        doc.images_missing_alt = 2;
+        doc.links = vec![lnk("/item/two")];
+        store.record_page(run_id, &doc).expect("doc");
+
+        let mut item1 = sample_page("https://catalog.test/item/one", 200, Some("One"), alt_issue());
+        item1.depth = 1; // flattened by sitemap!
+        item1.images_missing_alt = 2;
+        item1.links = vec![lnk("/item/deep")];
+        store.record_page(run_id, &item1).expect("item1");
+
+        let mut item2 = sample_page("https://catalog.test/item/two", 200, Some("Two"), alt_issue());
+        item2.depth = 1;
+        item2.images_missing_alt = 2;
+        item2.links = vec![lnk("/hub/alpha")];
+        store.record_page(run_id, &item2).expect("item2");
+
+        let mut deep = sample_page("https://catalog.test/item/deep", 200, Some("Deep"), alt_issue());
+        deep.depth = 1; // flattened by sitemap, really D3!
+        deep.images_missing_alt = 2;
+        deep.links = vec![lnk("/")];
+        store.record_page(run_id, &deep).expect("deep");
+
+        // Unlinked sitemap-only page (no internal links point to it)
+        let mut orphan = sample_page(
+            "https://catalog.test/item/sitemap-only",
+            200,
+            Some("Orphan"),
+            alt_issue(),
+        );
+        orphan.depth = 1;
+        orphan.images_missing_alt = 2;
+        store.record_page(run_id, &orphan).expect("orphan");
+
+        let report = store.sounding_report(run_id, None).expect("sounding");
+        // All 8 pages across 5 templates had images_missing_alt -> folded into 1 Sitewide cause!
+        assert_eq!(report.root_causes.len(), 1);
+        assert_eq!(report.root_causes[0].template_id, "Sitewide");
+        assert_eq!(report.root_causes[0].issue_code, "images_missing_alt");
+        assert_eq!(report.root_causes[0].affected_urls, 8);
+        assert_eq!(report.verdict.tone, VerdictTone::Healthy);
+        assert!(report.verdict.headline.contains("Healthy across 8 pages"));
+        assert!((report.site_contract.alt_text_ok_pct - 0.0).abs() < 0.01);
+
+        // True BFS depth recovered: /item/* has 2 at D2, 1 at D3, and 1 unlinked on SHELF (bucket 5)!
+        let item_tpl = report
+            .templates
+            .iter()
+            .find(|t| t.id == "/item/*")
+            .expect("/item/* template");
+        assert_eq!(item_tpl.depth_cells[2].total, 2);
+        assert_eq!(item_tpl.depth_cells[3].total, 1);
+        assert_eq!(item_tpl.depth_cells[5].unlinked_count, 1);
+        assert_eq!(report.unlinked_total, 1);
+        assert!(!report.depth_flows.is_empty(), "BFS flow edges populated for Sankey");
+        assert!(report.latency_histogram.p50_ms > 0);
+        assert_eq!(
+            report.word_breakdown.thin_under_300
+                + report.word_breakdown.standard_300_1000
+                + report.word_breakdown.long_over_1000,
+            8
+        );
+
+        // Sitewide scoped PageQuery returns all 8 affected pages.
+        let scoped = store
+            .query_pages(
+                run_id,
+                &PageQuery {
+                    template_id: Some("Sitewide".into()),
+                    issue_code: Some("images_missing_alt".into()),
+                    limit: 50,
+                    ..Default::default()
+                },
+            )
+            .expect("sitewide scoped");
+        assert_eq!(scoped.total_matching, 8);
     }
 }

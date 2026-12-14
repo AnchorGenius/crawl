@@ -1,0 +1,22 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+PackageIdentifier: AnchorGenius.Crawl
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: AnchorGenius
+PublisherUrl: https://anchorgenius.com
+PackageName: AnchorGenius Crawl
+PackageUrl: https://anchorgenius.com/crawl
+License: MIT
+LicenseUrl: https://github.com/AnchorGenius/crawl/blob/main/LICENSE
+ShortDescription: Open-source native SEO crawler with optional AnchorGenius Cloud sync
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: ag-crawl-rune.exe
+        PortableCommandAlias: ag-crawl-rune
+    InstallerUrl: https://github.com/AnchorGenius/crawl/releases/download/v0.1.0/AnchorGenius-Crawl-x86_64-pc-windows-msvc.zip
+    InstallerSha256: REPLACE_WITH_RELEASE_SHA256
+ManifestType: singleton
+ManifestVersion: 1.6.0

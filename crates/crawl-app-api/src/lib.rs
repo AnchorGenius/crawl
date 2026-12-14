@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crawl_engine::{CrawlEngine, CrawlProgressEvent, CrawledPage, ExtractedLink, RedirectHop};
+use crawl_engine::{CrawlEngine, CrawlProgressEvent, CrawledPage, ExtractedLink, LiveWeirs, RedirectHop};
 use crawl_store::CrawlStore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -14,10 +14,16 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 // Re-export only client-facing view models, query types, sync client, and config so UI clients
 // and CLI depend exclusively on `crawl-app-api`.
-pub use crawl_engine::{CrawlConfig, IssueSeverity, PageIssue, detect_chrome_binary};
+pub use crawl_engine::{
+    CrawlConfig, CrawlPreset, IssueSeverity, PageIssue, detect_chrome_binary,
+};
 pub use crawl_store::{
-    CrawlDiff, InlinkRef, PageInspectorData, PageQuery, PageRow, PageSlice, RunRecord, RunSummary,
-    SortColumn, StatusChange, StatusFilter, TitleChange, UrlOverlayRecord,
+    AnomalyBucket, BridgeSimulation, CannibalizationArc, CrawlDiff, DEPTH_LABELS, DepthCell,
+    DepthFlowEdge, InlinkRef, LatencyHistogram, LinkCorridor, PageInspectorData, PageQuery,
+    PageRow, PageSlice, PathHop, ProofKind, RootCause, RunRecord, RunSilhouette, RunSummary,
+    SamplePageSummary, SemanticBridge, SortColumn, SoundingReport, StatusChange, StatusFilter,
+    TemplateColumn, TemplateContract, TitleChange, UrlOverlayRecord, VerdictSummary, VerdictTone,
+    VerifyReport, VerifyUrlOutcome, WordDepthBreakdown, classify_url_template, human_issue_label,
 };
 pub use crawl_sync::{
     CloudConnectionState, CompleteSliceRequest, CrawlSliceLease, HttpSyncClient,
@@ -87,8 +93,23 @@ pub struct CloudSyncConfig {
 pub enum Command {
     StartCrawl(CrawlConfig),
     CancelCrawl,
-    ExportCsv { run_id: i64, path: PathBuf },
-    SyncRunToCloud { run_id: i64, config: CloudSyncConfig },
+    AddLiveWeir {
+        pattern: String,
+    },
+    VerifyUrls {
+        cause_id: String,
+        issue_code: String,
+        urls: Vec<String>,
+        render_js: bool,
+    },
+    ExportCsv {
+        run_id: i64,
+        path: PathBuf,
+    },
+    SyncRunToCloud {
+        run_id: i64,
+        config: CloudSyncConfig,
+    },
 }
 
 /// Live events pushed from the core to any subscribed client (Rune, GPUI, CLI, mobile).
@@ -110,6 +131,10 @@ pub enum AppEvent {
         pages_failed: usize,
         status: String,
     },
+    WeirAdded {
+        pattern: String,
+    },
+    VerifyCompleted(VerifyReport),
     CsvExported {
         run_id: i64,
         rows: usize,
@@ -165,6 +190,7 @@ struct Inner {
     events: broadcast::Sender<AppEvent>,
     active: Mutex<ActiveCrawlState>,
     cancel_tx: Mutex<Option<watch::Sender<bool>>>,
+    active_weirs: Mutex<LiveWeirs>,
     cloud_state: Mutex<CloudConnectionState>,
 }
 
@@ -212,6 +238,7 @@ impl AppHandle {
                 events,
                 active: Mutex::new(ActiveCrawlState::default()),
                 cancel_tx: Mutex::new(None),
+                active_weirs: Mutex::new(LiveWeirs::default()),
                 cloud_state: Mutex::new(CloudConnectionState::OfflineOss),
             }),
         })
@@ -259,6 +286,16 @@ impl AppHandle {
                 }
                 Ok(())
             }
+            Command::AddLiveWeir { pattern } => {
+                self.add_live_weir(pattern);
+                Ok(())
+            }
+            Command::VerifyUrls {
+                cause_id,
+                issue_code,
+                urls,
+                render_js,
+            } => self.start_verify_urls(cause_id, issue_code, urls, render_js),
             Command::ExportCsv { run_id, path } => {
                 let rows = self.export_csv(run_id, &path)?;
                 let _ = self
@@ -306,6 +343,11 @@ impl AppHandle {
             *guard = Some(cancel_tx);
         }
 
+        let weirs = LiveWeirs::from_patterns(&config.exclude_patterns);
+        if let Ok(mut guard) = self.inner.active_weirs.lock() {
+            *guard = weirs.clone();
+        }
+
         let _ = self.inner.events.send(AppEvent::CrawlStarted {
             run_id,
             start_url: config.start_url.clone(),
@@ -315,7 +357,8 @@ impl AppHandle {
         let (tx, mut rx) = mpsc::channel(128);
 
         self.inner.runtime.spawn(async move {
-            let crawl_task = tokio::spawn(async move { engine.run(config, tx, cancel_rx).await });
+            let crawl_task =
+                tokio::spawn(async move { engine.run_with_weirs(config, weirs, tx, cancel_rx).await });
 
             let mut pages_crawled = 0usize;
             let mut pages_failed = 0usize;
@@ -721,6 +764,11 @@ impl AppHandle {
         Ok(store.inspect_page(page_id)?)
     }
 
+    pub fn find_page_id_by_url(&self, run_id: i64, url: &str) -> Result<Option<i64>, AppError> {
+        let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+        Ok(store.find_page_id_by_url(run_id, url)?)
+    }
+
     pub fn diff_runs(&self, base_run_id: i64, compare_run_id: i64) -> Result<CrawlDiff, AppError> {
         let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
         Ok(store.diff_runs(base_run_id, compare_run_id)?)
@@ -730,6 +778,450 @@ impl AppHandle {
         let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
         let file = File::create(path)?;
         Ok(store.export_csv(run_id, file)?)
+    }
+
+    /// Add a Mid-Flight Weir pattern so the active crawl skips matching URLs immediately.
+    pub fn add_live_weir(&self, pattern: impl Into<String>) {
+        let pat = pattern.into();
+        if pat.trim().is_empty() {
+            return;
+        }
+        if let Ok(guard) = self.inner.active_weirs.lock() {
+            guard.add(pat.clone());
+        }
+        let _ = self.inner.events.send(AppEvent::WeirAdded { pattern: pat });
+    }
+
+    /// Build the full Sounding Desk report for `run_id`, optionally comparing against `compare_run_id`.
+    pub fn sounding_report(
+        &self,
+        run_id: i64,
+        compare_run_id: Option<i64>,
+    ) -> Result<SoundingReport, AppError> {
+        let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+        Ok(store.sounding_report(run_id, compare_run_id)?)
+    }
+
+    /// Miniature cross-section silhouettes for Cold-Start recent sites and Timeline ticks.
+    pub fn run_silhouettes(&self) -> Result<Vec<RunSilhouette>, AppError> {
+        let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+        Ok(store.run_silhouettes()?)
+    }
+
+    /// Real BFS shortest crawl path from Depth 0 homepage to `page_id`.
+    pub fn shortest_path(&self, run_id: i64, page_id: i64) -> Result<Vec<PathHop>, AppError> {
+        let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+        Ok(store.shortest_path_from_root(run_id, page_id)?)
+    }
+
+    /// Simulate adding a direct link bridge from `from_template` to `to_template`.
+    pub fn simulate_bridge(
+        &self,
+        run_id: i64,
+        from_template: &str,
+        to_template: &str,
+    ) -> Result<BridgeSimulation, AppError> {
+        let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+        Ok(store.simulate_link_bridge(run_id, from_template, to_template)?)
+    }
+
+    /// Targeted 5-URL live verification loop (non-blocking, emits `AppEvent::VerifyCompleted`).
+    pub fn start_verify_urls(
+        &self,
+        cause_id: String,
+        issue_code: String,
+        urls: Vec<String>,
+        render_js: bool,
+    ) -> Result<(), AppError> {
+        let sample: Vec<String> = urls.into_iter().take(5).collect();
+        let Some(first) = sample.first().cloned() else {
+            return Ok(());
+        };
+        let mut cfg = CrawlConfig::new(first);
+        cfg.max_pages = sample.len();
+        cfg.concurrency = sample.len().clamp(1, 5);
+        cfg.requests_per_second = 10.0;
+        cfg.discover_sitemaps = false;
+        cfg.render_js = render_js;
+
+        let engine = CrawlEngine::for_config(&cfg)?;
+        let events = self.inner.events.clone();
+
+        self.inner.runtime.spawn(async move {
+            let (tx, mut rx) = mpsc::channel(16);
+            let (_cancel_tx, cancel_rx) = watch::channel(false);
+            let task = tokio::spawn(async move {
+                engine.crawl_seed_list(cfg, sample, tx, cancel_rx).await
+            });
+
+            let mut outcomes = Vec::new();
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    CrawlProgressEvent::PageCrawled(page) => {
+                        let hops = page.redirect_chain.len();
+                        let still_has_issue = match issue_code.as_str() {
+                            "http_4xx" => (400..500).contains(&page.status_code),
+                            "http_5xx" => page.status_code >= 500,
+                            "redirect_chain" => hops >= 2,
+                            code => page.issues.iter().any(|i| i.code == code),
+                        };
+                        outcomes.push(VerifyUrlOutcome {
+                            url: page.url,
+                            status_code: page.status_code,
+                            redirect_hops: hops,
+                            title: page.title,
+                            still_has_issue,
+                            response_time_ms: page.response_time_ms,
+                        });
+                    }
+                    CrawlProgressEvent::PageFailed { url, .. } => {
+                        outcomes.push(VerifyUrlOutcome {
+                            url,
+                            status_code: 0,
+                            redirect_hops: 0,
+                            title: None,
+                            still_has_issue: true,
+                            response_time_ms: 0,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+
+            if let Ok(Err(err)) = task.await {
+                let _ = events.send(AppEvent::Error {
+                    message: format!("Verify failed: {err}"),
+                });
+                return;
+            }
+
+            let checked = outcomes.len();
+            let still_failing = outcomes.iter().filter(|o| o.still_has_issue).count();
+            let fixed = checked.saturating_sub(still_failing);
+            let _ = events.send(AppEvent::VerifyCompleted(VerifyReport {
+                cause_id,
+                issue_code,
+                checked,
+                fixed,
+                still_failing,
+                outcomes,
+            }));
+        });
+
+        Ok(())
+    }
+
+    /// Seed a multi-template Sounding Desk demo run (including link corridors, a redirect chain,
+    /// broken pages, a faceted `/shop?*` crawl trap, and optional AnchorGenius Cloud GSC overlays).
+    pub fn seed_sounding_demo_run(&self, connected: bool) -> Result<i64, AppError> {
+        let mut store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+        let run_id = store.create_run("https://example-shop.test/")?;
+
+        let link = |path: &str, anchor: &str| ExtractedLink {
+            target_url: format!("https://example-shop.test{path}"),
+            anchor_text: anchor.into(),
+            rel: String::new(),
+            is_internal: true,
+            in_boilerplate_landmark: false,
+        };
+
+        let mut pages = vec![
+            demo_page("/", 200, 0, Some("Example Shop | Running Gear & Guides"), 980, 14, 2, 0, vec![], vec![]),
+            demo_page("/pricing", 200, 1, Some("Team & Club Pricing"), 610, 8, 0, 0, vec![], vec![]),
+            demo_page("/guides/running-shoes-flat-feet", 200, 1, Some("Best Running Shoes for Flat Feet (2026)"), 2140, 11, 3, 0, vec![], vec![]),
+            demo_page("/guides/stability-shoes-2025", 200, 1, Some("Stability Running Shoes Review"), 1890, 9, 1, 0, vec![], vec![
+                PageIssue { code: "canonical_mismatch".into(), severity: IssueSeverity::Warning, message: "Canonical points to /guides/running-shoes-flat-feet.".into() }
+            ]),
+            demo_page("/guides/wet-grip-outsoles", 200, 2, Some("Wet-Grip Outsoles Tested in Rain"), 1420, 8, 1, 0, vec![], vec![]),
+            demo_page("/guides/marathon-rotation", 200, 2, Some("Two-Shoe Marathon Rotation Guide"), 1580, 9, 1, 0, vec![], vec![]),
+            demo_page("/products/trail-runner-v4", 200, 2, Some("Trail Runner v4 Waterproof"), 640, 8, 0, 0, vec![], vec![
+                PageIssue { code: "canonical_mismatch".into(), severity: IssueSeverity::Critical, message: "Hardcoded staging canonical https://staging.example-shop.test/products/trail-runner-v4".into() },
+                PageIssue { code: "missing_meta_description".into(), severity: IssueSeverity::Warning, message: "Page has no meta description.".into() },
+            ]),
+            demo_page("/products/recovery-slide", 200, 3, Some("Post-Run Recovery Slide"), 530, 5, 0, 0, vec![], vec![
+                PageIssue { code: "canonical_mismatch".into(), severity: IssueSeverity::Critical, message: "Hardcoded staging canonical https://staging.example-shop.test/products/recovery-slide".into() },
+                PageIssue { code: "missing_h1".into(), severity: IssueSeverity::Warning, message: "Page has no H1 heading.".into() },
+            ]),
+            demo_page("/products/carbon-racer-pro", 200, 3, Some("Carbon Racer Pro Marathon Shoe"), 780, 6, 0, 0, vec![], vec![
+                PageIssue { code: "canonical_mismatch".into(), severity: IssueSeverity::Critical, message: "Hardcoded staging canonical https://staging.example-shop.test/products/carbon-racer-pro".into() },
+            ]),
+            demo_page("/products/merino-ankle-sock", 200, 3, Some("Merino Trail Sock"), 410, 4, 0, 0, vec![], vec![
+                PageIssue { code: "canonical_mismatch".into(), severity: IssueSeverity::Critical, message: "Hardcoded staging canonical https://staging.example-shop.test/products/merino-ankle-sock".into() },
+            ]),
+            demo_page("/blog/arch-support-myths", 200, 2, Some("Arch Support Myths Every Runner Hears"), 1650, 10, 2, 0, vec![], vec![]),
+            demo_page("/blog/winter-layering-checklist", 200, 2, Some("Winter Layering Checklist"), 1320, 8, 1, 0, vec![], vec![]),
+            demo_page("/blog/legacy-marathon-checklist", 404, 3, None, 0, 0, 0, 0, vec![], vec![
+                PageIssue { code: "http_4xx".into(), severity: IssueSeverity::Critical, message: "Broken URL returned HTTP 404.".into() },
+            ]),
+            demo_page("/promo/winter-clearance", 200, 1, Some("Seasonal Running Deals"), 420, 6, 0, 2, vec![
+                RedirectHop { url: "https://example-shop.test/promo/winter-clearance".into(), status_code: 301 },
+                RedirectHop { url: "https://example-shop.test/deals/2025".into(), status_code: 301 },
+            ], vec![
+                PageIssue { code: "redirect_chain".into(), severity: IssueSeverity::Warning, message: "Redirect chain has 2 hops before final URL.".into() },
+            ]),
+            demo_page("/promo/spring-outlet", 200, 2, Some("Spring Running Outlet"), 380, 5, 0, 2, vec![
+                RedirectHop { url: "https://example-shop.test/promo/spring-outlet".into(), status_code: 301 },
+                RedirectHop { url: "https://example-shop.test/deals/spring".into(), status_code: 301 },
+            ], vec![
+                PageIssue { code: "redirect_chain".into(), severity: IssueSeverity::Warning, message: "Redirect chain has 2 hops before final URL.".into() },
+            ]),
+            demo_page("/shop?sort=price&page=1", 200, 3, Some("Shop All Running Gear"), 210, 12, 0, 0, vec![], vec![]),
+            demo_page("/shop?sort=price&page=2", 200, 4, Some("Shop All Running Gear"), 210, 12, 0, 0, vec![], vec![]),
+            demo_page("/shop?sort=rating&color=navy&page=3", 200, 4, Some("Shop All Running Gear"), 210, 12, 0, 0, vec![], vec![]),
+            demo_page("/shop?sort=newest&size=43&page=4", 200, 5, Some("Shop All Running Gear"), 210, 12, 0, 0, vec![], vec![]),
+            demo_page("/shop?sort=popular&color=black&page=5", 200, 5, Some("Shop All Running Gear"), 210, 12, 0, 0, vec![], vec![]),
+        ];
+
+        // Wire realistic inter-template link corridors so GPU Bezier currents & BFS paths work!
+        pages[0].links = vec![
+            link("/pricing", "Pricing"),
+            link("/guides/running-shoes-flat-feet", "Running shoe guides"),
+            link("/guides/stability-shoes-2025", "Stability shoes"),
+            link("/promo/winter-clearance", "Winter clearance"),
+            link("/blog/arch-support-myths", "Running blog"),
+            link("/shop?sort=price&page=1", "Browse catalog"),
+        ];
+        pages[2].links = vec![
+            link("/products/trail-runner-v4", "Best waterproof pick"),
+            link("/guides/wet-grip-outsoles", "Wet-grip testing"),
+        ];
+        pages[3].links = vec![
+            link("/guides/marathon-rotation", "Shoe rotation"),
+            link("/blog/winter-layering-checklist", "Winter layering"),
+        ];
+        pages[4].links = vec![
+            link("/products/carbon-racer-pro", "Carbon race option"),
+            link("/products/recovery-slide", "Post-run recovery"),
+        ];
+        pages[10].links = vec![
+            link("/guides/running-shoes-flat-feet", "Flat feet guide"),
+            link("/blog/winter-layering-checklist", "Winter layering"),
+        ];
+        pages[11].links = vec![
+            link("/products/merino-ankle-sock", "Merino trail socks"),
+            link("/blog/legacy-marathon-checklist", "Marathon checklist"),
+        ];
+        pages[13].links = vec![link("/promo/spring-outlet", "Spring outlet")];
+        pages[15].links = vec![link("/shop?sort=price&page=2", "Page 2")];
+        pages[16].links = vec![link("/shop?sort=rating&color=navy&page=3", "Page 3")];
+        pages[17].links = vec![link("/shop?sort=newest&size=43&page=4", "Page 4")];
+        pages[18].links = vec![link("/shop?sort=popular&color=black&page=5", "Page 5")];
+
+        for page in &pages {
+            store.record_page(run_id, page)?;
+        }
+        store.finish_run(run_id, "completed")?;
+        drop(store);
+
+        if connected {
+            self.set_cloud_state(CloudConnectionState::Connected {
+                org_slug: "example-shop".into(),
+                plan_tier: "pro".into(),
+            })?;
+            let overlays = vec![
+                UrlOverlayRecord {
+                    url: "https://example-shop.test/".into(),
+                    gsc_clicks_28d: Some(1_840),
+                    gsc_impressions_28d: Some(42_500),
+                    avg_position: Some(3.1),
+                    cannibalizing_with: None,
+                    suggested_section_links: 4,
+                },
+                UrlOverlayRecord {
+                    url: "https://example-shop.test/guides/running-shoes-flat-feet".into(),
+                    gsc_clicks_28d: Some(4_820),
+                    gsc_impressions_28d: Some(96_400),
+                    avg_position: Some(2.4),
+                    cannibalizing_with: None,
+                    suggested_section_links: 6,
+                },
+                UrlOverlayRecord {
+                    url: "https://example-shop.test/guides/stability-shoes-2025".into(),
+                    gsc_clicks_28d: Some(1_310),
+                    gsc_impressions_28d: Some(34_200),
+                    avg_position: Some(9.8),
+                    cannibalizing_with: Some("https://example-shop.test/blog/arch-support-myths".into()),
+                    suggested_section_links: 5,
+                },
+                UrlOverlayRecord {
+                    url: "https://example-shop.test/products/trail-runner-v4".into(),
+                    gsc_clicks_28d: Some(3_420),
+                    gsc_impressions_28d: Some(52_900),
+                    avg_position: Some(3.7),
+                    cannibalizing_with: None,
+                    suggested_section_links: 5,
+                },
+                UrlOverlayRecord {
+                    url: "https://example-shop.test/products/carbon-racer-pro".into(),
+                    gsc_clicks_28d: Some(2_190),
+                    gsc_impressions_28d: Some(39_100),
+                    avg_position: Some(4.9),
+                    cannibalizing_with: None,
+                    suggested_section_links: 4,
+                },
+                UrlOverlayRecord {
+                    url: "https://example-shop.test/products/recovery-slide".into(),
+                    gsc_clicks_28d: Some(1_180),
+                    gsc_impressions_28d: Some(21_400),
+                    avg_position: Some(6.2),
+                    cannibalizing_with: None,
+                    suggested_section_links: 3,
+                },
+                UrlOverlayRecord {
+                    url: "https://example-shop.test/blog/arch-support-myths".into(),
+                    gsc_clicks_28d: Some(890),
+                    gsc_impressions_28d: Some(28_600),
+                    avg_position: Some(8.1),
+                    cannibalizing_with: Some("https://example-shop.test/guides/stability-shoes-2025".into()),
+                    suggested_section_links: 4,
+                },
+                UrlOverlayRecord {
+                    url: "https://example-shop.test/shop?sort=price&page=1".into(),
+                    gsc_clicks_28d: Some(12),
+                    gsc_impressions_28d: Some(420),
+                    avg_position: Some(41.0),
+                    cannibalizing_with: None,
+                    suggested_section_links: 0,
+                },
+            ];
+            let mut store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+            store.upsert_overlays(run_id, &overlays)?;
+        }
+
+        Ok(run_id)
+    }
+
+    /// Seed a realistic skewed healthy catalog crawl (heavy primary template, multi-depth BFS,
+    /// sitemap-only unlinked pages on SHELF, and 1 sitewide info notice) for UI verification.
+    pub fn seed_healthy_skewed_demo_run(&self) -> Result<i64, AppError> {
+        let mut store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+        let run_id = store.create_run("https://example-catalog.test/")?;
+
+        let mk_link = |path: &str, anchor: &str| ExtractedLink {
+            target_url: format!("https://example-catalog.test{path}"),
+            anchor_text: anchor.into(),
+            rel: String::new(),
+            is_internal: true,
+            in_boilerplate_landmark: false,
+        };
+        let mk_page = |path: &str, depth: u32, words: u32, ms: u64, links: Vec<ExtractedLink>| {
+            let url = format!("https://example-catalog.test{path}");
+            CrawledPage {
+                url: url.clone(),
+                final_url: url.clone(),
+                status_code: 200,
+                content_type: Some("text/html".into()),
+                redirect_chain: vec![],
+                depth,
+                title: Some(format!("Catalog Page {path}")),
+                meta_description: Some("Healthy catalog page with clean metadata.".into()),
+                canonical_url: Some(url),
+                robots_meta: Some("index,follow".into()),
+                h1: Some(format!("Heading {path}")),
+                heading_count: 3,
+                word_count: words,
+                internal_links_count: links.len() as u32,
+                external_links_count: 1,
+                images_count: 4,
+                images_missing_alt: 1,
+                json_ld_types: vec!["SoftwareApplication".into()],
+                links,
+                issues: vec![PageIssue {
+                    code: "images_missing_alt".into(),
+                    severity: IssueSeverity::Info,
+                    message: "1 image(s) missing alt text.".into(),
+                }],
+                response_time_ms: ms,
+                raw_html_gzip: None,
+                raw_html_sha256: None,
+                fetched_at_unix_ms: 1_760_000_000_000,
+            }
+        };
+
+        let mut pages = Vec::new();
+        // D0 home -> D1 hubs
+        let mut home_links = vec![mk_link("/ai/directory", "AI directory")];
+        for i in 1..=6 {
+            home_links.push(mk_link(&format!("/compare/pair-{i}"), "Compare"));
+        }
+        for i in 1..=4 {
+            home_links.push(mk_link(&format!("/topic-{i}"), "Topic"));
+        }
+        for i in 1..=8 {
+            home_links.push(mk_link(&format!("/software/app-{i}"), "Featured app"));
+        }
+        pages.push(mk_page("/", 0, 920, 94, home_links));
+
+        // /ai/* (1 page)
+        pages.push(mk_page(
+            "/ai/directory",
+            1,
+            640,
+            112,
+            vec![mk_link("/software/app-9", "AI app")],
+        ));
+
+        // /compare/* (12 pages: 6 at D1, 6 at D2)
+        for i in 1..=6 {
+            let mut l = vec![mk_link(&format!("/compare/pair-{}", i + 6), "More comparisons")];
+            for j in 0..4 {
+                let app_id = 9 + (i - 1) * 4 + j;
+                l.push(mk_link(&format!("/software/app-{app_id}"), "Compare app"));
+            }
+            pages.push(mk_page(&format!("/compare/pair-{i}"), 1, 1340, 128, l));
+        }
+        for i in 7..=12 {
+            pages.push(mk_page(
+                &format!("/compare/pair-{i}"),
+                1,
+                1220,
+                134,
+                vec![mk_link("/software/app-1", "Back")],
+            ));
+        }
+
+        // /:slug (14 pages: 4 at D1, 10 at D2 -> forces /:slug flat root mode >12)
+        for i in 1..=4 {
+            let mut l = Vec::new();
+            for k in 0..3 {
+                let slug_id = 5 + (i - 1) * 3 + k;
+                if slug_id <= 14 {
+                    l.push(mk_link(&format!("/topic-{slug_id}"), "Subtopic"));
+                }
+            }
+            pages.push(mk_page(&format!("/topic-{i}"), 1, 780, 105, l));
+        }
+        for i in 5..=14 {
+            pages.push(mk_page(
+                &format!("/topic-{i}"),
+                1,
+                710,
+                110,
+                vec![mk_link("/software/app-2", "App")],
+            ));
+        }
+
+        // /software/* (90 pages: 8 at D1, 24 at D2, 32 at D3, 18 at D4+, 8 unlinked on SHELF)
+        for i in 1..=90 {
+            let mut l = vec![mk_link("/", "Home")];
+            if (9..=32).contains(&i) {
+                let target = 33 + (i - 9);
+                l.push(mk_link(&format!("/software/app-{target}"), "Related"));
+                if target + 8 <= 64 {
+                    l.push(mk_link(&format!("/software/app-{}", target + 8), "Related"));
+                }
+            } else if (33..=50).contains(&i) {
+                let target = 65 + (i - 33);
+                l.push(mk_link(&format!("/software/app-{target}"), "Deep tool"));
+            }
+            pages.push(mk_page(&format!("/software/app-{i}"), 1, 860 + (i % 7) * 40, 118 + u64::from(i % 25), l));
+        }
+
+        for page in &pages {
+            store.record_page(run_id, page)?;
+        }
+        store.finish_run(run_id, "completed")?;
+        Ok(run_id)
     }
 
     /// Seed a realistic local crawl snapshot for offline demos, tests, and headless UI scenes.
