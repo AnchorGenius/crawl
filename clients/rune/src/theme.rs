@@ -131,10 +131,92 @@ pub fn screentone_shape(size: [f32; 2], dot_color: Color, step: f32, r: f32) -> 
     shape
 }
 
+/// Responsive viewport tier driven live by `cx.window_size()` on every frame/resize.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutTier {
+    /// >= 1340pt: Ultrawide / full desktop (5-col scoreboard, 2x2 Bento + 364pt rail, 2-col detail).
+    Wide,
+    /// 1120..1340pt: Standard laptop/desktop (5-col scoreboard, 2x2 Bento + 324pt rail, 2-col detail).
+    Desktop,
+    /// 760..1120pt: Half-screen tiling / 14" HiDPI laptop (vertical scroll, full-width 2-col Bento + wide rail below).
+    Medium,
+    /// < 760pt: Narrow split tile / mobile width (2-row header/ribbon/bezel, single-column card stack).
+    Compact,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ViewportLayout {
+    pub width: f32,
+    pub height: f32,
+    pub tier: LayoutTier,
+}
+
+impl ViewportLayout {
+    pub fn from_size((w, h): (f32, f32)) -> Self {
+        let width = if w.is_finite() && w > 100.0 { w } else { 1220.0 };
+        let height = if h.is_finite() && h > 100.0 { h } else { 740.0 };
+        let tier = if width >= 1340.0 {
+            LayoutTier::Wide
+        } else if width >= 1120.0 {
+            LayoutTier::Desktop
+        } else if width >= 760.0 {
+            LayoutTier::Medium
+        } else {
+            LayoutTier::Compact
+        };
+        Self { width, height, tier }
+    }
+
+    pub const fn is_side_by_side(self) -> bool {
+        matches!(self.tier, LayoutTier::Wide | LayoutTier::Desktop) && self.height >= 640.0
+    }
+
+    pub const fn is_compact(self) -> bool {
+        matches!(self.tier, LayoutTier::Compact)
+    }
+
+    pub const fn is_stacked(self) -> bool {
+        !self.is_side_by_side()
+    }
+
+    pub const fn rail_width(self) -> f32 {
+        match self.tier {
+            LayoutTier::Wide => 364.0,
+            LayoutTier::Desktop => 326.0,
+            LayoutTier::Medium | LayoutTier::Compact => 0.0,
+        }
+    }
+
+    pub const fn shell_pad(self) -> f32 {
+        match self.tier {
+            LayoutTier::Wide | LayoutTier::Desktop => 14.0,
+            LayoutTier::Medium => 12.0,
+            LayoutTier::Compact => 10.0,
+        }
+    }
+
+    pub const fn card_pad(self) -> f32 {
+        match self.tier {
+            LayoutTier::Wide => 16.0,
+            LayoutTier::Desktop | LayoutTier::Medium => 14.0,
+            LayoutTier::Compact => 12.0,
+        }
+    }
+
+    pub const fn gap(self) -> f32 {
+        match self.tier {
+            LayoutTier::Wide => 14.0,
+            LayoutTier::Desktop | LayoutTier::Medium => 12.0,
+            LayoutTier::Compact => 10.0,
+        }
+    }
+}
+
 /// Authentic Inkwake cel panel: crisp `2px` ink frame + `4px 4px 0` hard offset shadow.
 pub fn card_col(key: impl Into<String>, dark: bool, p: InkwakePalette) -> El {
     col()
         .key(key.into())
+        .min_w(0.0)
         .radius(12.0)
         .fill(rgba(p.panel))
         .border(if dark { 1.5 } else { 2.0 }, rgba(p.line))
@@ -145,6 +227,7 @@ pub fn card_col(key: impl Into<String>, dark: bool, p: InkwakePalette) -> El {
 pub fn kpi_tile_col(key: impl Into<String>, dark: bool, p: InkwakePalette) -> El {
     col()
         .key(key.into())
+        .min_w(0.0)
         .radius(11.0)
         .fill(rgba(p.panel))
         .border(1.5, rgba(p.line))
@@ -172,13 +255,23 @@ pub fn glint_dot(p: InkwakePalette) -> El {
         .border(1.5, rgba(p.line))
 }
 
-/// Section card heading with signature Inkwake gold glint mark.
+/// Section card heading with signature Inkwake gold glint mark (overflow-safe).
 pub fn section_heading(title: impl Into<String>, p: InkwakePalette) -> El {
     row()
         .gap(7.0)
         .center_y()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
         .child(glint_dot(p))
-        .child(text(title.into()).font(TY_CARD_TITLE).color(rgba(p.ink)))
+        .child(
+            text(title.into())
+                .font(TY_CARD_TITLE)
+                .color(rgba(p.ink))
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        )
 }
 
 /// Crisp GPU radial health score gauge (0..=100) with bold Inkwake ink rim & tabular numeral.

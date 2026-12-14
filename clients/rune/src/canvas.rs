@@ -9,9 +9,9 @@ use rune::tok::{radius, type_};
 use rune::{Cursor, El, ScrollSpec, canvas_with, col, el, row, spacer, text, text_input};
 
 use crate::theme::{
-    TY_BRAND, TY_CARD_TITLE, TY_EYEBROW, TY_LABEL, TY_MONO, TY_MONO_SM, action_button,
-    brand_emblem_tile, card_col, hard_shadow, ink_shadow_color, pill, rgba, screentone_shape,
-    section_heading, status_badge, template_palette_rgba8, with_alpha,
+    LayoutTier, TY_BRAND, TY_CARD_TITLE, TY_EYEBROW, TY_LABEL, TY_MONO, TY_MONO_SM, ViewportLayout,
+    action_button, brand_emblem_tile, card_col, hard_shadow, ink_shadow_color, pill, rgba,
+    screentone_shape, section_heading, status_badge, template_palette_rgba8, with_alpha,
 };
 use crate::{OpticalLens, OutlierTab, State};
 
@@ -34,7 +34,7 @@ fn rounded_rect_svg(x: f32, y: f32, w: f32, h: f32, r: f32) -> String {
 }
 
 /// Cold-start archival drafting sheet with conservative crawl defaults and miniature Site Silhouettes.
-pub fn cold_start_view(s: &State, p: InkwakePalette) -> El {
+pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
     let grid_line_color = with_alpha(p.line_soft, 0.22);
     let sea_accent = with_alpha(p.sea, 0.22);
 
@@ -95,6 +95,7 @@ pub fn cold_start_view(s: &State, p: InkwakePalette) -> El {
         .on_press(move |s: &mut State| s.apply_preset(preset))
     };
 
+    let card_w = (vp.width - 40.0).clamp(320.0, 680.0);
     let tone_dot = if s.dark {
         with_alpha(p.sea, 0.10)
     } else {
@@ -102,8 +103,8 @@ pub fn cold_start_view(s: &State, p: InkwakePalette) -> El {
     };
     let launch_card = col()
         .key("cold-start-card")
-        .w(680.0)
-        .padding(24.0)
+        .w(card_w)
+        .padding(if vp.is_compact() { 16.0 } else { 24.0 })
         .gap(14.0)
         .radius(14.0)
         .fill(rgba(p.panel))
@@ -226,7 +227,7 @@ pub fn cold_start_view(s: &State, p: InkwakePalette) -> El {
 
     let mut content = col()
         .key("cold-start-content")
-        .w(680.0)
+        .w(card_w)
         .gap(16.0)
         .child(launch_card);
 
@@ -312,18 +313,38 @@ pub fn cold_start_view(s: &State, p: InkwakePalette) -> El {
         .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(content))
 }
 
-/// Primary left-hand Sounding Canvas: switches cleanly between Horizon (Templates x Depth)
-/// and Template Cutaway (1-click zoom into Inbound Corridors + Anomaly Buckets).
-pub fn sounding_workspace_left(s: &State, p: InkwakePalette) -> El {
+/// Primary left-hand Sounding Canvas on Wide/Desktop: switches between Horizon and Template Cutaway.
+pub fn sounding_workspace_left(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
     if let Some(ref tpl_id) = s.cutaway_template_id
         && let Some(tpl) = s.sounding.templates.iter().find(|t| &t.id == tpl_id)
     {
-        return template_cutaway_view(s, tpl, p);
+        return template_cutaway_view(s, tpl, p, vp);
     }
-    sounding_horizon_view(s, p)
+    sounding_horizon_view(s, p, vp, None)
 }
 
-fn sounding_horizon_view(s: &State, p: InkwakePalette) -> El {
+/// Responsive stacked Sounding workspace for Medium (2-col full-width + horizontal rail)
+/// and Compact (single-column stack), rendered inside a smooth vertical scroll viewport.
+pub fn sounding_workspace_stacked(s: &State, p: InkwakePalette, vp: ViewportLayout, rail: El) -> El {
+    if let Some(ref tpl_id) = s.cutaway_template_id
+        && let Some(tpl) = s.sounding.templates.iter().find(|t| &t.id == tpl_id)
+    {
+        return col()
+            .key("sounding-stacked-cutaway")
+            .w_full()
+            .gap(vp.gap())
+            .child(template_cutaway_view(s, tpl, p, vp))
+            .child(rail);
+    }
+    sounding_horizon_view(s, p, vp, Some(rail))
+}
+
+fn sounding_horizon_view(
+    s: &State,
+    p: InkwakePalette,
+    vp: ViewportLayout,
+    stacked_rail: Option<El>,
+) -> El {
     let report = &s.sounding;
     let connected = !matches!(s.app.cloud_state(), CloudConnectionState::OfflineOss);
     let demand_mode = s.lens == OpticalLens::Demand && report.verdict.has_cloud_overlays;
@@ -332,24 +353,24 @@ fn sounding_horizon_view(s: &State, p: InkwakePalette) -> El {
     let flow_mode = s.lens == OpticalLens::Flow;
 
     if report.templates.is_empty() {
-        return card_col("sounding-canvas-empty", s.dark, p)
-            .grow(1.0)
-            .shrink()
-            .h_full()
-            .min_h(0.0)
+        let mut empty = card_col("sounding-canvas-empty", s.dark, p)
+            .w_full()
+            .min_h(260.0)
             .padding(18.0)
-            .child(
-                text("Click Depth & Site Architecture")
-                    .font(TY_CARD_TITLE)
-                    .color(rgba(p.ink)),
-            )
+            .child(section_heading("Click Depth & Site Architecture", p))
             .child(
                 el().grow(1.0).w_full().center().child(
                     text("Start a crawl to map your templates, click depth, speed outliers, and root causes live.")
                         .font(type_::BODY)
-                        .color(rgba(p.muted)),
+                        .color(rgba(p.muted))
+                        .w_full()
+                        .wrap(),
                 ),
             );
+        if vp.is_side_by_side() {
+            empty = empty.grow(1.0).shrink().h_full().min_h(0.0);
+        }
+        return empty;
     }
 
     let tpl_colors: Vec<crawl_app_api::Rgba8> = report
@@ -368,25 +389,65 @@ fn sounding_horizon_view(s: &State, p: InkwakePalette) -> El {
         bridges_mode,
         flow_mode,
         p,
+        vp,
     );
-    let templates_card = templates_breakdown_card(s, &tpl_colors, demand_mode, p);
-    let outliers_card = outliers_attention_card(s, p);
-    let speed_links_card = speed_and_corridors_card(s, p);
+    let templates_card = templates_breakdown_card(s, &tpl_colors, demand_mode, p, vp);
+    let outliers_card = outliers_attention_card(s, p, vp);
+    let speed_links_card = speed_and_corridors_card(s, p, vp);
+
+    let g = vp.gap();
+    if let Some(rail) = stacked_rail {
+        if vp.tier == LayoutTier::Medium {
+            return col()
+                .key("sounding-left-workspace")
+                .w_full()
+                .gap(g)
+                .child(
+                    row()
+                        .key("bento-row-top")
+                        .w_full()
+                        .h(335.0)
+                        .gap(g)
+                        .child(depth_card)
+                        .child(templates_card),
+                )
+                .child(rail)
+                .child(
+                    row()
+                        .key("bento-row-bottom")
+                        .w_full()
+                        .h(310.0)
+                        .gap(g)
+                        .child(outliers_card)
+                        .child(speed_links_card),
+                );
+        }
+        return col()
+            .key("sounding-left-workspace")
+            .w_full()
+            .gap(g)
+            .child(depth_card.w_full().h(310.0))
+            .child(rail)
+            .child(templates_card.w_full().h(265.0))
+            .child(outliers_card.w_full().h(295.0))
+            .child(speed_links_card.w_full().h(285.0));
+    }
 
     col()
         .key("sounding-left-workspace")
         .grow(1.0)
         .shrink()
+        .min_w(0.0)
         .h_full()
         .min_h(0.0)
-        .gap(14.0)
+        .gap(g)
         .child(
             row()
                 .key("bento-row-top")
                 .w_full()
                 .grow(1.12)
                 .min_h(0.0)
-                .gap(14.0)
+                .gap(g)
                 .child(depth_card)
                 .child(templates_card),
         )
@@ -396,7 +457,7 @@ fn sounding_horizon_view(s: &State, p: InkwakePalette) -> El {
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .gap(14.0)
+                .gap(g)
                 .child(outliers_card)
                 .child(speed_links_card),
         )
@@ -412,6 +473,7 @@ fn depth_architecture_card(
     bridges_mode: bool,
     flow_mode: bool,
     p: InkwakePalette,
+    vp: ViewportLayout,
 ) -> El {
     let report = &s.sounding;
     let selected_cause = s
@@ -526,9 +588,20 @@ fn depth_architecture_card(
         );
     }
 
-    // Inline clickable Template Legend Strip
-    let mut legend = row().key("depth-tpl-legend").w_full().gap(6.0).center_y();
-    for (i, tpl) in report.templates.iter().take(5).enumerate() {
+    // Inline clickable Template Legend Strip (caps chips cleanly so legend never overflows narrow widths)
+    let max_legend = if vp.is_compact() || (vp.tier == LayoutTier::Medium && vp.width < 920.0) {
+        3
+    } else if vp.tier == LayoutTier::Desktop {
+        4
+    } else {
+        5
+    };
+    let mut legend = row()
+        .key("depth-tpl-legend")
+        .w_full()
+        .gap(5.0)
+        .center_y();
+    for (i, tpl) in report.templates.iter().take(max_legend).enumerate() {
         let tid = tpl.id.clone();
         let dot = tpl_colors[i % tpl_colors.len()];
         legend = legend.child(
@@ -561,6 +634,19 @@ fn depth_architecture_card(
                 ),
         );
     }
+    if report.templates.len() > max_legend {
+        legend = legend.child(
+            el().px(6.0)
+                .py(2.5)
+                .radius(6.0)
+                .fill(rgba(p.sunk))
+                .child(
+                    text(format!("+{}", report.templates.len() - max_legend))
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.muted)),
+                ),
+        );
+    }
 
     let mut active_cols: Vec<usize> = (0..6)
         .filter(|&b| report.templates.iter().any(|t| t.depth_cells[b].total > 0))
@@ -583,6 +669,7 @@ fn depth_architecture_card(
             hydration_mode,
             bridges_mode,
             p,
+            vp,
         )
     };
 
@@ -592,7 +679,7 @@ fn depth_architecture_card(
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
-        .padding(16.0)
+        .padding(vp.card_pad())
         .gap(8.0)
         .child(head)
         .child(legend);
@@ -642,6 +729,7 @@ fn stacked_depth_columns_body(
     hydration_mode: bool,
     bridges_mode: bool,
     p: InkwakePalette,
+    vp: ViewportLayout,
 ) -> El {
     let report = &s.sounding;
 
@@ -879,6 +967,8 @@ fn stacked_depth_columns_body(
             let err_c: usize = report.templates.iter().map(|t| t.depth_cells[5].errors_4xx_5xx).sum();
             if err_c > 0 {
                 format!("{err_c} err")
+            } else if vp.is_compact() || (vp.tier == LayoutTier::Medium && vp.width < 920.0) {
+                "unl.".to_owned()
             } else {
                 "unlinked".to_owned()
             }
@@ -1232,6 +1322,7 @@ fn templates_breakdown_card(
     tpl_colors: &[crawl_app_api::Rgba8],
     demand_mode: bool,
     p: InkwakePalette,
+    vp: ViewportLayout,
 ) -> El {
     let report = &s.sounding;
     let max_metric = report
@@ -1368,19 +1459,16 @@ fn templates_breakdown_card(
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
-        .padding(16.0)
+        .padding(vp.card_pad())
         .gap(10.0)
         .child(
             row()
                 .w_full()
+                .gap(6.0)
                 .center_y()
                 .justify_between()
                 .child(section_heading("Templates & Sections", p))
-                .child(
-                    text("Click for Cutaway")
-                        .font(TY_MONO_SM)
-                        .color(rgba(p.muted)),
-                ),
+                .child(text("Cutaway").font(TY_MONO_SM).color(rgba(p.muted))),
         )
         .child(
             list.scroll(ScrollSpec::default())
@@ -1391,7 +1479,7 @@ fn templates_breakdown_card(
 }
 
 /// Bottom-Left Card: Actionable Outliers & Attention Needed (Slowest / Unlinked & Deep / Issues & Thin).
-fn outliers_attention_card(s: &State, p: InkwakePalette) -> El {
+fn outliers_attention_card(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
     let report = &s.sounding;
 
     let tab_btn = |key: &'static str, lbl: String, tab: OutlierTab| {
@@ -1543,18 +1631,21 @@ fn outliers_attention_card(s: &State, p: InkwakePalette) -> El {
                         .truncate(),
                 );
 
-            if s.outlier_tab == OutlierTab::Slowest {
+            let show_lat_bar = vp.width >= 1260.0
+                || vp.is_compact()
+                || (vp.tier == LayoutTier::Medium && vp.width >= 900.0);
+            if s.outlier_tab == OutlierTab::Slowest && show_lat_bar {
                 let bar_frac = (sp.response_time_ms as f32 / max_ms).clamp(0.06, 1.0);
                 row_el = row_el.child(
                     row()
-                        .w(64.0)
+                        .w(56.0)
                         .h(5.0)
                         .radius(2.5)
                         .fill(with_alpha(p.line_soft, 0.45))
                         .child(el().grow(bar_frac).h_full().radius(2.5).fill(tag_fg))
                         .child(el().grow((1.0 - bar_frac).max(0.0)).h_full()),
                 );
-            } else {
+            } else if s.outlier_tab != OutlierTab::Slowest && show_lat_bar {
                 row_el = row_el.child(
                     text(format!("{}w · {}ms", sp.word_count, sp.response_time_ms))
                         .font(TY_MONO_SM)
@@ -1580,7 +1671,7 @@ fn outliers_attention_card(s: &State, p: InkwakePalette) -> El {
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
-        .padding(16.0)
+        .padding(vp.card_pad())
         .gap(10.0)
         .child(header)
         .child(
@@ -1592,7 +1683,7 @@ fn outliers_attention_card(s: &State, p: InkwakePalette) -> El {
 }
 
 /// Bottom-Right Card: Labeled GPU TTFB Histogram + Content Word Depth + Top Internal Link Corridors.
-fn speed_and_corridors_card(s: &State, p: InkwakePalette) -> El {
+fn speed_and_corridors_card(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
     let report = &s.sounding;
     let lat = report.latency_histogram.clone();
     let max_b = lat.buckets.iter().copied().max().unwrap_or(1).max(1) as f32;
@@ -1734,11 +1825,12 @@ fn speed_and_corridors_card(s: &State, p: InkwakePalette) -> El {
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
-        .padding(16.0)
+        .padding(vp.card_pad())
         .gap(6.0)
         .child(
             row()
                 .w_full()
+                .gap(6.0)
                 .center_y()
                 .justify_between()
                 .child(section_heading("TTFB & Link Signals", p))
@@ -1756,20 +1848,48 @@ fn speed_and_corridors_card(s: &State, p: InkwakePalette) -> El {
         .child(
             row()
                 .w_full()
-                .justify_between()
-                .child(text("<100").font(TY_MONO_SM).color(rgba(p.muted)))
-                .child(text("200").font(TY_MONO_SM).color(rgba(p.muted)))
-                .child(text("400").font(TY_MONO_SM).color(rgba(p.muted)))
-                .child(text("800").font(TY_MONO_SM).color(rgba(p.muted)))
-                .child(text("800+ms").font(TY_MONO_SM).color(rgba(p.muted))),
+                .gap(6.0)
+                .child(
+                    el().grow(1.0)
+                        .center()
+                        .child(text("<100").font(TY_MONO_SM).color(rgba(p.muted)).truncate()),
+                )
+                .child(
+                    el().grow(1.0)
+                        .center()
+                        .child(text("200").font(TY_MONO_SM).color(rgba(p.muted)).truncate()),
+                )
+                .child(
+                    el().grow(1.0)
+                        .center()
+                        .child(text("400").font(TY_MONO_SM).color(rgba(p.muted)).truncate()),
+                )
+                .child(
+                    el().grow(1.0)
+                        .center()
+                        .child(text("800").font(TY_MONO_SM).color(rgba(p.muted)).truncate()),
+                )
+                .child(
+                    el().grow(1.0)
+                        .center()
+                        .child(text("800+").font(TY_MONO_SM).color(rgba(p.muted)).truncate()),
+                ),
         )
         .child(
             row()
                 .w_full()
                 .pt(3.0)
+                .gap(6.0)
                 .center_y()
                 .justify_between()
-                .child(text("CONTENT DEPTH").font(TY_EYEBROW).color(rgba(p.muted)))
+                .child(
+                    text("CONTENT DEPTH")
+                        .font(TY_EYEBROW)
+                        .color(rgba(p.muted))
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                )
                 .child(
                     text(format!(
                         "Thin {} · Std {} · 1k+ {}",
@@ -1784,9 +1904,17 @@ fn speed_and_corridors_card(s: &State, p: InkwakePalette) -> El {
             row()
                 .w_full()
                 .pt(3.0)
+                .gap(6.0)
                 .center_y()
                 .justify_between()
-                .child(text("TOP CORRIDORS").font(TY_EYEBROW).color(rgba(p.muted)))
+                .child(
+                    text("TOP CORRIDORS")
+                        .font(TY_EYEBROW)
+                        .color(rgba(p.muted))
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                )
                 .child(
                     text(format!("{} edges", report.corridors.len()))
                         .font(TY_MONO_SM)
@@ -1803,7 +1931,7 @@ fn speed_and_corridors_card(s: &State, p: InkwakePalette) -> El {
 }
 
 /// Zoom Level 2: 1-click Template Cutaway (Inbound Corridors + Anomaly Buckets).
-fn template_cutaway_view(s: &State, tpl: &TemplateColumn, p: InkwakePalette) -> El {
+fn template_cutaway_view(s: &State, tpl: &TemplateColumn, p: InkwakePalette, vp: ViewportLayout) -> El {
     let inbound: Vec<_> = s
         .sounding
         .corridors
@@ -1973,17 +2101,24 @@ fn template_cutaway_view(s: &State, tpl: &TemplateColumn, p: InkwakePalette) -> 
     );
 
     let weir_pat = tpl.weir_pattern.clone();
-    col()
-        .key("template-cutaway-pane")
-        .grow(1.0)
-        .shrink()
-        .h_full()
-        .min_h(0.0)
-        .padding(12.0)
+    let cutaway_body = if vp.is_compact() {
+        col()
+            .w_full()
+            .gap(10.0)
+            .child(inbound_col.w_full())
+            .child(buckets_col)
+    } else {
+        row()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(10.0)
+            .child(inbound_col)
+            .child(buckets_col)
+    };
+    let mut pane = card_col("template-cutaway-pane", s.dark, p)
+        .padding(vp.card_pad())
         .gap(10.0)
-        .radius(radius::MD)
-        .fill(rgba(p.panel))
-        .border(1.5, rgba(p.line_soft))
         .child(
             row()
                 .w_full()
@@ -1994,6 +2129,9 @@ fn template_cutaway_view(s: &State, tpl: &TemplateColumn, p: InkwakePalette) -> 
                     row()
                         .gap(8.0)
                         .center_y()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
                         .child(
                             action_button("cutaway-back", "< Horizon", false, p)
                                 .h(26.0)
@@ -2004,8 +2142,10 @@ fn template_cutaway_view(s: &State, tpl: &TemplateColumn, p: InkwakePalette) -> 
                                 "Template Cutaway: {} ({} URLs · avg D{:.1} · {} ms)",
                                 tpl.label, tpl.total_pages, tpl.avg_depth, tpl.avg_response_ms
                             ))
-                            .font(type_::TITLE)
+                            .font(TY_CARD_TITLE)
                             .color(rgba(p.ink))
+                            .grow(1.0)
+                            .shrink()
                             .truncate(),
                         ),
                 )
@@ -2015,13 +2155,11 @@ fn template_cutaway_view(s: &State, tpl: &TemplateColumn, p: InkwakePalette) -> 
                         .on_press(move |s: &mut State| s.drop_weir(weir_pat.clone())),
                 ),
         )
-        .child(
-            row()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .gap(10.0)
-                .child(inbound_col)
-                .child(buckets_col),
-        )
+        .child(cutaway_body);
+    if vp.is_side_by_side() {
+        pane = pane.grow(1.0).shrink().h_full().min_h(0.0);
+    } else {
+        pane = pane.w_full().min_h(340.0);
+    }
+    pane
 }

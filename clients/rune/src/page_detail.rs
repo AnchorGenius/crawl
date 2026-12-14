@@ -7,9 +7,10 @@ use crawl_app_api::{
 use rune::{Cursor, El, ScrollSpec, col, el, row, spacer, text};
 
 use crate::theme::{
-    TY_BODY, TY_CARD_TITLE, TY_EYEBROW, TY_HERO, TY_LABEL, TY_MONO, TY_MONO_SM, TY_PAGE_TITLE,
-    TY_SERP_TITLE, TY_URL_HERO, action_button, card_col, cta_shadow_color, hard_shadow,
-    ink_shadow_color, pill, rgba, screentone_shape, section_heading, status_badge, with_alpha,
+    LayoutTier, TY_BODY, TY_CARD_TITLE, TY_EYEBROW, TY_HERO, TY_LABEL, TY_MONO, TY_MONO_SM,
+    TY_PAGE_TITLE, TY_SERP_TITLE, TY_URL_HERO, ViewportLayout, action_button, card_col,
+    cta_shadow_color, hard_shadow, ink_shadow_color, pill, rgba, screentone_shape, section_heading,
+    status_badge, with_alpha,
 };
 use crate::{DetailSectionTab, State, UnlockIntent};
 
@@ -54,8 +55,8 @@ fn title_h1_alignment(title: Option<&str>, h1: Option<&str>) -> (&'static str, b
     }
 }
 
-/// Full-workspace Page Detail View (opened whenever any page row, outlier, sample, or link is clicked).
-pub fn page_detail_view(s: &State, p: InkwakePalette) -> El {
+/// Full-workspace Page Detail View (responsive across Wide/Desktop 2-col and Medium/Compact stacked scroll).
+pub fn page_detail_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
     let Some(detail) = &s.inspector else {
         return card_col("page-detail-empty", s.dark, p)
             .w_full()
@@ -86,9 +87,68 @@ pub fn page_detail_view(s: &State, p: InkwakePalette) -> El {
         raw_tpl
     };
 
-    let nav_bar = detail_top_nav(s, detail, &tpl_label, p);
-    let hero_card = detail_hero_card(s, detail, p);
-    let section_tabs = detail_section_tabs_bar(s, detail, p);
+    let nav_bar = detail_top_nav(s, detail, &tpl_label, p, vp);
+    let hero_card = detail_hero_card(s, detail, p, vp);
+    let section_tabs = detail_section_tabs_bar(s, detail, p, vp);
+
+    if vp.is_stacked() {
+        let mut flow = col()
+            .key("page-detail-stacked-flow")
+            .w_full()
+            .pr(6.0)
+            .pb(8.0)
+            .gap(vp.gap())
+            .child(nav_bar)
+            .child(hero_card)
+            .child(section_tabs);
+
+        match s.detail_section {
+            DetailSectionTab::Overview => {
+                flow = flow
+                    .child(detail_title_and_metadata_card(s, detail, p))
+                    .child(detail_content_analysis_card(s, detail, p, vp));
+                if vp.tier == LayoutTier::Medium {
+                    flow = flow.child(
+                        row()
+                            .w_full()
+                            .gap(vp.gap())
+                            .child(detail_issues_card(s, detail, p).grow(1.1).shrink().min_w(0.0))
+                            .child(
+                                detail_benchmark_card(s, detail, p)
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0),
+                            ),
+                    );
+                } else {
+                    flow = flow
+                        .child(detail_issues_card(s, detail, p))
+                        .child(detail_benchmark_card(s, detail, p));
+                }
+                flow = flow.child(detail_bot_path_card(s, p));
+                if !detail.redirect_chain.is_empty() {
+                    flow = flow.child(detail_redirect_card(s, detail, p));
+                }
+                flow = flow
+                    .child(detail_links_preview_card(s, detail, p, vp))
+                    .child(detail_cloud_card(s, detail, p));
+            }
+            DetailSectionTab::Inlinks => {
+                flow = flow.child(detail_full_inlinks_view(s, detail, p).min_h(360.0));
+            }
+            DetailSectionTab::Outlinks => {
+                flow = flow.child(detail_full_outlinks_view(s, detail, p).min_h(360.0));
+            }
+        }
+
+        return flow
+            .scroll(ScrollSpec::default())
+            .key("page-detail-view")
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0);
+    }
 
     let main_body = match s.detail_section {
         DetailSectionTab::Overview => row()
@@ -96,9 +156,9 @@ pub fn page_detail_view(s: &State, p: InkwakePalette) -> El {
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .gap(14.0)
-            .child(detail_overview_left(s, detail, p))
-            .child(detail_right_column(s, detail, p)),
+            .gap(vp.gap())
+            .child(detail_overview_left(s, detail, p, vp))
+            .child(detail_right_column(s, detail, p, vp)),
         DetailSectionTab::Inlinks => detail_full_inlinks_view(s, detail, p),
         DetailSectionTab::Outlinks => detail_full_outlinks_view(s, detail, p),
     };
@@ -120,6 +180,7 @@ fn detail_top_nav(
     detail: &PageInspectorData,
     tpl_label: &str,
     p: InkwakePalette,
+    vp: ViewportLayout,
 ) -> El {
     let tid_open = tpl_label.to_owned();
     let url_verify = detail.row.url.clone();
@@ -166,14 +227,19 @@ fn detail_top_nav(
                         .font(TY_MONO_SM)
                         .color(rgba(p.sea)),
                 ),
-        )
-        .child(text("/").font(TY_MONO_SM).color(rgba(p.muted)))
-        .child(
-            text(short_url_path(&detail.row.url))
-                .font(TY_MONO_SM)
-                .color(rgba(p.muted))
-                .truncate(),
         );
+    if !vp.is_compact() {
+        left = left
+            .child(text("/").font(TY_MONO_SM).color(rgba(p.muted)))
+            .child(
+                text(short_url_path(&detail.row.url))
+                    .font(TY_MONO_SM)
+                    .color(rgba(p.muted))
+                    .grow(1.0)
+                    .shrink()
+                    .truncate(),
+            );
+    }
 
     let right = row()
         .gap(6.0)
@@ -214,11 +280,16 @@ fn detail_top_nav(
         .center_y()
         .justify_between()
         .gap(10.0)
-        .child(left.grow(1.0).shrink())
+        .child(left.grow(1.0).shrink().min_w(0.0))
         .child(right)
 }
 
-fn detail_hero_card(s: &State, detail: &PageInspectorData, p: InkwakePalette) -> El {
+fn detail_hero_card(
+    s: &State,
+    detail: &PageInspectorData,
+    p: InkwakePalette,
+    vp: ViewportLayout,
+) -> El {
     let row_d = &detail.row;
     let p50 = s.sounding.latency_histogram.p50_ms.max(1);
     let slow_ratio = row_d.response_time_ms as f32 / p50 as f32;
@@ -325,81 +396,103 @@ fn detail_hero_card(s: &State, detail: &PageInspectorData, p: InkwakePalette) ->
             / tot
     };
 
-    let stats_row = row()
-        .w_full()
-        .pt(6.0)
-        .gap(14.0)
-        .center_y()
-        .child(stat_block(
-            "CLICK DEPTH",
-            if is_unlinked {
-                "SHELF (Unlinked)".to_owned()
-            } else {
-                format!(
-                    "D{} ({} hop{})",
-                    row_d.depth,
-                    row_d.depth,
-                    if row_d.depth == 1 { "" } else { "s" }
-                )
-            },
-            if is_unlinked {
-                "Sitemap only".to_owned()
-            } else {
-                format!("Site avg D{site_avg_d:.1}")
-            },
-            if is_unlinked || row_d.depth >= 4 {
-                rgba(p.warn)
-            } else {
-                rgba(p.ink)
-            },
-        ))
-        .child(el().w(1.0).h(32.0).fill(with_alpha(p.line_soft, 0.55)))
-        .child(stat_block(
-            "RESPONSE (TTFB)",
-            format!("{}ms", row_d.response_time_ms),
-            if slow_ratio >= 2.0 {
-                format!("{slow_ratio:.1}x slower than p50")
-            } else {
-                format!("Site median {p50}ms")
-            },
-            ttfb_color,
-        ))
-        .child(el().w(1.0).h(32.0).fill(with_alpha(p.line_soft, 0.55)))
-        .child(stat_block(
-            "CONTENT",
-            format!("{} words", row_d.word_count),
-            format!("~{read_mins} min read · {} headings", detail.heading_count),
-            if row_d.word_count < 300 && row_d.status_code < 400 {
-                rgba(p.warn)
-            } else {
-                rgba(p.ink)
-            },
-        ))
-        .child(el().w(1.0).h(32.0).fill(with_alpha(p.line_soft, 0.55)))
-        .child(stat_block(
-            "INCOMING / OUTGOING",
-            format!("{} in · {} out", detail.inlinks.len(), detail.outlinks.len()),
+    let s_depth = stat_block(
+        "CLICK DEPTH",
+        if is_unlinked {
+            "SHELF (Unlinked)".to_owned()
+        } else {
             format!(
-                "{} internal · {} ext",
-                row_d.internal_links_count, row_d.external_links_count
-            ),
-            rgba(p.ink),
-        ))
-        .child(el().w(1.0).h(32.0).fill(with_alpha(p.line_soft, 0.55)))
-        .child(stat_block(
-            "IMAGES",
-            format!("{} total", detail.images_count),
-            if detail.images_missing_alt > 0 {
-                format!("{} missing alt", detail.images_missing_alt)
-            } else {
-                "100% alt coverage".to_owned()
-            },
-            if detail.images_missing_alt > 0 {
-                rgba(p.warn)
-            } else {
-                rgba(p.good)
-            },
-        ));
+                "D{} ({} hop{})",
+                row_d.depth,
+                row_d.depth,
+                if row_d.depth == 1 { "" } else { "s" }
+            )
+        },
+        if is_unlinked {
+            "Sitemap only".to_owned()
+        } else {
+            format!("Site avg D{site_avg_d:.1}")
+        },
+        if is_unlinked || row_d.depth >= 4 {
+            rgba(p.warn)
+        } else {
+            rgba(p.ink)
+        },
+    );
+    let s_ttfb = stat_block(
+        "RESPONSE (TTFB)",
+        format!("{}ms", row_d.response_time_ms),
+        if slow_ratio >= 2.0 {
+            format!("{slow_ratio:.1}x slower than p50")
+        } else {
+            format!("Site median {p50}ms")
+        },
+        ttfb_color,
+    );
+    let s_content = stat_block(
+        "CONTENT",
+        format!("{} words", row_d.word_count),
+        format!("~{read_mins} min read · {} headings", detail.heading_count),
+        if row_d.word_count < 300 && row_d.status_code < 400 {
+            rgba(p.warn)
+        } else {
+            rgba(p.ink)
+        },
+    );
+    let s_links = stat_block(
+        "INCOMING / OUTGOING",
+        format!("{} in · {} out", detail.inlinks.len(), detail.outlinks.len()),
+        format!(
+            "{} internal · {} ext",
+            row_d.internal_links_count, row_d.external_links_count
+        ),
+        rgba(p.ink),
+    );
+    let s_imgs = stat_block(
+        "IMAGES",
+        format!("{} total", detail.images_count),
+        if detail.images_missing_alt > 0 {
+            format!("{} missing alt", detail.images_missing_alt)
+        } else {
+            "100% alt coverage".to_owned()
+        },
+        if detail.images_missing_alt > 0 {
+            rgba(p.warn)
+        } else {
+            rgba(p.good)
+        },
+    );
+
+    let stats_row = if vp.width >= 960.0 {
+        row()
+            .w_full()
+            .pt(6.0)
+            .gap(14.0)
+            .center_y()
+            .child(s_depth)
+            .child(el().w(1.0).h(32.0).fill(with_alpha(p.line_soft, 0.55)))
+            .child(s_ttfb)
+            .child(el().w(1.0).h(32.0).fill(with_alpha(p.line_soft, 0.55)))
+            .child(s_content)
+            .child(el().w(1.0).h(32.0).fill(with_alpha(p.line_soft, 0.55)))
+            .child(s_links)
+            .child(el().w(1.0).h(32.0).fill(with_alpha(p.line_soft, 0.55)))
+            .child(s_imgs)
+    } else {
+        col()
+            .w_full()
+            .pt(4.0)
+            .gap(10.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(12.0)
+                    .child(s_depth)
+                    .child(s_ttfb)
+                    .child(s_content),
+            )
+            .child(row().w_full().gap(12.0).child(s_links).child(s_imgs))
+    };
 
     let hero_dot = if s.dark {
         with_alpha(p.sea, 0.09)
@@ -408,7 +501,7 @@ fn detail_hero_card(s: &State, detail: &PageInspectorData, p: InkwakePalette) ->
     };
     card_col("page-detail-hero", s.dark, p)
         .w_full()
-        .padding(16.0)
+        .padding(vp.card_pad())
         .gap(8.0)
         .shape_with(move |size, _| screentone_shape(size, hero_dot, 9.0, 1.0))
         .child(identity)
@@ -416,7 +509,12 @@ fn detail_hero_card(s: &State, detail: &PageInspectorData, p: InkwakePalette) ->
         .child(stats_row)
 }
 
-fn detail_section_tabs_bar(s: &State, detail: &PageInspectorData, p: InkwakePalette) -> El {
+fn detail_section_tabs_bar(
+    s: &State,
+    detail: &PageInspectorData,
+    p: InkwakePalette,
+    vp: ViewportLayout,
+) -> El {
     let tab = |key: &'static str, lbl: String, target: DetailSectionTab| {
         pill(
             key,
@@ -427,11 +525,11 @@ fn detail_section_tabs_bar(s: &State, detail: &PageInspectorData, p: InkwakePale
             p,
         )
         .h(28.0)
-        .px(12.0)
+        .px(if vp.is_compact() { 9.0 } else { 12.0 })
         .on_press(move |s: &mut State| s.detail_section = target)
     };
 
-    row()
+    let mut bar = row()
         .key("detail-section-tabs")
         .w_full()
         .center_y()
@@ -442,28 +540,48 @@ fn detail_section_tabs_bar(s: &State, detail: &PageInspectorData, p: InkwakePale
                 .gap(6.0)
                 .child(tab(
                     "detail-tab-overview",
-                    "Title, Content & SEO Audit".to_owned(),
+                    if vp.is_compact() {
+                        "Audit & Content".to_owned()
+                    } else {
+                        "Title, Content & SEO Audit".to_owned()
+                    },
                     DetailSectionTab::Overview,
                 ))
                 .child(tab(
                     "detail-tab-inlinks",
-                    format!("Incoming Links ({})", detail.inlinks.len()),
+                    if vp.is_compact() {
+                        format!("Inlinks ({})", detail.inlinks.len())
+                    } else {
+                        format!("Incoming Links ({})", detail.inlinks.len())
+                    },
                     DetailSectionTab::Inlinks,
                 ))
                 .child(tab(
                     "detail-tab-outlinks",
-                    format!("Outgoing Links ({})", detail.outlinks.len()),
+                    if vp.is_compact() {
+                        format!("Outlinks ({})", detail.outlinks.len())
+                    } else {
+                        format!("Outgoing Links ({})", detail.outlinks.len())
+                    },
                     DetailSectionTab::Outlinks,
                 )),
-        )
-        .child(
+        );
+    if vp.width >= 900.0 {
+        bar = bar.child(
             text("Click any internal link or hop to walk the crawl graph")
                 .font(TY_MONO_SM)
                 .color(rgba(p.muted)),
-        )
+        );
+    }
+    bar
 }
 
-fn detail_overview_left(s: &State, detail: &PageInspectorData, p: InkwakePalette) -> El {
+fn detail_overview_left(
+    s: &State,
+    detail: &PageInspectorData,
+    p: InkwakePalette,
+    vp: ViewportLayout,
+) -> El {
     let mut stack = col()
         .key("detail-left-scroll")
         .w_full()
@@ -471,14 +589,14 @@ fn detail_overview_left(s: &State, detail: &PageInspectorData, p: InkwakePalette
         .pb(6.0)
         .gap(14.0)
         .child(detail_title_and_metadata_card(s, detail, p))
-        .child(detail_content_analysis_card(s, detail, p))
+        .child(detail_content_analysis_card(s, detail, p, vp))
         .child(detail_bot_path_card(s, p));
 
     if !detail.redirect_chain.is_empty() {
         stack = stack.child(detail_redirect_card(s, detail, p));
     }
 
-    stack = stack.child(detail_links_preview_card(s, detail, p));
+    stack = stack.child(detail_links_preview_card(s, detail, p, vp));
 
     stack
         .scroll(ScrollSpec::default())
@@ -712,7 +830,12 @@ fn detail_title_and_metadata_card(s: &State, detail: &PageInspectorData, p: Inkw
 
 /// Dedicated Content Analysis card: reading time, heading structure, word/link density,
 /// editorial vs boilerplate link mix, title/H1 semantic alignment, and image alt coverage.
-fn detail_content_analysis_card(s: &State, detail: &PageInspectorData, p: InkwakePalette) -> El {
+fn detail_content_analysis_card(
+    s: &State,
+    detail: &PageInspectorData,
+    p: InkwakePalette,
+    vp: ViewportLayout,
+) -> El {
     let words = detail.row.word_count;
     let med_words = s.sounding.word_breakdown.median_words.max(1);
     let read_mins = ((words as f32) / 220.0).ceil().max(1.0) as u32;
@@ -810,7 +933,37 @@ fn detail_content_analysis_card(s: &State, detail: &PageInspectorData, p: Inkwak
                         .child(text(depth_badge).font(TY_MONO_SM).color(depth_fg)),
                 ),
         )
-        .child(
+        .child(if vp.is_compact() {
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(metric_tile(
+                    "READING TIME",
+                    format!("~{read_mins} min"),
+                    format!("{words}w (site median {med_words}w)"),
+                    rgba(p.ink),
+                ))
+                .child(metric_tile(
+                    "HEADING CADENCE",
+                    if headings == 0 {
+                        "0 headings".to_owned()
+                    } else {
+                        format!("{words_per_heading}w / heading")
+                    },
+                    format!("{headings} total headings"),
+                    if headings == 0 || words_per_heading > 450 {
+                        rgba(p.warn)
+                    } else {
+                        rgba(p.good)
+                    },
+                ))
+                .child(metric_tile(
+                    "EDITORIAL SIGNALS",
+                    format!("{editorial_in} content inlinks"),
+                    format!("{editorial_pct:.0}% editorial outlinks · {words_per_link}w/link"),
+                    rgba(p.sea),
+                ))
+        } else {
             row()
                 .w_full()
                 .gap(10.0)
@@ -839,8 +992,8 @@ fn detail_content_analysis_card(s: &State, detail: &PageInspectorData, p: Inkwak
                     format!("{editorial_in} content inlinks"),
                     format!("{editorial_pct:.0}% editorial outlinks · {words_per_link}w/link"),
                     rgba(p.sea),
-                )),
-        )
+                ))
+        })
         .child(
             row()
                 .w_full()
@@ -1073,7 +1226,12 @@ fn detail_redirect_card(s: &State, detail: &PageInspectorData, p: InkwakePalette
 }
 
 /// Side-by-side summary of Incoming & Outgoing Links right inside Overview (with 1-click jump to full tabs).
-fn detail_links_preview_card(s: &State, detail: &PageInspectorData, p: InkwakePalette) -> El {
+fn detail_links_preview_card(
+    s: &State,
+    detail: &PageInspectorData,
+    p: InkwakePalette,
+    vp: ViewportLayout,
+) -> El {
     let divider = with_alpha(p.line_soft, 0.42);
 
     let mut in_col = col().grow(1.0).shrink().min_w(0.0).gap(4.0).child(
@@ -1221,21 +1379,24 @@ fn detail_links_preview_card(s: &State, detail: &PageInspectorData, p: InkwakePa
 
     card_col("detail-links-card", s.dark, p)
         .w_full()
-        .padding(16.0)
+        .padding(vp.card_pad())
         .gap(10.0)
-        .child(
-            text("Incoming & Outgoing Links")
-                .font(TY_CARD_TITLE)
-                .color(rgba(p.ink)),
-        )
-        .child(
+        .child(section_heading("Incoming & Outgoing Links", p))
+        .child(if vp.is_compact() {
+            col()
+                .w_full()
+                .gap(12.0)
+                .child(in_col.w_full())
+                .child(el().w_full().h(1.0).fill(divider))
+                .child(out_col.w_full())
+        } else {
             row()
                 .w_full()
                 .gap(16.0)
                 .child(in_col)
                 .child(el().w(1.0).h_full().fill(divider))
-                .child(out_col),
-        )
+                .child(out_col)
+        })
 }
 
 /// Full-width dedicated Incoming Links tab table.
@@ -1542,7 +1703,12 @@ fn detail_full_outlinks_view(s: &State, detail: &PageInspectorData, p: InkwakePa
         )
 }
 
-fn detail_right_column(s: &State, detail: &PageInspectorData, p: InkwakePalette) -> El {
+fn detail_right_column(
+    s: &State,
+    detail: &PageInspectorData,
+    p: InkwakePalette,
+    vp: ViewportLayout,
+) -> El {
     let issues_card = detail_issues_card(s, detail, p);
     let benchmark_card = detail_benchmark_card(s, detail, p);
     let cloud_card = detail_cloud_card(s, detail, p);
@@ -1557,7 +1723,7 @@ fn detail_right_column(s: &State, detail: &PageInspectorData, p: InkwakePalette)
         .child(benchmark_card)
         .child(cloud_card)
         .scroll(ScrollSpec::default())
-        .w(372.0)
+        .w(vp.rail_width().max(326.0))
         .h_full()
         .min_h(0.0)
 }

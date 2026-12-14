@@ -240,7 +240,12 @@ if [[ "$LAUNCH" -eq 1 ]]; then
 set -euo pipefail
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 WAYLAND_SOCK="$(ls "$RUNTIME_DIR"/wayland-* 2>/dev/null | grep -v '\.lock$' | head -n 1 | xargs -r basename || true)"
-pkill -x "\.ag-crawl-rune-wrapped" 2>/dev/null || true
+for pid in $(pgrep -f '[a]g-crawl-rune' || true); do
+  if [[ "$pid" != "$$" ]]; then
+    kill "$pid" 2>/dev/null || true
+  fi
+done
+sleep 0.2
 if [[ -n "$WAYLAND_SOCK" ]]; then
   nohup env XDG_RUNTIME_DIR="$RUNTIME_DIR" WAYLAND_DISPLAY="$WAYLAND_SOCK" DISPLAY=":0" \
     "$HOME/.nix-profile/bin/ag-crawl-rune" >/tmp/ag-crawl-rune.log 2>&1 </dev/null &

@@ -10,15 +10,15 @@ use rune::{
 };
 
 use crate::theme::{
-    TY_BODY, TY_BRAND, TY_CARD_TITLE, TY_EYEBROW, TY_HERO, TY_LABEL, TY_MONO_SM, action_button,
-    brand_emblem_tile, card_col, contract_meter, cta_shadow_color, glint_dot, hard_shadow,
-    health_ring_gauge, ink_shadow_color, kpi_tile_col, pill, rgba, screentone_shape,
-    section_heading, status_badge, verdict_tone_colors, with_alpha,
+    LayoutTier, TY_BODY, TY_BRAND, TY_CARD_TITLE, TY_EYEBROW, TY_HERO, TY_LABEL, TY_MONO_SM,
+    ViewportLayout, action_button, brand_emblem_tile, card_col, contract_meter, cta_shadow_color,
+    glint_dot, hard_shadow, health_ring_gauge, ink_shadow_color, kpi_tile_col, pill, rgba,
+    screentone_shape, section_heading, status_badge, verdict_tone_colors, with_alpha,
 };
 use crate::{OpticalLens, State, UnlockIntent};
 
-/// Full-bleed AnchorGenius Inkwake Dark-Navy Brand Topbar (official emblem tile + gold wordmark + URL bar).
-pub fn top_brand_bar(s: &State, p: InkwakePalette) -> El {
+/// Full-bleed AnchorGenius Inkwake Dark-Navy Brand Topbar (adapts cleanly from 1 row to 2 rows).
+pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
     let nav_bg = if s.dark {
         Rgba8::rgb(0x03, 0x0C, 0x16)
     } else {
@@ -46,8 +46,8 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette) -> El {
             .label(lbl)
             .focusable(true)
             .cursor(Cursor::Pointer)
-            .h(32.0)
-            .px(11.0)
+            .h(30.0)
+            .px(if vp.is_compact() { 9.0 } else { 11.0 })
             .center()
             .radius(8.0)
             .border(1.5, btn_border)
@@ -58,7 +58,9 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette) -> El {
     let (cloud_label, cloud_bg, cloud_border, cloud_fg) = match s.app.cloud_state() {
         CloudConnectionState::OfflineOss => (
             if s.sync_in_progress {
-                "Syncing ADR-0033...".to_owned()
+                "Syncing...".to_owned()
+            } else if vp.is_compact() {
+                "Cloud".to_owned()
             } else {
                 "Cloud Sync".to_owned()
             },
@@ -70,15 +72,20 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette) -> El {
             org_slug,
             plan_tier,
         } => (
-            format!("Cloud: {org_slug} ({plan_tier})"),
+            if vp.is_compact() {
+                format!("Cloud: {org_slug}")
+            } else {
+                format!("Cloud: {org_slug} ({plan_tier})")
+            },
             with_alpha(Rgba8::rgb(0x7F, 0xDC, 0xA8), 0.18),
             rgba(Rgba8::rgb(0x7F, 0xDC, 0xA8)),
             rgba(Rgba8::rgb(0x7F, 0xDC, 0xA8)),
         ),
     };
 
-    let brand_wordmark = row()
-        .gap(10.0)
+    let show_crawl_pill = vp.width >= 1020.0 || vp.width < 900.0;
+    let mut brand_wordmark = row()
+        .gap(9.0)
         .center_y()
         .child(brand_emblem_tile(p))
         .child(
@@ -87,15 +94,17 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette) -> El {
                 .center_y()
                 .child(text("Anchor").font(TY_BRAND).color(rgba(cream)))
                 .child(text("Genius").font(TY_BRAND).color(rgba(p.gold))),
-        )
-        .child(
-            el().px(8.0)
-                .py(3.0)
+        );
+    if show_crawl_pill && vp.width >= 520.0 {
+        brand_wordmark = brand_wordmark.child(
+            el().px(7.5)
+                .py(2.5)
                 .radius(999.0)
                 .fill(with_alpha(p.gold, 0.20))
                 .border(1.0, with_alpha(p.gold, 0.55))
                 .child(text("CRAWL").font(TY_EYEBROW).color(rgba(p.gold))),
         );
+    }
 
     let cta_bg = if s.running {
         rgba(p.coral)
@@ -108,93 +117,130 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette) -> El {
         rgba(navy)
     };
 
-    row()
-        .key("top-bar")
-        .w_full()
-        .gap(10.0)
-        .center_y()
-        .px(16.0)
-        .py(7.0)
-        .fill(rgba(nav_bg))
-        .border_sides(
-            [0.0, 0.0, 2.5, 0.0],
-            if s.dark { rgba(p.line) } else { rgba(p.gold) },
-        )
-        .child(brand_wordmark)
+    let url_bar = text_input(&s.url_input, TY_BODY)
+        .key("url-input")
+        .label("Start URL")
+        .placeholder("https://your-site.com", rgba(p.muted))
+        .color(rgba(p.ink))
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h(32.0)
+        .px(11.0)
+        .py(5.0)
+        .radius(8.0)
+        .fill(rgba(p.panel))
+        .border(1.5, if s.dark { rgba(p.line) } else { rgba(navy) })
+        .focus_border(rgba(p.gold))
+        .on_edit(|s: &mut State| &mut s.url_input);
+
+    let crawl_cta = el()
+        .key("crawl-action")
+        .role("button")
+        .label(if s.running { "Stop Crawl" } else { "Start Crawl" })
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .h(32.0)
+        .px(14.0)
+        .center()
+        .radius(8.0)
+        .fill(cta_bg)
+        .border(1.5, rgba(navy))
+        .box_shadow(hard_shadow(2.0, 2.0, rgba(sea_light)))
+        .hover_fill(cta_bg.brightness(1.08))
+        .on_press(|s: &mut State| s.start_or_stop_crawl())
         .child(
-            text_input(&s.url_input, TY_BODY)
-                .key("url-input")
-                .label("Start URL")
-                .placeholder("https://your-site.com", rgba(p.muted))
-                .color(rgba(p.ink))
-                .grow(1.0)
-                .shrink()
-                .h(33.0)
-                .px(12.0)
-                .py(6.0)
-                .radius(8.0)
-                .fill(rgba(p.panel))
-                .border(1.5, if s.dark { rgba(p.line) } else { rgba(navy) })
-                .focus_border(rgba(p.gold))
-                .on_edit(|s: &mut State| &mut s.url_input),
-        )
-        .child(
-            el().key("crawl-action")
-                .role("button")
-                .label(if s.running { "Stop Crawl" } else { "Start Crawl" })
-                .focusable(true)
-                .press_on_return()
-                .cursor(Cursor::Pointer)
-                .h(32.0)
-                .px(15.0)
-                .center()
-                .radius(8.0)
-                .fill(cta_bg)
-                .border(1.5, rgba(navy))
-                .box_shadow(hard_shadow(2.0, 2.0, rgba(sea_light)))
-                .hover_fill(cta_bg.brightness(1.08))
-                .on_press(|s: &mut State| s.start_or_stop_crawl())
-                .child(
-                    text(if s.running { "Stop Crawl" } else { "Start Crawl" })
-                        .font(TY_LABEL)
-                        .color(cta_fg),
-                ),
-        )
-        .child(
-            nav_ctrl_btn(
-                "new-crawl-btn",
-                if s.cold_start_mode { "Overview" } else { "+ New" },
+            text(if s.running { "Stop Crawl" } else { "Start Crawl" })
+                .font(TY_LABEL)
+                .color(cta_fg),
+        );
+
+    let new_btn = nav_ctrl_btn(
+        "new-crawl-btn",
+        if s.cold_start_mode { "Overview" } else { "+ New" },
+    )
+    .on_press(|s: &mut State| {
+        if s.active_run_id.is_some() {
+            s.cold_start_mode = !s.cold_start_mode;
+        }
+    });
+
+    let theme_btn = nav_ctrl_btn("theme-toggle", if s.dark { "Light" } else { "Dark" })
+        .on_press(|s: &mut State| s.dark = !s.dark);
+
+    let cloud_btn = el()
+        .key("cloud-sync-btn")
+        .role("button")
+        .label(cloud_label.as_str())
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .h(30.0)
+        .px(11.0)
+        .center()
+        .radius(999.0)
+        .fill(cloud_bg)
+        .border(1.5, cloud_border)
+        .hover_fill(with_alpha(p.gold, 0.30))
+        .on_press(|s: &mut State| s.open_connect_modal(UnlockIntent::General))
+        .child(text(cloud_label).font(TY_LABEL).color(cloud_fg));
+
+    let border_col = if s.dark { rgba(p.line) } else { rgba(p.gold) };
+
+    if vp.width >= 900.0 {
+        row()
+            .key("top-bar")
+            .w_full()
+            .gap(10.0)
+            .center_y()
+            .px(14.0)
+            .py(7.0)
+            .fill(rgba(nav_bg))
+            .border_sides([0.0, 0.0, 2.5, 0.0], border_col)
+            .child(brand_wordmark)
+            .child(url_bar)
+            .child(crawl_cta)
+            .child(new_btn)
+            .child(theme_btn)
+            .child(cloud_btn)
+    } else {
+        col()
+            .key("top-bar")
+            .w_full()
+            .gap(8.0)
+            .px(12.0)
+            .py(8.0)
+            .fill(rgba(nav_bg))
+            .border_sides([0.0, 0.0, 2.5, 0.0], border_col)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(8.0)
+                    .child(brand_wordmark)
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .center_y()
+                            .child(new_btn)
+                            .child(theme_btn)
+                            .child(cloud_btn),
+                    ),
             )
-            .on_press(|s: &mut State| {
-                if s.active_run_id.is_some() {
-                    s.cold_start_mode = !s.cold_start_mode;
-                }
-            }),
-        )
-        .child(
-            nav_ctrl_btn("theme-toggle", if s.dark { "Light" } else { "Dark" })
-                .on_press(|s: &mut State| s.dark = !s.dark),
-        )
-        .child(
-            el().key("cloud-sync-btn")
-                .role("button")
-                .label(cloud_label.as_str())
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .h(32.0)
-                .px(12.0)
-                .center()
-                .radius(999.0)
-                .fill(cloud_bg)
-                .border(1.5, cloud_border)
-                .hover_fill(with_alpha(p.gold, 0.30))
-                .on_press(|s: &mut State| s.open_connect_modal(UnlockIntent::General))
-                .child(text(cloud_label).font(TY_LABEL).color(cloud_fg)),
-        )
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(url_bar)
+                    .child(crawl_cta),
+            )
+    }
 }
 
 /// Prominent, welcoming Safe-Default Crawl Configuration Ribbon with tactile Inkwake speed pills.
-pub fn crawl_config_ribbon(s: &State, p: InkwakePalette) -> El {
+pub fn crawl_config_ribbon(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
     let active_preset = s.crawl_config.matching_preset();
     let is_conservative = active_preset == Some(CrawlPreset::Conservative);
     let mode_badge_txt = match active_preset {
@@ -317,38 +363,59 @@ pub fn crawl_config_ribbon(s: &State, p: InkwakePalette) -> El {
         btn
     };
 
-    row()
-        .key("crawl-config-ribbon")
-        .w_full()
-        .px(12.0)
-        .py(6.0)
-        .gap(10.0)
+    let speed_controls = row()
+        .gap(5.0)
         .center_y()
-        .justify_between()
-        .radius(10.0)
-        .fill(rgba(p.sunk))
-        .border(1.5, rgba(p.line))
-        .box_shadow(hard_shadow(2.0, 2.0, ink_shadow_color(s.dark, p)))
-        .child(left_side)
+        .child(text("SPEED").font(TY_EYEBROW).color(rgba(p.muted)))
+        .child(quick_preset(CrawlPreset::Conservative, "Safe"))
+        .child(quick_preset(CrawlPreset::Balanced, "Balanced"))
+        .child(quick_preset(CrawlPreset::Fast, "Fast"))
         .child(
-            row()
-                .gap(5.0)
-                .center_y()
-                .child(text("SPEED").font(TY_EYEBROW).color(rgba(p.muted)))
-                .child(quick_preset(CrawlPreset::Conservative, "Safe"))
-                .child(quick_preset(CrawlPreset::Balanced, "Balanced"))
-                .child(quick_preset(CrawlPreset::Fast, "Fast"))
-                .child(
-                    action_button("open-config-modal", "Configure...", false, p)
-                        .h(25.0)
-                        .px(10.0)
-                        .on_press(|s: &mut State| s.open_config_modal()),
-                ),
-        )
+            action_button("open-config-modal", "Configure...", false, p)
+                .h(25.0)
+                .px(10.0)
+                .on_press(|s: &mut State| s.open_config_modal()),
+        );
+
+    if vp.width >= 920.0 {
+        row()
+            .key("crawl-config-ribbon")
+            .w_full()
+            .px(12.0)
+            .py(6.0)
+            .gap(10.0)
+            .center_y()
+            .justify_between()
+            .radius(10.0)
+            .fill(rgba(p.sunk))
+            .border(1.5, rgba(p.line))
+            .box_shadow(hard_shadow(2.0, 2.0, ink_shadow_color(s.dark, p)))
+            .child(left_side)
+            .child(speed_controls)
+    } else {
+        col()
+            .key("crawl-config-ribbon")
+            .w_full()
+            .px(11.0)
+            .py(7.0)
+            .gap(7.0)
+            .radius(10.0)
+            .fill(rgba(p.sunk))
+            .border(1.5, rgba(p.line))
+            .box_shadow(hard_shadow(2.0, 2.0, ink_shadow_color(s.dark, p)))
+            .child(left_side)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .child(speed_controls),
+            )
+    }
 }
 
-/// Executive 5-Card Site Health Scoreboard with GPU circular health gauge and bold tabular KPIs.
-pub fn executive_scoreboard(s: &State, p: InkwakePalette) -> El {
+/// Executive 5-Card Site Health Scoreboard (5-across on Wide/Desktop; Hero + 4-col or 2x2 on Medium/Compact).
+pub fn executive_scoreboard(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
     let v = &s.sounding.verdict;
     let lat = &s.sounding.latency_histogram;
     let (badge_bg, badge_fg, badge_txt) = verdict_tone_colors(v.tone, p);
@@ -372,12 +439,13 @@ pub fn executive_scoreboard(s: &State, p: InkwakePalette) -> El {
     } else {
         with_alpha(p.ink, 0.065)
     };
+    let kpi_h = if vp.is_side_by_side() { 88.0 } else { 80.0 };
     let health_card = kpi_tile_col("kpi-health-card", s.dark, p)
-        .grow(1.75)
+        .grow(if vp.is_side_by_side() { 1.85 } else { 1.0 })
         .shrink()
         .min_w(0.0)
-        .h(84.0)
-        .px(15.0)
+        .min_h(kpi_h)
+        .px(14.0)
         .py(10.0)
         .justify_center()
         .shape_with(move |size, _| screentone_shape(size, tone_dot, 8.0, 1.0))
@@ -453,16 +521,24 @@ pub fn executive_scoreboard(s: &State, p: InkwakePalette) -> El {
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .h(84.0)
-        .px(15.0)
+        .min_h(kpi_h)
+        .px(14.0)
         .py(10.0)
         .gap(3.0)
         .child(
             row()
                 .w_full()
+                .gap(6.0)
                 .center_y()
                 .justify_between()
-                .child(text("PAGES CRAWLED").font(TY_EYEBROW).color(rgba(p.muted)))
+                .child(
+                    text("PAGES CRAWLED")
+                        .font(TY_EYEBROW)
+                        .color(rgba(p.muted))
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                )
                 .child(
                     text(format!("{ok_pct:.0}% 2xx"))
                         .font(TY_MONO_SM)
@@ -493,16 +569,24 @@ pub fn executive_scoreboard(s: &State, p: InkwakePalette) -> El {
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .h(84.0)
-        .px(15.0)
+        .min_h(kpi_h)
+        .px(14.0)
         .py(10.0)
         .gap(3.0)
         .child(
             row()
                 .w_full()
+                .gap(6.0)
                 .center_y()
                 .justify_between()
-                .child(text("AVG CLICK DEPTH").font(TY_EYEBROW).color(rgba(p.muted)))
+                .child(
+                    text("AVG CLICK DEPTH")
+                        .font(TY_EYEBROW)
+                        .color(rgba(p.muted))
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                )
                 .child(
                     text(format!("{} unlinked", s.sounding.unlinked_total))
                         .font(TY_MONO_SM)
@@ -530,16 +614,24 @@ pub fn executive_scoreboard(s: &State, p: InkwakePalette) -> El {
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .h(84.0)
-        .px(15.0)
+        .min_h(kpi_h)
+        .px(14.0)
         .py(10.0)
         .gap(3.0)
         .child(
             row()
                 .w_full()
+                .gap(6.0)
                 .center_y()
                 .justify_between()
-                .child(text("MEDIAN TTFB").font(TY_EYEBROW).color(rgba(p.muted)))
+                .child(
+                    text("MEDIAN TTFB")
+                        .font(TY_EYEBROW)
+                        .color(rgba(p.muted))
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                )
                 .child(
                     text(format!("p95 {}ms", lat.p95_ms))
                         .font(TY_MONO_SM)
@@ -578,16 +670,24 @@ pub fn executive_scoreboard(s: &State, p: InkwakePalette) -> El {
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .h(84.0)
-        .px(15.0)
+        .min_h(kpi_h)
+        .px(14.0)
         .py(10.0)
         .gap(3.0)
         .child(
             row()
                 .w_full()
+                .gap(6.0)
                 .center_y()
                 .justify_between()
-                .child(text("ROOT CAUSES").font(TY_EYEBROW).color(rgba(p.muted)))
+                .child(
+                    text("ROOT CAUSES")
+                        .font(TY_EYEBROW)
+                        .color(rgba(p.muted))
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                )
                 .child(
                     text(if v.compressed_causes == 1 {
                         "Folded"
@@ -615,20 +715,56 @@ pub fn executive_scoreboard(s: &State, p: InkwakePalette) -> El {
                 .truncate(),
         );
 
-    row()
-        .key("verdict-strip")
-        .w_full()
-        .gap(12.0)
-        .child(health_card)
-        .child(pages_card)
-        .child(depth_card)
-        .child(speed_card)
-        .child(causes_card)
+    if vp.is_side_by_side() {
+        row()
+            .key("verdict-strip")
+            .w_full()
+            .gap(vp.gap())
+            .child(health_card)
+            .child(pages_card)
+            .child(depth_card)
+            .child(speed_card)
+            .child(causes_card)
+    } else if vp.width >= 960.0 {
+        col()
+            .key("verdict-strip")
+            .w_full()
+            .gap(vp.gap())
+            .child(health_card.w_full())
+            .child(
+                row()
+                    .w_full()
+                    .gap(vp.gap())
+                    .child(pages_card)
+                    .child(depth_card)
+                    .child(speed_card)
+                    .child(causes_card),
+            )
+    } else {
+        col()
+            .key("verdict-strip")
+            .w_full()
+            .gap(vp.gap())
+            .child(health_card.w_full())
+            .child(
+                row()
+                    .w_full()
+                    .gap(vp.gap())
+                    .child(pages_card)
+                    .child(depth_card),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(vp.gap())
+                    .child(speed_card)
+                    .child(causes_card),
+            )
+    }
 }
 
-/// Right Diagnostic Rail: Compressed Root Causes + Site/Template X-Ray + Snug Action Dock.
-/// (Clicking any individual page now opens the dedicated full-screen Page Detail View.)
-pub fn verdict_proof_rail(s: &State, p: InkwakePalette) -> El {
+/// Diagnostic Rail: Right column on Wide/Desktop; full-width 2-col desk on Medium; 1-col card on Compact.
+pub fn verdict_proof_rail(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
     let cause_count = s.sounding.root_causes.len();
     let count_lbl = if cause_count == 1 {
         "1 cause".to_owned()
@@ -652,17 +788,21 @@ pub fn verdict_proof_rail(s: &State, p: InkwakePalette) -> El {
                 .child(text(count_lbl).font(TY_MONO_SM).color(rgba(p.ink2))),
         );
 
-    card_col("verdict-proof-rail", s.dark, p)
-        .w(364.0)
-        .h_full()
-        .min_h(0.0)
-        .padding(14.0)
+    let mut card = card_col("verdict-proof-rail", s.dark, p)
+        .padding(vp.card_pad())
         .gap(10.0)
         .child(header)
-        .child(causes_and_xray_body(s, p))
+        .child(causes_and_xray_body(s, p, vp));
+
+    if vp.is_side_by_side() {
+        card = card.w(vp.rail_width()).h_full().min_h(0.0);
+    } else {
+        card = card.w_full();
+    }
+    card
 }
 
-fn causes_and_xray_body(s: &State, p: InkwakePalette) -> El {
+fn causes_and_xray_body(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
     let causes = &s.sounding.root_causes;
     let selected = s
         .selected_cause_id
@@ -793,38 +933,84 @@ fn causes_and_xray_body(s: &State, p: InkwakePalette) -> El {
         }
     }
 
-    let mut content = col()
-        .key("xray-scroll-body")
+    if vp.is_side_by_side() {
+        let mut content = col()
+            .key("xray-scroll-body")
+            .w_full()
+            .gap(10.0)
+            .child(stack_col);
+
+        if let Some(cause) = selected {
+            content = content.child(proof_bench_for_cause(s, cause, p));
+        }
+        if let Some(quick) = quick_jump_highlights(s, p) {
+            content = content.child(quick);
+        }
+
+        let mut rail_inner = col()
+            .key("causes-rail-inner")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(10.0)
+            .child(
+                content
+                    .scroll(ScrollSpec::default())
+                    .grow(1.0)
+                    .shrink()
+                    .min_h(0.0),
+            );
+
+        if let Some(cause) = selected {
+            rail_inner = rail_inner.child(pinned_action_dock(s, cause, p));
+        }
+        return rail_inner.child(cloud_footer_card(s, p));
+    }
+
+    if vp.tier == LayoutTier::Medium {
+        let mut left_col = col()
+            .grow(1.2)
+            .shrink()
+            .min_w(0.0)
+            .gap(10.0)
+            .child(stack_col);
+        if let Some(cause) = selected {
+            left_col = left_col.child(proof_bench_for_cause(s, cause, p));
+        }
+
+        let mut right_col = col().grow(1.0).shrink().min_w(0.0).gap(10.0);
+        if let Some(quick) = quick_jump_highlights(s, p) {
+            right_col = right_col.child(quick);
+        }
+        if let Some(cause) = selected {
+            right_col = right_col.child(pinned_action_dock(s, cause, p));
+        }
+        right_col = right_col.child(cloud_footer_card(s, p));
+
+        return row()
+            .key("causes-rail-inner")
+            .w_full()
+            .gap(12.0)
+            .child(left_col)
+            .child(right_col);
+    }
+
+    // Compact: clean single-column flow
+    let mut stack = col()
+        .key("causes-rail-inner")
         .w_full()
         .gap(10.0)
         .child(stack_col);
-
     if let Some(cause) = selected {
-        content = content.child(proof_bench_for_cause(s, cause, p));
+        stack = stack.child(proof_bench_for_cause(s, cause, p));
     }
     if let Some(quick) = quick_jump_highlights(s, p) {
-        content = content.child(quick);
+        stack = stack.child(quick);
     }
-
-    let mut rail_inner = col()
-        .key("causes-rail-inner")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(10.0)
-        .child(
-            content
-                .scroll(ScrollSpec::default())
-                .grow(1.0)
-                .shrink()
-                .min_h(0.0),
-        );
-
     if let Some(cause) = selected {
-        rail_inner = rail_inner.child(pinned_action_dock(s, cause, p));
+        stack = stack.child(pinned_action_dock(s, cause, p));
     }
-
-    rail_inner.child(cloud_footer_card(s, p))
+    stack.child(cloud_footer_card(s, p))
 }
 
 fn pinned_action_dock(s: &State, cause: &RootCause, p: InkwakePalette) -> El {
@@ -1681,8 +1867,8 @@ fn ledger_row(item: &PageRow, selected: bool, connected: bool, p: InkwakePalette
     )
 }
 
-/// Unified Bottom Command Bezel: Optical Lenses + Living Timeline + Scoped Ledger toggle + CSV.
-pub fn optical_bezel(s: &State, p: InkwakePalette) -> El {
+/// Unified Bottom Command Bezel: adapts cleanly from 1 row to 2 rows below 880pt.
+pub fn optical_bezel(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
     let lens_btn = |key: &'static str, lbl: &'static str, lens: OpticalLens, accent: Rgba8, soft: Rgba8| {
         pill(key, lbl, s.lens == lens, accent, soft, p).on_press(move |s: &mut State| {
             s.set_lens(lens);
@@ -1758,23 +1944,44 @@ pub fn optical_bezel(s: &State, p: InkwakePalette) -> El {
                 .on_press(|s: &mut State| s.export_current_csv()),
         );
 
-    row()
-        .key("optical-bezel")
-        .w_full()
-        .px(12.0)
-        .py(6.0)
-        .center_y()
-        .justify_between()
-        .radius(10.0)
-        .fill(rgba(p.sunk))
-        .border(1.5, rgba(p.line))
-        .box_shadow(hard_shadow(2.0, 2.0, ink_shadow_color(s.dark, p)))
-        .child(lenses)
-        .child(right_tools)
+    if vp.width >= 880.0 {
+        row()
+            .key("optical-bezel")
+            .w_full()
+            .px(12.0)
+            .py(6.0)
+            .center_y()
+            .justify_between()
+            .radius(10.0)
+            .fill(rgba(p.sunk))
+            .border(1.5, rgba(p.line))
+            .box_shadow(hard_shadow(2.0, 2.0, ink_shadow_color(s.dark, p)))
+            .child(lenses)
+            .child(right_tools)
+    } else {
+        col()
+            .key("optical-bezel")
+            .w_full()
+            .px(10.0)
+            .py(7.0)
+            .gap(7.0)
+            .radius(10.0)
+            .fill(rgba(p.sunk))
+            .border(1.5, rgba(p.line))
+            .box_shadow(hard_shadow(2.0, 2.0, ink_shadow_color(s.dark, p)))
+            .child(lenses)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .child(right_tools),
+            )
+    }
 }
 
 /// Crawl Configuration & Speed-Up Modal (presets + conservative safety controls + live Weirs).
-pub fn config_modal(s: &State, p: InkwakePalette) -> El {
+pub fn config_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
     let num_field = |key: &'static str,
                      lbl: &'static str,
                      edit: &TextEdit,
@@ -1831,29 +2038,113 @@ pub fn config_modal(s: &State, p: InkwakePalette) -> El {
         .on_press(handler)
     };
 
+    let modal_w = (vp.width - 32.0).clamp(320.0, 560.0);
+    let presets_el = if vp.is_compact() {
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .child(preset_card(CrawlPreset::Conservative, "1.5/s · 2w · 250p"))
+                    .child(preset_card(CrawlPreset::Balanced, "5/s · 4w · 1.5k")),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .child(preset_card(CrawlPreset::Fast, "15/s · 8w · 10k"))
+                    .child(preset_card(CrawlPreset::Unlimited, "25/s · 12w · 100k")),
+            )
+    } else {
+        row()
+            .w_full()
+            .gap(8.0)
+            .child(preset_card(CrawlPreset::Conservative, "1.5/s · 2w · 250p"))
+            .child(preset_card(CrawlPreset::Balanced, "5/s · 4w · 1.5k"))
+            .child(preset_card(CrawlPreset::Fast, "15/s · 8w · 10k"))
+            .child(preset_card(CrawlPreset::Unlimited, "25/s · 12w · 100k"))
+    };
+
+    let nums_el = if vp.is_compact() {
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .child(num_field("cfg-rps", "Requests / sec", &s.cfg_rps_input, |s| {
+                        &mut s.cfg_rps_input
+                    }))
+                    .child(num_field("cfg-workers", "Workers", &s.cfg_workers_input, |s| {
+                        &mut s.cfg_workers_input
+                    })),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .child(num_field(
+                        "cfg-max-pages",
+                        "Max pages",
+                        &s.cfg_max_pages_input,
+                        |s| &mut s.cfg_max_pages_input,
+                    ))
+                    .child(num_field(
+                        "cfg-max-depth",
+                        "Max depth",
+                        &s.cfg_max_depth_input,
+                        |s| &mut s.cfg_max_depth_input,
+                    )),
+            )
+    } else {
+        row()
+            .w_full()
+            .gap(8.0)
+            .child(num_field("cfg-rps", "Requests / sec", &s.cfg_rps_input, |s| {
+                &mut s.cfg_rps_input
+            }))
+            .child(num_field("cfg-workers", "Workers", &s.cfg_workers_input, |s| {
+                &mut s.cfg_workers_input
+            }))
+            .child(num_field(
+                "cfg-max-pages",
+                "Max pages",
+                &s.cfg_max_pages_input,
+                |s| &mut s.cfg_max_pages_input,
+            ))
+            .child(num_field(
+                "cfg-max-depth",
+                "Max depth",
+                &s.cfg_max_depth_input,
+                |s| &mut s.cfg_max_depth_input,
+            ))
+    };
+
     let card = col()
         .key("config-modal-card")
-        .w(560.0)
-        .padding(20.0)
+        .w(modal_w)
+        .padding(if vp.is_compact() { 14.0 } else { 20.0 })
         .gap(12.0)
-        .radius(radius::MD)
+        .radius(12.0)
         .fill(rgba(p.panel))
         .border(2.0, rgba(p.line))
+        .box_shadow(hard_shadow(4.0, 4.0, ink_shadow_color(s.dark, p)))
         .child(
             row()
                 .w_full()
                 .center_y()
                 .justify_between()
-                .child(
-                    text("Crawl Configuration & Speed")
-                        .font(type_::TITLE)
-                        .color(rgba(p.ink)),
-                )
+                .gap(8.0)
+                .child(section_heading("Crawl Configuration & Speed", p))
                 .child(
                     el().px(8.0)
                         .py(3.0)
                         .radius(999.0)
                         .fill(rgba(p.good_soft))
+                        .border(1.0, rgba(p.good))
                         .child(
                             text("Safe defaults active")
                                 .font(type_::LABEL)
@@ -1868,32 +2159,8 @@ pub fn config_modal(s: &State, p: InkwakePalette) -> El {
                 .w_full()
                 .wrap(),
         )
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .child(preset_card(CrawlPreset::Conservative, "1.5/s · 2w · 250p"))
-                .child(preset_card(CrawlPreset::Balanced, "5/s · 4w · 1.5k"))
-                .child(preset_card(CrawlPreset::Fast, "15/s · 8w · 10k"))
-                .child(preset_card(CrawlPreset::Unlimited, "25/s · 12w · 100k")),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .child(num_field("cfg-rps", "Requests / sec", &s.cfg_rps_input, |s| {
-                    &mut s.cfg_rps_input
-                }))
-                .child(num_field("cfg-workers", "Workers", &s.cfg_workers_input, |s| {
-                    &mut s.cfg_workers_input
-                }))
-                .child(num_field("cfg-max-pages", "Max pages", &s.cfg_max_pages_input, |s| {
-                    &mut s.cfg_max_pages_input
-                }))
-                .child(num_field("cfg-max-depth", "Max depth", &s.cfg_max_depth_input, |s| {
-                    &mut s.cfg_max_depth_input
-                })),
-        )
+        .child(presets_el)
+        .child(nums_el)
         .child(
             row()
                 .w_full()
@@ -1989,7 +2256,7 @@ pub fn config_modal(s: &State, p: InkwakePalette) -> El {
         .child(card)
 }
 
-pub fn connect_modal(s: &State, p: InkwakePalette) -> El {
+pub fn connect_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
     let field = |key: &'static str,
                  lbl: &'static str,
                  placeholder: &'static str,
@@ -2017,14 +2284,16 @@ pub fn connect_modal(s: &State, p: InkwakePalette) -> El {
             )
     };
 
+    let modal_w = (vp.width - 32.0).clamp(320.0, 520.0);
     let card = col()
         .key("connect-modal-card")
-        .w(520.0)
-        .padding(20.0)
+        .w(modal_w)
+        .padding(if vp.is_compact() { 14.0 } else { 20.0 })
         .gap(12.0)
-        .radius(radius::MD)
+        .radius(12.0)
         .fill(rgba(p.panel))
         .border(2.0, rgba(p.line))
+        .box_shadow(hard_shadow(4.0, 4.0, ink_shadow_color(s.dark, p)))
         .child(
             row()
                 .w_full()

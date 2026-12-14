@@ -27,9 +27,9 @@ use crawl_app_api::{
     SortColumn, SoundingReport, StatusFilter, VerifyReport, detect_chrome_binary,
 };
 use rune::tok::type_;
-use rune::{App, AppSpec, Cx, El, TextEdit, Tx, col, el, row, text};
+use rune::{App, AppSpec, Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, text};
 
-use crate::theme::rgba;
+use crate::theme::{ViewportLayout, rgba};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OpticalLens {
@@ -920,14 +920,16 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     dirty
 }
 
-fn view(s: &State, _cx: &mut Cx<State>) -> El {
+fn view(s: &State, cx: &mut Cx<State>) -> El {
     let p = InkwakePalette::for_mode(s.dark);
+    let vp = ViewportLayout::from_size(cx.window_size());
 
-    let status_bar = row()
+    let mut status_bar = row()
         .key("status-bar")
         .w_full()
         .center_y()
         .justify_between()
+        .gap(8.0)
         .px(4.0)
         .child(
             text(
@@ -945,46 +947,83 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             .grow(1.0)
             .shrink()
             .truncate(),
-        )
-        .child(
+        );
+    if vp.width >= 780.0 {
+        status_bar = status_bar.child(
             text("The Sounding Desk · Client: Rune · Core: crawl-app-api")
                 .font(type_::LABEL)
                 .color(rgba(p.muted)),
         );
+    }
 
     let mut workspace = col()
         .key("workspace-body")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .padding(14.0)
-        .gap(12.0)
-        .child(panels::crawl_config_ribbon(s, p));
+        .padding(vp.shell_pad())
+        .gap(vp.gap());
 
     if s.cold_start_mode || s.active_run_id.is_none() {
-        workspace = workspace.child(canvas::cold_start_view(s, p)).child(status_bar);
+        workspace = workspace
+            .child(panels::crawl_config_ribbon(s, p, vp))
+            .child(canvas::cold_start_view(s, p, vp))
+            .child(status_bar);
     } else if s.page_detail_open {
         workspace = workspace
-            .child(page_detail::page_detail_view(s, p))
+            .child(panels::crawl_config_ribbon(s, p, vp))
+            .child(page_detail::page_detail_view(s, p, vp))
+            .child(status_bar);
+    } else if vp.is_stacked() {
+        // Medium (760..1120, e.g. half-screen / 14" HiDPI) & Compact (<760):
+        // Smooth vertical scroll between pinned Top Brand Bar and pinned Bottom Optical Bezel.
+        let scroll_body = col()
+            .key("sounding-desk-body")
+            .w_full()
+            .pr(6.0)
+            .pb(6.0)
+            .gap(vp.gap())
+            .child(panels::crawl_config_ribbon(s, p, vp))
+            .child(panels::executive_scoreboard(s, p, vp))
+            .child(canvas::sounding_workspace_stacked(
+                s,
+                p,
+                vp,
+                panels::verdict_proof_rail(s, p, vp),
+            ));
+        workspace = workspace.child(
+            scroll_body
+                .scroll(ScrollSpec::default())
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0),
+        );
+        if let Some(drawer) = panels::scoped_ledger_drawer(s, p) {
+            workspace = workspace.child(drawer);
+        }
+        workspace = workspace
+            .child(panels::optical_bezel(s, p, vp))
             .child(status_bar);
     } else {
         workspace = workspace
-            .child(panels::executive_scoreboard(s, p))
+            .child(panels::crawl_config_ribbon(s, p, vp))
+            .child(panels::executive_scoreboard(s, p, vp))
             .child(
                 row()
                     .key("sounding-desk-body")
                     .w_full()
                     .grow(1.0)
                     .min_h(0.0)
-                    .gap(14.0)
-                    .child(canvas::sounding_workspace_left(s, p))
-                    .child(panels::verdict_proof_rail(s, p)),
+                    .gap(vp.gap())
+                    .child(canvas::sounding_workspace_left(s, p, vp))
+                    .child(panels::verdict_proof_rail(s, p, vp)),
             );
         if let Some(drawer) = panels::scoped_ledger_drawer(s, p) {
             workspace = workspace.child(drawer);
         }
         workspace = workspace
-            .child(panels::optical_bezel(s, p))
+            .child(panels::optical_bezel(s, p, vp))
             .child(status_bar);
     }
 
@@ -993,15 +1032,15 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .fill(rgba(p.paper))
-        .child(panels::top_brand_bar(s, p))
+        .child(panels::top_brand_bar(s, p, vp))
         .child(workspace);
 
     let mut root = el().key("root").w_full().h_full().child(shell);
     if s.config_modal_open {
-        root = root.child(panels::config_modal(s, p));
+        root = root.child(panels::config_modal(s, p, vp));
     }
     if s.connect_modal_open {
-        root = root.child(panels::connect_modal(s, p));
+        root = root.child(panels::connect_modal(s, p, vp));
     }
     root
 }
@@ -1356,5 +1395,40 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(!rt.state.page_detail_open);
         assert!(rt.find("verdict-strip").is_some());
+    }
+
+    #[test]
+    fn responsive_layout_adapts_cleanly_at_medium_and_compact_widths() {
+        for (w, h) in [(800.0, 900.0), (580.0, 880.0)] {
+            let mut rt = Runtime::new(
+                State::seeded_healthy_skewed(false),
+                view,
+                (w, h),
+                Env {
+                    system_dark: false,
+                    scale: 1.0,
+                },
+            );
+            rt.frame(0.0);
+            assert!(rt.find("top-bar").is_some());
+            assert!(rt.find("crawl-config-ribbon").is_some());
+            assert!(rt.find("verdict-strip").is_some());
+            assert!(rt.find("sounding-canvas-pane").is_some());
+            assert!(rt.find("optical-bezel").is_some());
+        }
+
+        let mut detail_rt = Runtime::new(
+            State::seeded_page_detail(false, true),
+            view,
+            (800.0, 900.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        detail_rt.frame(0.0);
+        assert!(detail_rt.find("page-detail-view").is_some());
+        assert!(detail_rt.find("detail-serp-preview").is_some());
+        assert!(detail_rt.find("detail-tab-inlinks").is_some());
     }
 }
