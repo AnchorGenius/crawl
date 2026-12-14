@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 
 use crawl_app_api::{
-    CloudConnectionState, CrawlPreset, DEPTH_LABELS, InkwakePalette, IssueSeverity,
-    SamplePageSummary, TemplateColumn,
+    CloudConnectionState, CrawlPreset, DEPTH_LABELS, InkwakePalette, IssueSeverity, OpenHint,
+    PaneSlot, SamplePageSummary, TemplateColumn, WorkspaceRoute, short_url_path,
 };
 use rune::shape::{LineCap, Shape, StrokeStyle};
 use rune::tok::{radius, type_};
 use rune::{Cursor, El, ScrollSpec, canvas_with, col, el, row, spacer, text, text_input};
 
+use crate::panels;
 use crate::theme::{
     LayoutTier, TY_BRAND, TY_CARD_TITLE, TY_EYEBROW, TY_LABEL, TY_MONO, TY_MONO_SM, ViewportLayout,
     action_button, brand_emblem_tile, calm_heading, card_col, hard_shadow, hero_card_col,
@@ -313,36 +314,33 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
         .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(content))
 }
 
-/// Primary left-hand Sounding Canvas on Wide/Desktop: switches between Horizon and Template Cutaway.
-pub fn sounding_workspace_left(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
-    if let Some(ref tpl_id) = s.cutaway_template_id
-        && let Some(tpl) = s.sounding.templates.iter().find(|t| &t.id == tpl_id)
-    {
-        return template_cutaway_view(s, tpl, p, vp);
-    }
-    sounding_horizon_view(s, p, vp, None)
+/// Primary left-hand Sounding Canvas on Wide/Desktop.
+pub fn sounding_workspace_left(
+    s: &State,
+    p: InkwakePalette,
+    vp: ViewportLayout,
+    pane: PaneSlot,
+) -> El {
+    sounding_horizon_view(s, p, vp, pane, None)
 }
 
 /// Responsive stacked Sounding workspace for Medium (2-col full-width + horizontal rail)
 /// and Compact (single-column stack), rendered inside a smooth vertical scroll viewport.
-pub fn sounding_workspace_stacked(s: &State, p: InkwakePalette, vp: ViewportLayout, rail: El) -> El {
-    if let Some(ref tpl_id) = s.cutaway_template_id
-        && let Some(tpl) = s.sounding.templates.iter().find(|t| &t.id == tpl_id)
-    {
-        return col()
-            .key("sounding-stacked-cutaway")
-            .w_full()
-            .gap(vp.gap())
-            .child(template_cutaway_view(s, tpl, p, vp))
-            .child(rail);
-    }
-    sounding_horizon_view(s, p, vp, Some(rail))
+pub fn sounding_workspace_stacked(
+    s: &State,
+    p: InkwakePalette,
+    vp: ViewportLayout,
+    pane: PaneSlot,
+    rail: El,
+) -> El {
+    sounding_horizon_view(s, p, vp, pane, Some(rail))
 }
 
 fn sounding_horizon_view(
     s: &State,
     p: InkwakePalette,
     vp: ViewportLayout,
+    pane: PaneSlot,
     stacked_rail: Option<El>,
 ) -> El {
     let report = &s.sounding;
@@ -388,12 +386,13 @@ fn sounding_horizon_view(
         hydration_mode,
         bridges_mode,
         flow_mode,
+        pane,
         p,
         vp,
     );
-    let templates_card = templates_breakdown_card(s, &tpl_colors, demand_mode, p, vp);
-    let outliers_card = outliers_attention_card(s, p, vp);
-    let speed_links_card = speed_and_corridors_card(s, p, vp);
+    let templates_card = templates_breakdown_card(s, &tpl_colors, demand_mode, pane, p, vp);
+    let outliers_card = outliers_attention_card(s, pane, p, vp);
+    let speed_links_card = speed_and_corridors_card(s, pane, p, vp);
 
     let g = vp.gap();
     if let Some(rail) = stacked_rail {
@@ -472,6 +471,7 @@ fn depth_architecture_card(
     hydration_mode: bool,
     bridges_mode: bool,
     flow_mode: bool,
+    pane: PaneSlot,
     p: InkwakePalette,
     vp: ViewportLayout,
 ) -> El {
@@ -619,7 +619,9 @@ fn depth_architecture_card(
                 .fill(rgba(p.sunk))
                 .border(1.0, with_alpha(p.line, 0.35))
                 .hover_fill(rgba(p.sea_soft))
-                .on_press(move |s: &mut State| s.open_template_cutaway(tid.clone()))
+                .on_press(move |s: &mut State| {
+                    s.open_template_in_pane(pane, tid.clone(), OpenHint::Auto);
+                })
                 .child(
                     el().size(8.0, 8.0)
                         .radius(4.0)
@@ -950,7 +952,7 @@ fn stacked_depth_columns_body(
     })
     .w_full()
     .grow(1.0)
-    .min_h(76.0);
+    .min_h(56.0);
 
     // Top row of bold tabular counts cleanly centered above EVERY column
     let mut top_counts = row().w_full().px(12.0);
@@ -1295,7 +1297,7 @@ fn sankey_flow_river_body(
     })
     .w_full()
     .grow(1.0)
-    .min_h(76.0);
+    .min_h(56.0);
 
     let mut axis = row().w_full().px(14.0).justify_between();
     for &b in active_cols {
@@ -1321,6 +1323,7 @@ fn templates_breakdown_card(
     s: &State,
     tpl_colors: &[crawl_app_api::Rgba8],
     demand_mode: bool,
+    pane: PaneSlot,
     p: InkwakePalette,
     vp: ViewportLayout,
 ) -> El {
@@ -1433,7 +1436,9 @@ fn templates_breakdown_card(
                 .gap(3.5)
                 .radius(6.0)
                 .hover_fill(rgba(p.sunk))
-                .on_press(move |s: &mut State| s.open_template_cutaway(tid.clone()))
+                .on_press(move |s: &mut State| {
+                    s.open_template_in_pane(pane, tid.clone(), OpenHint::Auto);
+                })
                 .child(top_line)
                 .child(
                     row()
@@ -1479,7 +1484,12 @@ fn templates_breakdown_card(
 }
 
 /// Bottom-Left Card: Actionable Outliers & Attention Needed (Slowest / Unlinked & Deep / Issues & Thin).
-fn outliers_attention_card(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
+fn outliers_attention_card(
+    s: &State,
+    pane: PaneSlot,
+    p: InkwakePalette,
+    vp: ViewportLayout,
+) -> El {
     let report = &s.sounding;
 
     let tab_btn = |key: &'static str, lbl: String, tab: OutlierTab| {
@@ -1620,7 +1630,7 @@ fn outliers_attention_card(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
                 .center_y()
                 .radius(6.0)
                 .hover_fill(rgba(p.sunk))
-                .on_press(move |s: &mut State| s.open_page_blueprint(pid))
+                .on_press(move |s: &mut State| s.open_page_in_pane(pane, pid, OpenHint::Auto))
                 .child(status_badge(sp.status_code, sp.redirect_hops, p))
                 .child(
                     text(short_path.to_owned())
@@ -1683,7 +1693,12 @@ fn outliers_attention_card(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
 }
 
 /// Bottom-Right Card: Labeled GPU TTFB Histogram + Content Word Depth + Top Internal Link Corridors.
-fn speed_and_corridors_card(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
+fn speed_and_corridors_card(
+    s: &State,
+    pane: PaneSlot,
+    p: InkwakePalette,
+    vp: ViewportLayout,
+) -> El {
     let report = &s.sounding;
     let lat = report.latency_histogram.clone();
     let max_b = lat.buckets.iter().copied().max().unwrap_or(1).max(1) as f32;
@@ -1749,7 +1764,7 @@ fn speed_and_corridors_card(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
         shape
     })
     .w_full()
-    .h(34.0);
+    .h(26.0);
 
     let wb = &report.word_breakdown;
     let w_total = (wb.thin_under_300 + wb.standard_300_1000 + wb.long_over_1000).max(1) as f32;
@@ -1798,7 +1813,9 @@ fn speed_and_corridors_card(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
                 .justify_between()
                 .radius(5.0)
                 .hover_fill(rgba(p.sunk))
-                .on_press(move |s: &mut State| s.open_template_cutaway(tid.clone()))
+                .on_press(move |s: &mut State| {
+                    s.open_template_in_pane(pane, tid.clone(), OpenHint::Auto);
+                })
                 .child(
                     text(format!("{} -> {}", cor.from_template, cor.to_template))
                         .font(TY_MONO_SM)
@@ -1826,7 +1843,7 @@ fn speed_and_corridors_card(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
         .h_full()
         .min_h(0.0)
         .padding(vp.card_pad())
-        .gap(6.0)
+        .gap(4.0)
         .child(
             row()
                 .w_full()
@@ -1926,12 +1943,19 @@ fn speed_and_corridors_card(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
                 .scroll(ScrollSpec::default())
                 .grow(1.0)
                 .shrink()
-                .min_h(0.0),
+                .min_h(26.0),
         )
 }
 
-/// Zoom Level 2: 1-click Template Cutaway (Inbound Corridors + Anomaly Buckets).
-fn template_cutaway_view(s: &State, tpl: &TemplateColumn, p: InkwakePalette, vp: ViewportLayout) -> El {
+/// Level 1 Structural Route: Template Cutaway (Up-level Path + Inbound Corridors + Anomaly Buckets + Sample Pages).
+pub fn template_cutaway_pane(
+    s: &State,
+    tpl: &TemplateColumn,
+    route: &WorkspaceRoute,
+    p: InkwakePalette,
+    vp: ViewportLayout,
+    pane: PaneSlot,
+) -> El {
     let inbound: Vec<_> = s
         .sounding
         .corridors
@@ -1941,15 +1965,14 @@ fn template_cutaway_view(s: &State, tpl: &TemplateColumn, p: InkwakePalette, vp:
 
     let mut inbound_col = col()
         .key("cutaway-inbound")
-        .w(230.0)
-        .h_full()
-        .padding(10.0)
+        .padding(12.0)
         .gap(8.0)
-        .radius(radius::SM)
+        .radius(9.0)
         .fill(rgba(p.sunk))
+        .border(1.0, with_alpha(p.line, if s.dark { 0.22 } else { 0.14 }))
         .child(
             text("INBOUND LINK CORRIDORS")
-                .font(type_::LABEL)
+                .font(TY_EYEBROW)
                 .color(rgba(p.muted)),
         );
 
@@ -1963,33 +1986,45 @@ fn template_cutaway_view(s: &State, tpl: &TemplateColumn, p: InkwakePalette, vp:
         );
     } else {
         for (idx, cor) in inbound.iter().enumerate() {
+            let from_tid = cor.from_template.clone();
             inbound_col = inbound_col.child(
                 col()
                     .key(format!("in-cor-{idx}"))
+                    .role("button")
+                    .label(format!("Inspect source template {}", cor.from_template))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
                     .w_full()
                     .padding(8.0)
                     .gap(2.0)
                     .radius(6.0)
                     .fill(rgba(p.panel))
-                    .border(1.0, rgba(p.line_soft))
+                    .border(1.0, with_alpha(p.line, if s.dark { 0.22 } else { 0.14 }))
+                    .hover_fill(rgba(p.sea_soft))
+                    .on_press(move |s: &mut State| {
+                        s.open_template_in_pane(pane, from_tid.clone(), OpenHint::Auto);
+                    })
                     .child(
                         row()
                             .w_full()
                             .justify_between()
                             .child(
                                 text(cor.from_template.clone())
-                                    .font(type_::LABEL)
-                                    .color(rgba(p.ink)),
+                                    .font(TY_MONO_SM)
+                                    .color(rgba(p.ink))
+                                    .grow(1.0)
+                                    .shrink()
+                                    .truncate(),
                             )
                             .child(
                                 text(format!("{} links", cor.link_count))
-                                    .font(type_::LABEL)
+                                    .font(TY_MONO_SM)
                                     .color(rgba(p.sea)),
                             ),
                     )
                     .child(
                         text(format!("Anchor: \"{}\"", cor.sample_anchor))
-                            .font(type_::LABEL)
+                            .font(TY_MONO_SM)
                             .color(rgba(p.muted))
                             .truncate(),
                     ),
@@ -2001,23 +2036,23 @@ fn template_cutaway_view(s: &State, tpl: &TemplateColumn, p: InkwakePalette, vp:
         .key("cutaway-buckets")
         .grow(1.0)
         .shrink()
-        .h_full()
+        .min_w(0.0)
         .gap(8.0)
         .child(
             text("ANOMALY BUCKETS (click any bucket to open scoped URL rows)")
-                .font(type_::LABEL)
+                .font(TY_EYEBROW)
                 .color(rgba(p.muted)),
         );
 
     if tpl.anomaly_buckets.is_empty() {
         buckets_col = buckets_col.child(
             el().w_full()
-                .padding(14.0)
+                .padding(12.0)
                 .radius(radius::SM)
                 .fill(rgba(p.good_soft))
                 .child(
                     text("All pages in this template passed technical checks.")
-                        .font(type_::BODY)
+                        .font(TY_LABEL)
                         .color(rgba(p.good)),
                 ),
         );
@@ -2053,17 +2088,17 @@ fn template_cutaway_view(s: &State, tpl: &TemplateColumn, p: InkwakePalette, vp:
                             .gap(2.0)
                             .grow(1.0)
                             .shrink()
-                            .child(text(b.label.clone()).font(type_::BODY).color(rgba(p.ink)))
+                            .child(text(b.label.clone()).font(TY_LABEL).color(rgba(p.ink)))
                             .child(
                                 text(format!(
                                     "{} URLs ({:.0}% of {}) · code: {}",
                                     b.count, b.pct_of_template, tpl.label, b.code
                                 ))
-                                .font(type_::LABEL)
+                                .font(TY_MONO_SM)
                                 .color(fg),
                             ),
                     )
-                    .child(text("Open rows ->").font(type_::LABEL).color(rgba(p.ink))),
+                    .child(text("Open rows ->").font(TY_MONO_SM).color(rgba(p.ink))),
             );
         }
     }
@@ -2085,7 +2120,7 @@ fn template_cutaway_view(s: &State, tpl: &TemplateColumn, p: InkwakePalette, vp:
             .justify_between()
             .radius(radius::SM)
             .fill(rgba(p.sunk))
-            .border(1.0, rgba(p.line_soft))
+            .border(1.0, with_alpha(p.line, if s.dark { 0.22 } else { 0.14 }))
             .on_press(move |s: &mut State| {
                 s.open_scoped_ledger(Some(tid_all.clone()), None);
             })
@@ -2094,72 +2129,226 @@ fn template_cutaway_view(s: &State, tpl: &TemplateColumn, p: InkwakePalette, vp:
                     "All {} URLs in {} ({healthy_count} clean)",
                     tpl.total_pages, tpl.label
                 ))
-                .font(type_::LABEL)
+                .font(TY_LABEL)
                 .color(rgba(p.ink)),
             )
-            .child(text("Open rows ->").font(type_::LABEL).color(rgba(p.sea))),
+            .child(text("Open rows ->").font(TY_MONO_SM).color(rgba(p.sea))),
     );
 
+    // Representative Pages in Template: direct drill-down from Level 1 (Template) -> Level 2 (Page Detail)
+    if !tpl.sample_pages.is_empty() {
+        let mut samples_list = col()
+            .key("cutaway-sample-pages")
+            .w_full()
+            .pt(4.0)
+            .gap(4.0)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .child(
+                        text("REPRESENTATIVE PAGES (click to open Page Detail)")
+                            .font(TY_EYEBROW)
+                            .color(rgba(p.muted)),
+                    )
+                    .child(
+                        text(format!("{} samples", tpl.sample_pages.len()))
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.muted)),
+                    ),
+            );
+        for (idx, sp) in tpl.sample_pages.iter().take(8).enumerate() {
+            let pid = sp.page_id;
+            let short = short_url_path(&sp.url);
+            samples_list = samples_list.child(
+                row()
+                    .key(format!("tpl-sample-{idx}"))
+                    .role("button")
+                    .label(format!("Inspect page {short}"))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .px(9.0)
+                    .py(6.5)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(rgba(p.sunk))
+                    .border(1.0, with_alpha(p.line, if s.dark { 0.20 } else { 0.12 }))
+                    .hover_fill(rgba(p.sea_soft))
+                    .on_press(move |s: &mut State| s.open_page_in_pane(pane, pid, OpenHint::Auto))
+                    .child(status_badge(sp.status_code, sp.redirect_hops, p))
+                    .child(
+                        text(short)
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.ink))
+                            .grow(1.0)
+                            .shrink()
+                            .truncate(),
+                    )
+                    .child(
+                        text(format!(
+                            "{} · D{} · {}ms · {}w",
+                            sp.role_tag, sp.depth, sp.response_time_ms, sp.word_count
+                        ))
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.muted)),
+                    ),
+            );
+        }
+        buckets_col = buckets_col.child(samples_list);
+    }
+
     let weir_pat = tpl.weir_pattern.clone();
-    let cutaway_body = if vp.is_compact() {
-        col()
-            .w_full()
-            .gap(10.0)
-            .child(inbound_col.w_full())
-            .child(buckets_col)
-    } else {
-        row()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .gap(10.0)
-            .child(inbound_col)
-            .child(buckets_col)
-    };
-    let mut pane = card_col("template-cutaway-pane", s.dark, p)
+    let first_sample_pid = tpl.sample_pages.first().map(|sp| sp.page_id);
+    let mut right_actions = row().gap(6.0).center_y();
+    if !s.workspace.is_split()
+        && let Some(spid) = first_sample_pid
+        && vp.width >= 820.0
+    {
+        right_actions = right_actions.child(
+            action_button("cutaway-open-split", "|| Master-Detail", false, p)
+                .h(26.0)
+                .px(9.0)
+                .on_press(move |s: &mut State| s.open_page_in_pane(pane, spid, OpenHint::InSplit)),
+        );
+    }
+    right_actions = right_actions.child(
+        action_button("cutaway-weir", "Exclude (Weir)", false, p)
+            .h(26.0)
+            .px(9.0)
+            .on_press(move |s: &mut State| s.drop_weir(weir_pat.clone())),
+    );
+
+    let path_bar = panels::structural_path_bar(route, None, pane, p, vp, right_actions);
+
+    let summary_hero = hero_card_col("cutaway-summary-hero", s.dark, p)
+        .w_full()
         .padding(vp.card_pad())
-        .gap(10.0)
+        .gap(4.0)
         .child(
             row()
                 .w_full()
                 .center_y()
                 .justify_between()
                 .gap(8.0)
+                .child(section_heading(format!("Template: {}", tpl.label), p))
                 .child(
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .child(
-                            action_button("cutaway-back", "< Horizon", false, p)
-                                .h(26.0)
-                                .on_press(|s: &mut State| s.cutaway_template_id = None),
-                        )
-                        .child(
-                            text(format!(
-                                "Template Cutaway: {} ({} URLs · avg D{:.1} · {} ms)",
-                                tpl.label, tpl.total_pages, tpl.avg_depth, tpl.avg_response_ms
-                            ))
-                            .font(TY_CARD_TITLE)
-                            .color(rgba(p.ink))
-                            .grow(1.0)
-                            .shrink()
-                            .truncate(),
-                        ),
-                )
-                .child(
-                    action_button("cutaway-weir", "Exclude (Weir)", false, p)
-                        .h(26.0)
-                        .on_press(move |s: &mut State| s.drop_weir(weir_pat.clone())),
+                    text(format!(
+                        "{} URLs ({:.0}% of site)",
+                        tpl.total_pages,
+                        tpl.share_of_site * 100.0
+                    ))
+                    .font(TY_MONO_SM)
+                    .color(rgba(p.sea)),
                 ),
         )
-        .child(cutaway_body);
-    if vp.is_side_by_side() {
-        pane = pane.grow(1.0).shrink().h_full().min_h(0.0);
+        .child(
+            text(format!(
+                "avg D{:.1} click depth · {}ms avg TTFB · {}w avg words · {} critical · {} warnings · {} unlinked",
+                tpl.avg_depth,
+                tpl.avg_response_ms,
+                tpl.avg_word_count,
+                tpl.critical_pages,
+                tpl.warning_pages,
+                tpl.unlinked_pages
+            ))
+            .font(TY_MONO_SM)
+            .color(rgba(p.muted))
+            .w_full()
+            .wrap(),
+        );
+
+    let cutaway_body = if vp.is_stacked() {
+        col()
+            .w_full()
+            .gap(10.0)
+            .child(buckets_col)
+            .child(inbound_col.w_full())
     } else {
-        pane = pane.w_full().min_h(340.0);
+        row()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(12.0)
+            .child(inbound_col.w(248.0).h_full())
+            .child(
+                buckets_col
+                    .scroll(ScrollSpec::default())
+                    .grow(1.0)
+                    .shrink()
+                    .h_full()
+                    .min_h(0.0),
+            )
+    };
+
+    let detail_card = card_col("template-cutaway-pane", s.dark, p)
+        .w_full()
+        .padding(vp.card_pad())
+        .gap(10.0)
+        .child(cutaway_body);
+
+    if vp.is_stacked() {
+        col()
+            .key("template-cutaway-scroll")
+            .w_full()
+            .pr(6.0)
+            .pb(6.0)
+            .gap(vp.gap())
+            .child(path_bar)
+            .child(summary_hero)
+            .child(detail_card)
+            .scroll(ScrollSpec::default())
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+    } else {
+        col()
+            .key("template-cutaway-shell")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(vp.gap())
+            .child(path_bar)
+            .child(summary_hero)
+            .child(detail_card.grow(1.0).shrink().min_h(0.0))
     }
-    pane
+}
+
+/// Fallback view when a structural template route is missing from the active crawl run.
+pub fn template_missing_pane(
+    label: &str,
+    route: &WorkspaceRoute,
+    dark: bool,
+    p: InkwakePalette,
+    vp: ViewportLayout,
+    pane: PaneSlot,
+) -> El {
+    let path_bar = panels::structural_path_bar(route, None, pane, p, vp, el().size(1.0, 1.0));
+    col()
+        .key("template-missing-shell")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(vp.gap())
+        .child(path_bar)
+        .child(
+            card_col("template-cutaway-pane", dark, p)
+                .w_full()
+                .grow(1.0)
+                .padding(24.0)
+                .center()
+                .gap(10.0)
+                .child(
+                    text(format!("No pages matched '{label}' in this crawl run."))
+                        .font(TY_CARD_TITLE)
+                        .color(rgba(p.ink)),
+                )
+                .child(
+                    action_button("missing-go-up", "^ Up to Overview", true, p)
+                        .on_press(move |s: &mut State| s.go_up_in_pane(pane)),
+                ),
+        )
 }

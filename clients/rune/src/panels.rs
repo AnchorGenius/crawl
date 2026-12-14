@@ -1,8 +1,9 @@
 use std::borrow::Cow;
 
 use crawl_app_api::{
-    CloudConnectionState, CrawlPreset, InkwakePalette, IssueSeverity, PageRow, Rgba8, RootCause,
-    SortColumn, VerdictTone,
+    CloudConnectionState, CrawlPreset, InkwakePalette, IssueSeverity, OpenHint,
+    PageComparisonDelta, PageRow, PaneSlot, Rgba8, RootCause, SortColumn, VerdictTone,
+    WorkspaceRoute, short_url_path,
 };
 use rune::tok::{radius, type_};
 use rune::{
@@ -239,6 +240,576 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
     }
 }
 
+/// Quiet Tier-3 Workspace Tab Bar directly under the Navy Brand Header.
+/// Supports pinned Overview + closable Template/Page tabs + Split View controls.
+pub fn workspace_tab_bar(
+    s: &State,
+    p: InkwakePalette,
+    vp: ViewportLayout,
+    compact_config_chip: bool,
+) -> El {
+    let bar_bg = with_alpha(p.sunk, if s.dark { 0.86 } else { 0.90 });
+    let bar_border = with_alpha(p.line, if s.dark { 0.24 } else { 0.14 });
+    let split_active = s.workspace.is_split() && vp.width >= 1040.0;
+
+    let mut tab_strip = row()
+        .key("ws-tab-strip")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(4.0)
+        .center_y();
+
+    let max_tabs_visible = if vp.width < 680.0 {
+        3
+    } else if vp.width < 1040.0 {
+        5
+    } else {
+        8
+    };
+
+    for tab in s.workspace.tabs.iter().take(max_tabs_visible) {
+        let tid = tab.id;
+        let in_primary = s.workspace.primary_tab_id == tid;
+        let in_secondary = s.workspace.secondary_tab_id == Some(tid);
+        let is_focused = (s.workspace.focused_pane == PaneSlot::Primary && in_primary)
+            || (s.workspace.focused_pane == PaneSlot::Secondary && in_secondary);
+        let is_visible = in_primary || (split_active && in_secondary);
+
+        let dot_rgb = match &tab.route {
+            WorkspaceRoute::Overview => p.sea,
+            WorkspaceRoute::Template { .. } => p.gold,
+            WorkspaceRoute::Page { status_code, .. } => {
+                if *status_code >= 400 {
+                    p.coral
+                } else if *status_code >= 300 {
+                    p.warn
+                } else {
+                    p.good
+                }
+            }
+            WorkspaceRoute::Ledger { .. } => p.ink2,
+        };
+
+        let mut tab_el = row()
+            .key(format!("ws-tab-{tid}"))
+            .h(24.0)
+            .px(7.0)
+            .gap(5.0)
+            .center_y()
+            .radius(6.0)
+            .fill(if is_focused {
+                rgba(p.paper)
+            } else if is_visible {
+                rgba(p.panel)
+            } else {
+                Color::TRANSPARENT
+            })
+            .border(
+                1.0,
+                if is_focused {
+                    with_alpha(p.sea, if s.dark { 0.65 } else { 0.50 })
+                } else if is_visible {
+                    with_alpha(p.line, if s.dark { 0.28 } else { 0.18 })
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
+            .hover_fill(rgba(p.panel));
+
+        if split_active && (in_primary || in_secondary) {
+            let slot_tag = if in_primary && in_secondary {
+                "L/R"
+            } else if in_primary {
+                "L"
+            } else {
+                "R"
+            };
+            tab_el = tab_el.child(
+                el().px(4.0)
+                    .py(0.5)
+                    .radius(3.0)
+                    .fill(if is_focused {
+                        rgba(p.sea_soft)
+                    } else {
+                        rgba(p.sunk)
+                    })
+                    .child(
+                        text(slot_tag)
+                            .font(TY_EYEBROW)
+                            .color(if is_focused {
+                                rgba(p.sea)
+                            } else {
+                                rgba(p.muted)
+                            }),
+                    ),
+            );
+        }
+
+        let title_str = tab.route.tab_title();
+        let max_w = if tab.pinned {
+            90.0
+        } else if vp.width < 900.0 {
+            125.0
+        } else {
+            175.0
+        };
+        let label_btn = row()
+            .key(format!("ws-tab-select-{tid}"))
+            .role("button")
+            .label(format!("Switch to tab {title_str}"))
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .gap(5.0)
+            .center_y()
+            .on_press(move |s: &mut State| s.select_tab(tid))
+            .child(el().size(6.0, 6.0).radius(3.0).fill(rgba(dot_rgb)))
+            .child(
+                text(title_str)
+                    .font(if is_focused { TY_LABEL } else { TY_MONO_SM })
+                    .color(if is_focused {
+                        rgba(p.ink)
+                    } else if is_visible {
+                        rgba(p.ink2)
+                    } else {
+                        rgba(p.muted)
+                    })
+                    .max_w(max_w)
+                    .truncate(),
+            );
+
+        tab_el = tab_el.child(label_btn);
+
+        if !tab.pinned {
+            tab_el = tab_el.child(
+                el().key(format!("ws-tab-close-{tid}"))
+                    .role("button")
+                    .label("Close tab")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(3.5)
+                    .py(0.5)
+                    .radius(4.0)
+                    .hover_fill(rgba(p.coral_soft))
+                    .on_press(move |s: &mut State| s.close_tab(tid))
+                    .child(text("x").font(TY_MONO_SM).color(rgba(p.muted))),
+            );
+        }
+
+        tab_strip = tab_strip.child(tab_el);
+    }
+
+    if s.workspace.tabs.len() > max_tabs_visible {
+        tab_strip = tab_strip.child(
+            text(format!("+{}", s.workspace.tabs.len() - max_tabs_visible))
+                .font(TY_MONO_SM)
+                .color(rgba(p.muted)),
+        );
+    }
+
+    let mut right = row().gap(6.0).center_y();
+
+    if compact_config_chip {
+        let mode_short = match s.crawl_config.matching_preset() {
+            Some(CrawlPreset::Conservative) => "SAFE",
+            Some(CrawlPreset::Balanced) => "BALANCED",
+            Some(CrawlPreset::Fast) => "FAST",
+            Some(CrawlPreset::Unlimited) => "UNLIM",
+            None => "CUSTOM",
+        };
+        let chip_txt = format!(
+            "{mode_short} · {:.1}/s · {}p",
+            s.crawl_config.requests_per_second, s.crawl_config.max_pages
+        );
+        right = right.child(
+            el().key("compact-config-pill")
+                .role("button")
+                .label("Configure crawl profile")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .h(22.0)
+                .px(8.0)
+                .center()
+                .radius(5.0)
+                .fill(rgba(p.panel))
+                .border(1.0, with_alpha(p.line, if s.dark { 0.24 } else { 0.14 }))
+                .hover_fill(rgba(p.sea_soft))
+                .on_press(|s: &mut State| s.open_config_modal())
+                .child(text(chip_txt).font(TY_MONO_SM).color(rgba(p.muted))),
+        );
+    }
+
+    if vp.width >= 1040.0 {
+        if split_active {
+            right = right
+                .child(
+                    action_button("ws-split-swap", "Swap", false, p)
+                        .h(22.0)
+                        .px(8.0)
+                        .on_press(|s: &mut State| s.workspace.swap_panes()),
+                )
+                .child(
+                    pill("ws-split-toggle", "Split ON", true, p.sea, p.sea_soft, p)
+                        .h(22.0)
+                        .px(8.0)
+                        .on_press(|s: &mut State| s.toggle_split()),
+                );
+        } else {
+            right = right.child(
+                action_button("ws-split-toggle", "|| Split", false, p)
+                    .h(22.0)
+                    .px(8.0)
+                    .on_press(|s: &mut State| s.toggle_split()),
+            );
+        }
+    }
+
+    row()
+        .key("workspace-tab-bar")
+        .w_full()
+        .h(32.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .justify_between()
+        .fill(bar_bg)
+        .border_sides([0.0, 0.0, 1.0, 0.0], bar_border)
+        .child(tab_strip)
+        .child(right)
+}
+
+/// Shared Structural Up-Level Path Bar for Level 1 (Template) and Level 2 (Page) views.
+/// Deterministically climbs `Page -> Template -> Overview` instead of chronological browser history.
+pub fn structural_path_bar(
+    route: &WorkspaceRoute,
+    via_url: Option<&str>,
+    pane: PaneSlot,
+    p: InkwakePalette,
+    vp: ViewportLayout,
+    right_actions: El,
+) -> El {
+    let mut left = row()
+        .gap(6.0)
+        .center_y()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0);
+
+    if route.parent().is_some() {
+        left = left.child(
+            action_button("pane-up-btn", "^ Up", false, p)
+                .h(26.0)
+                .px(9.0)
+                .on_press(move |s: &mut State| s.go_up_in_pane(pane)),
+        );
+    }
+
+    let crumbs = route.structural_path();
+    for (idx, crumb) in crumbs.into_iter().enumerate() {
+        if idx > 0 {
+            left = left.child(text("/").font(TY_MONO_SM).color(rgba(p.muted)));
+        }
+        if crumb.is_current {
+            if !vp.is_compact() || idx == 0 {
+                left = left.child(
+                    text(crumb.label)
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.ink))
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                );
+            }
+        } else {
+            let target = crumb.target;
+            let lbl = crumb.label;
+            left = left.child(
+                el().key(format!("crumb-{idx}"))
+                    .role("button")
+                    .label(format!("Go to {lbl}"))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(7.0)
+                    .py(3.0)
+                    .radius(5.0)
+                    .fill(rgba(p.sunk))
+                    .hover_fill(rgba(p.sea_soft))
+                    .on_press(move |s: &mut State| s.navigate_crumb_in_pane(pane, target.clone()))
+                    .child(text(lbl).font(TY_MONO_SM).color(rgba(p.sea)).truncate()),
+            );
+        }
+    }
+
+    if let Some(via) = via_url
+        && vp.width >= 640.0
+    {
+        let via_owned = via.to_owned();
+        let via_short = short_url_path(via);
+        left = left.child(
+            el().key("pane-via-jump")
+                .role("button")
+                .label(format!("Return to {via_short}"))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(6.5)
+                .py(2.5)
+                .radius(5.0)
+                .fill(with_alpha(p.gold, 0.14))
+                .border(1.0, with_alpha(p.gold, 0.40))
+                .hover_fill(rgba(p.gold_soft))
+                .on_press(move |s: &mut State| {
+                    s.open_page_by_url_in_pane(pane, &via_owned, OpenHint::ReplacePane);
+                })
+                .child(
+                    text(format!("via {via_short}"))
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.ink2))
+                        .max_w(140.0)
+                        .truncate(),
+                ),
+        );
+    }
+
+    row()
+        .key("structural-path-bar")
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(8.0)
+        .child(left)
+        .child(right_actions)
+}
+
+/// Slim Split Pane Focus Bar shown only inside Split View frames.
+pub fn split_pane_header(
+    slot_lbl: &'static str,
+    route_title: &str,
+    is_focused: bool,
+    pane: PaneSlot,
+    dark: bool,
+    p: InkwakePalette,
+) -> El {
+    let mut bar = row()
+        .key("split-pane-head")
+        .w_full()
+        .h(22.0)
+        .px(6.0)
+        .gap(6.0)
+        .center_y()
+        .justify_between()
+        .radius(6.0)
+        .fill(if is_focused {
+            rgba(p.sea_soft)
+        } else {
+            with_alpha(p.panel, if dark { 0.60 } else { 0.75 })
+        })
+        .child(
+            row()
+                .key("split-pane-focus")
+                .role("button")
+                .label(format!("Focus {slot_lbl}"))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .on_press(move |s: &mut State| s.workspace.focus_pane(pane))
+                .child(
+                    el().size(6.0, 6.0).radius(3.0).fill(if is_focused {
+                        rgba(p.sea)
+                    } else {
+                        rgba(p.muted)
+                    }),
+                )
+                .child(
+                    text(slot_lbl)
+                        .font(TY_EYEBROW)
+                        .color(if is_focused {
+                            rgba(p.sea)
+                        } else {
+                            rgba(p.muted)
+                        }),
+                )
+                .child(
+                    text(route_title.to_owned())
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.ink))
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                ),
+        );
+
+    if pane == PaneSlot::Secondary {
+        bar = bar.child(
+            el().key("split-pane-close")
+                .role("button")
+                .label("Close split pane")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(5.0)
+                .py(1.0)
+                .radius(4.0)
+                .hover_fill(rgba(p.coral_soft))
+                .on_press(|s: &mut State| s.workspace.close_split())
+                .child(text("x").font(TY_MONO_SM).color(rgba(p.muted))),
+        );
+    }
+
+    bar
+}
+
+/// Compact signed delta bar rendered above Split View whenever two Pages are open side-by-side.
+pub fn page_comparison_delta_bar(
+    delta: &PageComparisonDelta,
+    dark: bool,
+    p: InkwakePalette,
+    vp: ViewportLayout,
+) -> El {
+    let chip = |lbl: &'static str, val: String, tone: Rgba8, bg: Rgba8| {
+        row()
+            .gap(4.0)
+            .center_y()
+            .px(7.0)
+            .py(2.5)
+            .radius(5.0)
+            .fill(rgba(bg))
+            .child(text(lbl).font(TY_EYEBROW).color(rgba(p.muted)))
+            .child(text(val).font(TY_MONO_SM).color(rgba(tone)))
+    };
+
+    let (ttfb_tone, ttfb_bg) = if delta.ttfb_diff_ms < 0 {
+        (p.good, p.good_soft)
+    } else if delta.ttfb_diff_ms > 0 {
+        (p.coral, p.coral_soft)
+    } else {
+        (p.muted, p.sunk)
+    };
+    let (word_tone, word_bg) = if delta.word_diff > 0 {
+        (p.good, p.good_soft)
+    } else if delta.word_diff < 0 {
+        (p.warn, p.warn_soft)
+    } else {
+        (p.muted, p.sunk)
+    };
+    let (depth_tone, depth_bg) = if delta.depth_diff < 0 {
+        (p.good, p.good_soft)
+    } else if delta.depth_diff > 0 {
+        (p.warn, p.warn_soft)
+    } else {
+        (p.muted, p.sunk)
+    };
+    let (in_tone, in_bg) = if delta.inlinks_diff > 0 {
+        (p.good, p.good_soft)
+    } else if delta.inlinks_diff < 0 {
+        (p.warn, p.warn_soft)
+    } else {
+        (p.muted, p.sunk)
+    };
+    let (iss_tone, iss_bg) = if delta.issues_diff < 0 {
+        (p.good, p.good_soft)
+    } else if delta.issues_diff > 0 {
+        (p.coral, p.coral_soft)
+    } else {
+        (p.muted, p.sunk)
+    };
+
+    let mut chips = row()
+        .gap(6.0)
+        .center_y()
+        .child(chip(
+            "TTFB",
+            format!("{:+}ms", delta.ttfb_diff_ms),
+            ttfb_tone,
+            ttfb_bg,
+        ))
+        .child(chip(
+            "WORDS",
+            format!("{:+}w", delta.word_diff),
+            word_tone,
+            word_bg,
+        ))
+        .child(chip(
+            "DEPTH",
+            format!("{:+}", delta.depth_diff),
+            depth_tone,
+            depth_bg,
+        ))
+        .child(chip(
+            "INLINKS",
+            format!("{:+}", delta.inlinks_diff),
+            in_tone,
+            in_bg,
+        ))
+        .child(chip(
+            "ISSUES",
+            format!("{:+}", delta.issues_diff),
+            iss_tone,
+            iss_bg,
+        ));
+
+    if delta.left_gsc_clicks.is_some() || delta.right_gsc_clicks.is_some() {
+        let diff = delta.right_gsc_clicks.unwrap_or(0) as i64
+            - delta.left_gsc_clicks.unwrap_or(0) as i64;
+        let (gt, gb) = if diff > 0 {
+            (p.good, p.good_soft)
+        } else if diff < 0 {
+            (p.warn, p.warn_soft)
+        } else {
+            (p.muted, p.sunk)
+        };
+        chips = chips.child(chip("GSC", format!("{diff:+} clk"), gt, gb));
+    }
+
+    let left_short = short_url_path(&delta.left_url);
+    let right_short = short_url_path(&delta.right_url);
+
+    let mut bar = row()
+        .key("page-comparison-delta")
+        .w_full()
+        .px(11.0)
+        .py(6.0)
+        .gap(10.0)
+        .center_y()
+        .justify_between()
+        .radius(9.0)
+        .fill(rgba(p.panel))
+        .border(1.2, with_alpha(p.sea, if dark { 0.50 } else { 0.42 }))
+        .child(
+            row()
+                .gap(7.0)
+                .center_y()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .child(glint_dot(p))
+                .child(text("COMPARE (R vs L)").font(TY_EYEBROW).color(rgba(p.sea)))
+                .child(if vp.width >= 1220.0 {
+                    text(format!("{left_short}  vs  {right_short}"))
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.ink2))
+                        .grow(1.0)
+                        .shrink()
+                        .truncate()
+                } else {
+                    el().size(1.0, 1.0)
+                }),
+        )
+        .child(chips);
+
+    if vp.width >= 1140.0 {
+        bar = bar.child(
+            action_button("delta-swap-btn", "Swap L/R", false, p)
+                .h(22.0)
+                .px(8.0)
+                .on_press(|s: &mut State| s.workspace.swap_panes()),
+        );
+    }
+    bar
+}
+
 /// Prominent, welcoming Safe-Default Crawl Configuration Ribbon with tactile Inkwake speed pills.
 pub fn crawl_config_ribbon(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
     let active_preset = s.crawl_config.matching_preset();
@@ -436,9 +1007,9 @@ pub fn executive_scoreboard(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
         .grow(if vp.is_side_by_side() { 1.85 } else { 1.0 })
         .shrink()
         .min_w(0.0)
-        .px(15.0)
-        .py(11.0)
-        .gap(13.0)
+        .px(14.0)
+        .py(8.0)
+        .gap(12.0)
         .center_y()
         .shape_with(move |size, _| screentone_shape(size, tone_dot, 8.0, 1.0))
         .child(health_ring_gauge(v.health_score, v.tone, s.dark, p))
@@ -500,9 +1071,9 @@ pub fn executive_scoreboard(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .px(14.0)
-        .py(10.0)
-        .gap(3.0)
+        .px(13.0)
+        .py(8.0)
+        .gap(2.0)
         .justify_center()
         .child(
             row()
@@ -545,9 +1116,9 @@ pub fn executive_scoreboard(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .px(14.0)
-        .py(10.0)
-        .gap(3.0)
+        .px(13.0)
+        .py(8.0)
+        .gap(2.0)
         .justify_center()
         .child(
             row()
@@ -590,9 +1161,9 @@ pub fn executive_scoreboard(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .px(14.0)
-        .py(10.0)
-        .gap(3.0)
+        .px(13.0)
+        .py(8.0)
+        .gap(2.0)
         .justify_center()
         .child(
             row()
@@ -646,9 +1217,9 @@ pub fn executive_scoreboard(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .px(14.0)
-        .py(10.0)
-        .gap(3.0)
+        .px(13.0)
+        .py(8.0)
+        .gap(2.0)
         .justify_center()
         .child(
             row()
@@ -699,7 +1270,7 @@ pub fn executive_scoreboard(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
         sheet.child(
             row()
                 .w_full()
-                .min_h(86.0)
+                .min_h(76.0)
                 .center_y()
                 .child(verdict_zone)
                 .child(v_sep())
@@ -752,7 +1323,7 @@ pub fn executive_scoreboard(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
 }
 
 /// Diagnostic Rail: calm supporting container on Healthy sites; urgency spotlight when Critical/Warning exists.
-pub fn verdict_proof_rail(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
+pub fn verdict_proof_rail(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: PaneSlot) -> El {
     let cause_count = s.sounding.root_causes.len();
     let count_lbl = if cause_count == 1 {
         "1 cause".to_owned()
@@ -808,7 +1379,7 @@ pub fn verdict_proof_rail(s: &State, p: InkwakePalette, vp: ViewportLayout) -> E
         .padding(vp.card_pad())
         .gap(10.0)
         .child(header)
-        .child(causes_and_xray_body(s, p, vp));
+        .child(causes_and_xray_body(s, p, vp, pane));
 
     if vp.is_side_by_side() {
         card = card.w(vp.rail_width()).h_full().min_h(0.0);
@@ -818,7 +1389,7 @@ pub fn verdict_proof_rail(s: &State, p: InkwakePalette, vp: ViewportLayout) -> E
     card
 }
 
-fn causes_and_xray_body(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
+fn causes_and_xray_body(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: PaneSlot) -> El {
     let causes = &s.sounding.root_causes;
     let selected = s
         .selected_cause_id
@@ -976,9 +1547,9 @@ fn causes_and_xray_body(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El 
             .child(stack_col);
 
         if let Some(cause) = selected {
-            content = content.child(proof_bench_for_cause(s, cause, p));
+            content = content.child(proof_bench_for_cause(s, cause, pane, p));
         }
-        if let Some(quick) = quick_jump_highlights(s, p) {
+        if let Some(quick) = quick_jump_highlights(s, pane, p) {
             content = content.child(quick);
         }
 
@@ -1010,11 +1581,11 @@ fn causes_and_xray_body(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El 
             .gap(10.0)
             .child(stack_col);
         if let Some(cause) = selected {
-            left_col = left_col.child(proof_bench_for_cause(s, cause, p));
+            left_col = left_col.child(proof_bench_for_cause(s, cause, pane, p));
         }
 
         let mut right_col = col().grow(1.0).shrink().min_w(0.0).gap(10.0);
-        if let Some(quick) = quick_jump_highlights(s, p) {
+        if let Some(quick) = quick_jump_highlights(s, pane, p) {
             right_col = right_col.child(quick);
         }
         if let Some(cause) = selected {
@@ -1037,9 +1608,9 @@ fn causes_and_xray_body(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El 
         .gap(10.0)
         .child(stack_col);
     if let Some(cause) = selected {
-        stack = stack.child(proof_bench_for_cause(s, cause, p));
+        stack = stack.child(proof_bench_for_cause(s, cause, pane, p));
     }
-    if let Some(quick) = quick_jump_highlights(s, p) {
+    if let Some(quick) = quick_jump_highlights(s, pane, p) {
         stack = stack.child(quick);
     }
     if let Some(cause) = selected {
@@ -1129,7 +1700,12 @@ fn pinned_action_dock(s: &State, cause: &RootCause, p: InkwakePalette) -> El {
         )
 }
 
-fn proof_bench_for_cause(s: &State, cause: &RootCause, p: InkwakePalette) -> El {
+fn proof_bench_for_cause(
+    s: &State,
+    cause: &RootCause,
+    pane: PaneSlot,
+    p: InkwakePalette,
+) -> El {
     let is_sitewide = cause.template_id == "Sitewide";
     let tpl = if is_sitewide {
         None
@@ -1296,7 +1872,9 @@ fn proof_bench_for_cause(s: &State, cause: &RootCause, p: InkwakePalette) -> El 
                         .w_full()
                         .gap(6.0)
                         .center_y()
-                        .on_press(move |s: &mut State| s.open_page_blueprint(sample_id))
+                        .on_press(move |s: &mut State| {
+                            s.open_page_in_pane(pane, sample_id, OpenHint::Auto);
+                        })
                         .child(status_badge(sample.status_code, sample.redirect_hops, p))
                         .child(
                             text(sample.url.clone())
@@ -1393,7 +1971,7 @@ fn proof_bench_for_cause(s: &State, cause: &RootCause, p: InkwakePalette) -> El 
 
 /// Compact 3-slot Quick Jump card in the right rail (Deepest / Slowest / Origin) so tall monitors
 /// never show a sterile white void and every key page is 1-click into the full Page Detail View.
-fn quick_jump_highlights(s: &State, p: InkwakePalette) -> Option<El> {
+fn quick_jump_highlights(s: &State, pane: PaneSlot, p: InkwakePalette) -> Option<El> {
     let mut picks: Vec<(&'static str, i64, String, String, Rgba8, Rgba8)> = Vec::new();
     let mut seen = Vec::new();
 
@@ -1471,7 +2049,7 @@ fn quick_jump_highlights(s: &State, p: InkwakePalette) -> Option<El> {
                 .fill(rgba(p.panel))
                 .border(1.0, with_alpha(p.line, 0.14))
                 .hover_fill(rgba(p.sea_soft))
-                .on_press(move |s: &mut State| s.open_page_detail(pid))
+                .on_press(move |s: &mut State| s.open_page_in_pane(pane, pid, OpenHint::Auto))
                 .child(
                     el().px(5.5)
                         .py(1.5)
@@ -1827,7 +2405,10 @@ fn ledger_row(item: &PageRow, selected: bool, connected: bool, p: InkwakePalette
             },
         )
         .hover_fill(rgba(p.sea_soft))
-        .on_press(move |s: &mut State| s.open_page_blueprint(id))
+        .on_press(move |s: &mut State| {
+            let target_pane = s.workspace.focused_pane;
+            s.open_page_in_pane(target_pane, id, OpenHint::Auto);
+        })
         .child(el().w(64.0).child(status_badge(item.status_code, item.redirect_hops, p)))
         .child(
             text(item.url.clone())

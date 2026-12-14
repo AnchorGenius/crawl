@@ -1,4 +1,5 @@
 pub mod theme;
+pub mod workspace;
 
 use std::env;
 use std::fs::{self, File};
@@ -31,6 +32,10 @@ pub use crawl_sync::{
     SyncError, SyncTransport, UrlCloudOverlay, encode_gzip_base64,
 };
 pub use theme::{InkwakePalette, Rgba8};
+pub use workspace::{
+    MAX_WORKSPACE_TABS, OpenBehavior, OpenHint, PageComparisonDelta, PageSection, PaneSlot,
+    StructuralCrumb, WorkspaceRoute, WorkspaceState, WorkspaceTab, short_url_path,
+};
 
 const SYNC_BATCH_MAX_PAGES: usize = 50;
 const APP_DATA_DIR_NAME: &str = "anchorgenius-crawl";

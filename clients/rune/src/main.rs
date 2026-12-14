@@ -17,19 +17,28 @@ mod page_detail;
 mod panels;
 mod theme;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
 use crawl_app_api::{
     AppEvent, AppHandle, BridgeSimulation, CloudSyncConfig, Command, CrawlConfig, CrawlPreset,
-    InkwakePalette, PageInspectorData, PageQuery, PageSlice, PathHop, RunRecord, RunSilhouette,
-    SortColumn, SoundingReport, StatusFilter, VerifyReport, detect_chrome_binary,
+    InkwakePalette, OpenHint, PageComparisonDelta, PageInspectorData, PageQuery, PageSection,
+    PageSlice, PaneSlot, PathHop, RunRecord, RunSilhouette, SortColumn, SoundingReport,
+    StatusFilter, VerifyReport, WorkspaceRoute, WorkspaceState, classify_url_template,
+    detect_chrome_binary,
 };
 use rune::tok::type_;
 use rune::{App, AppSpec, Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, text};
 
-use crate::theme::{ViewportLayout, rgba};
+use crate::theme::{ViewportLayout, rgba, with_alpha};
+
+#[derive(Clone, Debug)]
+pub struct CachedPageDetail {
+    pub inspector: PageInspectorData,
+    pub shortest_path: Vec<PathHop>,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OpticalLens {
@@ -39,14 +48,6 @@ pub enum OpticalLens {
     Flow,
     Demand,
     Bridges,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum DetailSectionTab {
-    #[default]
-    Overview,
-    Inlinks,
-    Outlinks,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -115,14 +116,14 @@ pub struct State {
     pub sounding: SoundingReport,
     pub lens: OpticalLens,
     pub hydration_wipe: f32,
-    pub cutaway_template_id: Option<String>,
     pub selected_cause_id: Option<String>,
     pub sample_scrub_idx: usize,
     pub bridge_sim: Option<BridgeSimulation>,
-    pub page_detail_open: bool,
-    pub detail_section: DetailSectionTab,
-    pub page_history: Vec<i64>,
     pub outlier_tab: OutlierTab,
+
+    // Pure Workspace Navigation Engine (Structural Hierarchy, Tabs, Split View) + Page Cache
+    pub workspace: WorkspaceState,
+    pub page_cache: HashMap<i64, CachedPageDetail>,
 
     // Live 5-URL Verify state
     pub verify_in_progress: bool,
@@ -138,8 +139,6 @@ pub struct State {
     pub slice: PageSlice,
     pub rows_version: u64,
     pub selected_page_id: Option<i64>,
-    pub inspector: Option<PageInspectorData>,
-    pub shortest_path: Vec<PathHop>,
 
     // Cloud Connect Modal
     pub connect_modal_open: bool,
@@ -206,14 +205,12 @@ impl State {
             sounding: SoundingReport::default(),
             lens: OpticalLens::Structure,
             hydration_wipe: 0.50,
-            cutaway_template_id: None,
             selected_cause_id: None,
             sample_scrub_idx: 0,
             bridge_sim: None,
-            page_detail_open: false,
-            detail_section: DetailSectionTab::Overview,
-            page_history: Vec::new(),
             outlier_tab: OutlierTab::Slowest,
+            workspace: WorkspaceState::new(),
+            page_cache: HashMap::new(),
             verify_in_progress: false,
             last_verify: None,
             ledger_open: false,
@@ -229,8 +226,6 @@ impl State {
             },
             rows_version: 0,
             selected_page_id: None,
-            inspector: None,
-            shortest_path: Vec::new(),
             connect_modal_open: false,
             connect_intent: UnlockIntent::General,
             sync_in_progress: false,
@@ -282,7 +277,7 @@ impl State {
 
     fn seeded_cutaway(dark: bool) -> Self {
         let mut s = Self::seeded_sounding(dark, false);
-        s.open_template_cutaway("/products/*".into());
+        s.open_template_in_pane(PaneSlot::Primary, "/products/*".into(), OpenHint::Auto);
         s
     }
 
@@ -336,7 +331,61 @@ impl State {
             .or_else(|| s.slice.rows.first())
             .map(|r| r.id)
         {
-            s.open_page_detail(target);
+            s.open_page_in_pane(PaneSlot::Primary, target, OpenHint::Auto);
+        }
+        s
+    }
+
+    fn seeded_tabs_and_path(dark: bool) -> Self {
+        let mut s = Self::seeded_sounding(dark, true);
+        s.open_template_in_pane(PaneSlot::Primary, "/products/*".into(), OpenHint::NewTab);
+        let picks: Vec<i64> = s
+            .slice
+            .rows
+            .iter()
+            .filter(|r| r.url.contains("/products/"))
+            .take(2)
+            .map(|r| r.id)
+            .collect();
+        for pid in picks {
+            s.open_page_in_pane(PaneSlot::Primary, pid, OpenHint::NewTab);
+        }
+        s
+    }
+
+    fn seeded_split_master_detail(dark: bool) -> Self {
+        let mut s = Self::seeded_sounding(dark, true);
+        if let Some(target) = s
+            .slice
+            .rows
+            .iter()
+            .find(|r| r.url.contains("/products/trail-runner-v4"))
+            .or_else(|| s.slice.rows.first())
+            .map(|r| r.id)
+        {
+            s.open_page_in_pane(PaneSlot::Primary, target, OpenHint::InSplit);
+        }
+        s
+    }
+
+    fn seeded_split_compare(dark: bool) -> Self {
+        let mut s = Self::seeded_sounding(dark, true);
+        let mut pages: Vec<i64> = s
+            .slice
+            .rows
+            .iter()
+            .filter(|r| r.url.contains("/products/"))
+            .take(2)
+            .map(|r| r.id)
+            .collect();
+        if pages.len() < 2 {
+            pages = s.slice.rows.iter().take(2).map(|r| r.id).collect();
+        }
+        if let Some(&first) = pages.first() {
+            s.open_page_in_pane(PaneSlot::Primary, first, OpenHint::Auto);
+        }
+        if let Some(&second) = pages.get(1) {
+            s.open_page_in_pane(PaneSlot::Primary, second, OpenHint::InSplit);
         }
         s
     }
@@ -456,8 +505,8 @@ impl State {
                 rows: Vec::new(),
             };
             self.selected_page_id = None;
-            self.inspector = None;
-            self.shortest_path.clear();
+            self.page_cache.clear();
+            self.workspace.reset_to_overview();
             return;
         };
 
@@ -508,26 +557,87 @@ impl State {
             .filter(|id| self.slice.rows.iter().any(|r| r.id == *id));
         self.selected_page_id = keep_selected.or_else(|| self.slice.rows.first().map(|r| r.id));
 
-        self.load_selected_page_details();
+        self.refresh_open_page_cache();
     }
 
-    fn load_selected_page_details(&mut self) {
-        let Some(page_id) = self.selected_page_id else {
-            self.inspector = None;
-            self.shortest_path.clear();
-            return;
-        };
-        self.inspector = self.app.inspect_page(page_id).ok().flatten();
-        if let Some(run_id) = self.active_run_id {
-            self.shortest_path = self.app.shortest_path(run_id, page_id).unwrap_or_default();
+    pub fn resolve_template_for_url(&self, url: &str) -> String {
+        let (raw, _, _) = classify_url_template(url);
+        if raw == "__ROOT_SINGLE__" {
+            if self.sounding.templates.iter().any(|t| t.id == "/:slug") {
+                "/:slug".to_owned()
+            } else {
+                "CORE (/)".to_owned()
+            }
+        } else {
+            raw
         }
+    }
+
+    pub fn ensure_page_loaded(&mut self, page_id: i64) -> bool {
+        if self.page_cache.contains_key(&page_id) {
+            return true;
+        }
+        let Ok(Some(inspector)) = self.app.inspect_page(page_id) else {
+            return false;
+        };
+        let shortest_path = self
+            .active_run_id
+            .and_then(|rid| self.app.shortest_path(rid, page_id).ok())
+            .unwrap_or_default();
+        self.page_cache.insert(
+            page_id,
+            CachedPageDetail {
+                inspector,
+                shortest_path,
+            },
+        );
+        true
+    }
+
+    fn refresh_open_page_cache(&mut self) {
+        let open_ids = self.workspace.open_page_ids();
+        for pid in open_ids {
+            if let Ok(Some(inspector)) = self.app.inspect_page(pid) {
+                let shortest_path = self
+                    .active_run_id
+                    .and_then(|rid| self.app.shortest_path(rid, pid).ok())
+                    .unwrap_or_default();
+                self.page_cache.insert(
+                    pid,
+                    CachedPageDetail {
+                        inspector,
+                        shortest_path,
+                    },
+                );
+            }
+        }
+    }
+
+    fn build_page_route(&mut self, page_id: i64) -> Option<WorkspaceRoute> {
+        if !self.ensure_page_loaded(page_id) {
+            return None;
+        }
+        let (url, status_code) = {
+            let cached = self.page_cache.get(&page_id)?;
+            (cached.inspector.row.url.clone(), cached.inspector.row.status_code)
+        };
+        let template_id = self.resolve_template_for_url(&url);
+        Some(WorkspaceRoute::Page {
+            page_id,
+            template_id,
+            url,
+            status_code,
+            section: PageSection::Overview,
+            via_url: None,
+        })
     }
 
     pub fn select_run(&mut self, run_id: i64) {
         self.active_run_id = Some(run_id);
-        self.cutaway_template_id = None;
-        self.page_detail_open = false;
-        self.page_history.clear();
+        self.workspace.reset_to_overview();
+        self.page_cache.clear();
+        self.ledger_template_scope = None;
+        self.ledger_issue_scope = None;
         self.bridge_sim = None;
         self.last_verify = None;
         if let Some(run) = self.runs.iter().find(|r| r.id == run_id) {
@@ -546,10 +656,8 @@ impl State {
         }
     }
 
-    pub fn open_template_cutaway(&mut self, template_id: String) {
-        self.page_detail_open = false;
-        self.cutaway_template_id = Some(template_id.clone());
-        self.ledger_template_scope = Some(template_id.clone());
+    fn sync_template_scope(&mut self, template_id: &str) {
+        self.ledger_template_scope = Some(template_id.to_owned());
         self.ledger_issue_scope = None;
         if let Some(cause) = self
             .sounding
@@ -562,17 +670,18 @@ impl State {
         self.refresh_ledger();
     }
 
-    pub fn focus_template_cell(&mut self, template_id: String, issue_code: Option<String>) {
-        self.ledger_template_scope = Some(template_id.clone());
-        self.ledger_issue_scope = issue_code.clone();
-        if let Some(cause) = self.sounding.root_causes.iter().find(|c| {
-            c.template_id == template_id
-                && issue_code.as_deref().is_none_or(|code| c.issue_code == code)
-        }) {
-            self.selected_cause_id = Some(cause.id.clone());
-        }
-        self.ledger_open = true;
-        self.refresh_ledger();
+    pub fn open_template_in_pane(
+        &mut self,
+        source_pane: PaneSlot,
+        template_id: String,
+        hint: OpenHint,
+    ) {
+        self.sync_template_scope(&template_id);
+        self.workspace.open_from_pane(
+            source_pane,
+            WorkspaceRoute::Template { template_id },
+            hint,
+        );
     }
 
     pub fn open_scoped_ledger(&mut self, template_id: Option<String>, issue_code: Option<String>) {
@@ -588,33 +697,26 @@ impl State {
         self.refresh_ledger();
     }
 
-    pub fn open_page_detail(&mut self, page_id: i64) {
-        if self.page_detail_open
-            && let Some(prev) = self.selected_page_id
-            && prev != page_id
-        {
-            self.page_history.push(prev);
-            if self.page_history.len() > 24 {
-                self.page_history.remove(0);
-            }
-        }
+    pub fn open_page_in_pane(&mut self, source_pane: PaneSlot, page_id: i64, hint: OpenHint) {
+        let Some(route) = self.build_page_route(page_id) else {
+            return;
+        };
         self.selected_page_id = Some(page_id);
-        self.page_detail_open = true;
         self.ledger_open = false;
-        self.detail_section = DetailSectionTab::Overview;
-        self.load_selected_page_details();
+        self.workspace.open_from_pane(source_pane, route, hint);
     }
 
-    pub fn open_page_blueprint(&mut self, page_id: i64) {
-        self.open_page_detail(page_id);
-    }
-
-    pub fn open_page_by_url(&mut self, url: &str) {
+    pub fn open_page_by_url_in_pane(
+        &mut self,
+        source_pane: PaneSlot,
+        url: &str,
+        hint: OpenHint,
+    ) {
         let Some(run_id) = self.active_run_id else {
             return;
         };
         match self.app.find_page_id_by_url(run_id, url) {
-            Ok(Some(pid)) => self.open_page_detail(pid),
+            Ok(Some(pid)) => self.open_page_in_pane(source_pane, pid, hint),
             Ok(None) => {
                 self.status_line = format!("URL not crawled in this run: {url}");
             }
@@ -624,35 +726,154 @@ impl State {
         }
     }
 
-    pub fn close_page_detail(&mut self) {
-        self.page_detail_open = false;
-        self.page_history.clear();
-    }
-
-    pub fn pop_page_history(&mut self) {
-        if let Some(prev_id) = self.page_history.pop() {
-            self.selected_page_id = Some(prev_id);
-            self.page_detail_open = true;
-            self.load_selected_page_details();
-        } else {
-            self.page_detail_open = false;
+    pub fn go_up_in_pane(&mut self, pane: PaneSlot) {
+        if self.workspace.go_up(pane)
+            && let Some(WorkspaceRoute::Template { template_id }) =
+                self.workspace.pane_route(pane).cloned()
+        {
+            self.sync_template_scope(&template_id);
         }
     }
 
-    pub fn step_page_detail(&mut self, delta: isize) {
+    pub fn navigate_crumb_in_pane(&mut self, pane: PaneSlot, target: WorkspaceRoute) {
+        let tpl_sync = match &target {
+            WorkspaceRoute::Template { template_id } => Some(template_id.clone()),
+            _ => None,
+        };
+        self.workspace.navigate_to_crumb(pane, target);
+        if let Some(tid) = tpl_sync {
+            self.sync_template_scope(&tid);
+        }
+    }
+
+    pub fn select_tab(&mut self, tab_id: u64) {
+        self.workspace.select_tab(tab_id);
+        if let Some(tab) = self.workspace.tab(tab_id).cloned() {
+            match tab.route {
+                WorkspaceRoute::Page { page_id, .. } => {
+                    self.selected_page_id = Some(page_id);
+                    self.ensure_page_loaded(page_id);
+                }
+                WorkspaceRoute::Template { template_id } => {
+                    self.sync_template_scope(&template_id);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn close_tab(&mut self, tab_id: u64) {
+        self.workspace.close_tab(tab_id);
+        if let Some(pid) = self.workspace.focused_route().page_id() {
+            self.selected_page_id = Some(pid);
+            self.ensure_page_loaded(pid);
+        }
+    }
+
+    pub fn set_page_section_in_pane(&mut self, pane: PaneSlot, section: PageSection) {
+        self.workspace.set_page_section(pane, section);
+    }
+
+    pub fn step_page_in_pane(&mut self, pane: PaneSlot, delta: isize) {
         if self.slice.rows.is_empty() {
             return;
         }
         let len = self.slice.rows.len() as isize;
-        let cur_idx = self
-            .selected_page_id
+        let current_pid = self
+            .workspace
+            .pane_route(pane)
+            .and_then(WorkspaceRoute::page_id)
+            .or(self.selected_page_id);
+        let cur_idx = current_pid
             .and_then(|id| self.slice.rows.iter().position(|r| r.id == id))
             .unwrap_or(0) as isize;
         let next_idx = (cur_idx + delta).rem_euclid(len) as usize;
         let next_id = self.slice.rows[next_idx].id;
-        self.selected_page_id = Some(next_id);
-        self.page_detail_open = true;
-        self.load_selected_page_details();
+        self.open_page_in_pane(pane, next_id, OpenHint::ReplacePane);
+    }
+
+    fn pick_split_fallback_route(&mut self, current: &WorkspaceRoute) -> Option<WorkspaceRoute> {
+        let pick_pid: Option<i64> = match current {
+            WorkspaceRoute::Overview | WorkspaceRoute::Ledger { .. } => self
+                .sounding
+                .problem_pages
+                .first()
+                .or_else(|| self.sounding.slowest_pages.first())
+                .map(|sp| sp.page_id)
+                .or_else(|| self.slice.rows.first().map(|r| r.id)),
+            WorkspaceRoute::Template { template_id } => self
+                .sounding
+                .templates
+                .iter()
+                .find(|t| t.id == *template_id)
+                .and_then(|t| t.sample_pages.first().map(|sp| sp.page_id))
+                .or_else(|| self.slice.rows.first().map(|r| r.id)),
+            WorkspaceRoute::Page {
+                page_id,
+                template_id,
+                ..
+            } => self
+                .sounding
+                .templates
+                .iter()
+                .find(|t| t.id == *template_id)
+                .and_then(|t| {
+                    t.sample_pages
+                        .iter()
+                        .find(|sp| sp.page_id != *page_id)
+                        .map(|sp| sp.page_id)
+                })
+                .or_else(|| {
+                    self.slice
+                        .rows
+                        .iter()
+                        .find(|r| r.id != *page_id)
+                        .map(|r| r.id)
+                }),
+        };
+        pick_pid.and_then(|pid| self.build_page_route(pid))
+    }
+
+    pub fn toggle_split(&mut self) {
+        if self.workspace.is_split() {
+            self.workspace.close_split();
+            return;
+        }
+        let primary_route = self
+            .workspace
+            .pane_route(PaneSlot::Primary)
+            .cloned()
+            .unwrap_or(WorkspaceRoute::Overview);
+        let fallback = self.pick_split_fallback_route(&primary_route);
+        self.workspace.toggle_split(fallback);
+        self.refresh_open_page_cache();
+    }
+
+    pub fn compare_page_in_split(&mut self, pane: PaneSlot) {
+        let current = self
+            .workspace
+            .pane_route(pane)
+            .cloned()
+            .unwrap_or(WorkspaceRoute::Overview);
+        if let Some(peer) = self.pick_split_fallback_route(&current) {
+            if let Some(pid) = peer.page_id() {
+                self.ensure_page_loaded(pid);
+            }
+            self.workspace.open_from_pane(pane, peer, OpenHint::InSplit);
+        } else {
+            self.toggle_split();
+        }
+    }
+
+    pub fn active_comparison_delta(&self) -> Option<PageComparisonDelta> {
+        if !self.workspace.is_split() {
+            return None;
+        }
+        let left_id = self.workspace.pane_route(PaneSlot::Primary)?.page_id()?;
+        let right_id = self.workspace.pane_route(PaneSlot::Secondary)?.page_id()?;
+        let left = self.page_cache.get(&left_id)?;
+        let right = self.page_cache.get(&right_id)?;
+        Some(PageComparisonDelta::compute(&left.inspector, &right.inspector))
     }
 
     pub fn reverify_single_page(&mut self, url: String) {
@@ -810,9 +1031,8 @@ impl State {
             Ok(run_id) => {
                 self.active_run_id = Some(run_id);
                 self.cold_start_mode = false;
-                self.page_detail_open = false;
-                self.page_history.clear();
-                self.cutaway_template_id = None;
+                self.workspace.reset_to_overview();
+                self.page_cache.clear();
                 self.bridge_sim = None;
                 self.last_verify = None;
                 self.running = true;
@@ -920,6 +1140,145 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     dirty
 }
 
+fn render_pane(
+    s: &State,
+    p: InkwakePalette,
+    pane: PaneSlot,
+    pane_vp: ViewportLayout,
+    in_split: bool,
+) -> El {
+    let route = s
+        .workspace
+        .pane_route(pane)
+        .cloned()
+        .unwrap_or(WorkspaceRoute::Overview);
+    let pane_key = match pane {
+        PaneSlot::Primary => "pane-primary",
+        PaneSlot::Secondary => "pane-secondary",
+    };
+
+    let body = match &route {
+        WorkspaceRoute::Overview => {
+            if pane_vp.is_stacked() {
+                let mut scroll_body = col()
+                    .key("sounding-desk-body")
+                    .w_full()
+                    .pr(6.0)
+                    .pb(6.0)
+                    .gap(pane_vp.gap());
+                if !in_split {
+                    scroll_body = scroll_body.child(panels::crawl_config_ribbon(s, p, pane_vp));
+                }
+                scroll_body = scroll_body
+                    .child(panels::executive_scoreboard(s, p, pane_vp))
+                    .child(canvas::sounding_workspace_stacked(
+                        s,
+                        p,
+                        pane_vp,
+                        pane,
+                        panels::verdict_proof_rail(s, p, pane_vp, pane),
+                    ));
+                scroll_body
+                    .scroll(ScrollSpec::default())
+                    .w_full()
+                    .grow(1.0)
+                    .shrink()
+                    .min_h(0.0)
+            } else {
+                let mut desk = col()
+                    .key("overview-desktop-body")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .gap(pane_vp.gap());
+                if !in_split {
+                    desk = desk.child(panels::crawl_config_ribbon(s, p, pane_vp));
+                }
+                desk.child(panels::executive_scoreboard(s, p, pane_vp))
+                    .child(
+                        row()
+                            .key("sounding-desk-body")
+                            .w_full()
+                            .grow(1.0)
+                            .min_h(0.0)
+                            .gap(pane_vp.gap())
+                            .child(canvas::sounding_workspace_left(s, p, pane_vp, pane))
+                            .child(panels::verdict_proof_rail(s, p, pane_vp, pane)),
+                    )
+            }
+        }
+        WorkspaceRoute::Template { template_id } => {
+            if let Some(tpl) = s.sounding.templates.iter().find(|t| t.id == *template_id) {
+                canvas::template_cutaway_pane(s, tpl, &route, p, pane_vp, pane)
+            } else {
+                canvas::template_missing_pane(template_id, &route, s.dark, p, pane_vp, pane)
+            }
+        }
+        WorkspaceRoute::Page {
+            page_id,
+            section,
+            via_url,
+            ..
+        } => page_detail::page_detail_view(
+            s,
+            &route,
+            *page_id,
+            *section,
+            via_url.as_deref(),
+            pane,
+            p,
+            pane_vp,
+        ),
+        WorkspaceRoute::Ledger { .. } => {
+            canvas::template_missing_pane("URL Ledger", &route, s.dark, p, pane_vp, pane)
+        }
+    };
+
+    if in_split {
+        let is_focused = s.workspace.focused_pane == pane;
+        let slot_lbl = match pane {
+            PaneSlot::Primary => "LEFT PANE",
+            PaneSlot::Secondary => "RIGHT PANE",
+        };
+        let pane_bar = panels::split_pane_header(
+            slot_lbl,
+            &route.tab_title(),
+            is_focused,
+            pane,
+            s.dark,
+            p,
+        );
+        col()
+            .key(pane_key)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .h_full()
+            .min_h(0.0)
+            .gap(6.0)
+            .padding(6.0)
+            .radius(11.0)
+            .fill(with_alpha(p.sunk, if s.dark { 0.35 } else { 0.42 }))
+            .border(
+                if is_focused { 1.5 } else { 1.0 },
+                if is_focused {
+                    with_alpha(p.sea, if s.dark { 0.65 } else { 0.55 })
+                } else {
+                    with_alpha(p.line, if s.dark { 0.22 } else { 0.14 })
+                },
+            )
+            .child(pane_bar)
+            .child(body)
+    } else {
+        col()
+            .key(pane_key)
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(body)
+    }
+}
+
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let p = InkwakePalette::for_mode(s.dark);
     let vp = ViewportLayout::from_size(cx.window_size());
@@ -956,6 +1315,22 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     }
 
+    let is_cold = s.cold_start_mode || s.active_run_id.is_none();
+    let split_active = !is_cold && s.workspace.is_split() && vp.width >= 1040.0;
+    let active_pane = if s.workspace.is_split() {
+        s.workspace.focused_pane
+    } else {
+        PaneSlot::Primary
+    };
+    let single_route = s
+        .workspace
+        .pane_route(active_pane)
+        .cloned()
+        .unwrap_or(WorkspaceRoute::Overview);
+
+    // Compact profile pill lives in the workspace tab bar whenever we are not showing the full config ribbon.
+    let show_compact_cfg_in_tabs = split_active || !matches!(single_route, WorkspaceRoute::Overview);
+
     let mut workspace = col()
         .key("workspace-body")
         .w_full()
@@ -964,76 +1339,72 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .padding(vp.shell_pad())
         .gap(vp.gap());
 
-    if s.cold_start_mode || s.active_run_id.is_none() {
+    if is_cold {
         workspace = workspace
             .child(panels::crawl_config_ribbon(s, p, vp))
             .child(canvas::cold_start_view(s, p, vp))
             .child(status_bar);
-    } else if s.page_detail_open {
-        workspace = workspace
-            .child(panels::crawl_config_ribbon(s, p, vp))
-            .child(page_detail::page_detail_view(s, p, vp))
-            .child(status_bar);
-    } else if vp.is_stacked() {
-        // Medium (760..1120, e.g. half-screen / 14" HiDPI) & Compact (<760):
-        // Smooth vertical scroll between pinned Top Brand Bar and pinned Bottom Optical Bezel.
-        let scroll_body = col()
-            .key("sounding-desk-body")
-            .w_full()
-            .pr(6.0)
-            .pb(6.0)
-            .gap(vp.gap())
-            .child(panels::crawl_config_ribbon(s, p, vp))
-            .child(panels::executive_scoreboard(s, p, vp))
-            .child(canvas::sounding_workspace_stacked(
-                s,
-                p,
-                vp,
-                panels::verdict_proof_rail(s, p, vp),
-            ));
+    } else if split_active {
+        if let Some(delta) = s.active_comparison_delta() {
+            workspace = workspace.child(panels::page_comparison_delta_bar(&delta, s.dark, p, vp));
+        }
+        let pane_w = ((vp.width - vp.shell_pad() * 2.0 - 10.0) * 0.5 - 14.0).max(340.0);
+        let pane_h = (vp.height - 155.0).max(400.0);
+        let pane_vp = ViewportLayout::from_size((pane_w, pane_h));
         workspace = workspace.child(
-            scroll_body
-                .scroll(ScrollSpec::default())
+            row()
+                .key("split-view-container")
                 .w_full()
                 .grow(1.0)
-                .shrink()
-                .min_h(0.0),
+                .min_h(0.0)
+                .gap(10.0)
+                .child(render_pane(s, p, PaneSlot::Primary, pane_vp, true))
+                .child(render_pane(s, p, PaneSlot::Secondary, pane_vp, true)),
         );
         if let Some(drawer) = panels::scoped_ledger_drawer(s, p) {
             workspace = workspace.child(drawer);
         }
-        workspace = workspace
-            .child(panels::optical_bezel(s, p, vp))
-            .child(status_bar);
+        let either_is_overview = matches!(
+            s.workspace.pane_route(PaneSlot::Primary),
+            Some(WorkspaceRoute::Overview | WorkspaceRoute::Template { .. })
+        ) || matches!(
+            s.workspace.pane_route(PaneSlot::Secondary),
+            Some(WorkspaceRoute::Overview | WorkspaceRoute::Template { .. })
+        );
+        if either_is_overview {
+            workspace = workspace.child(panels::optical_bezel(s, p, vp));
+        }
+        workspace = workspace.child(status_bar);
     } else {
-        workspace = workspace
-            .child(panels::crawl_config_ribbon(s, p, vp))
-            .child(panels::executive_scoreboard(s, p, vp))
-            .child(
-                row()
-                    .key("sounding-desk-body")
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .gap(vp.gap())
-                    .child(canvas::sounding_workspace_left(s, p, vp))
-                    .child(panels::verdict_proof_rail(s, p, vp)),
-            );
+        let single_vp = ViewportLayout::from_size((vp.width, (vp.height - 32.0).max(420.0)));
+        workspace = workspace.child(render_pane(s, p, active_pane, single_vp, false));
         if let Some(drawer) = panels::scoped_ledger_drawer(s, p) {
             workspace = workspace.child(drawer);
         }
-        workspace = workspace
-            .child(panels::optical_bezel(s, p, vp))
-            .child(status_bar);
+        if matches!(
+            single_route,
+            WorkspaceRoute::Overview | WorkspaceRoute::Template { .. }
+        ) {
+            workspace = workspace.child(panels::optical_bezel(s, p, vp));
+        }
+        workspace = workspace.child(status_bar);
     }
 
-    let shell = col()
+    let mut shell = col()
         .key("main-shell")
         .w_full()
         .h_full()
         .fill(rgba(p.paper))
-        .child(panels::top_brand_bar(s, p, vp))
-        .child(workspace);
+        .child(panels::top_brand_bar(s, p, vp));
+    if !is_cold {
+        shell = shell.child(panels::workspace_tab_bar(
+            s,
+            p,
+            vp,
+            show_compact_cfg_in_tabs,
+        ));
+    }
+    shell = shell.child(workspace);
 
     let mut root = el().key("root").w_full().h_full().child(shell);
     if s.config_modal_open {
@@ -1054,10 +1425,18 @@ fn spec() -> AppSpec<State> {
             ("page-detail", |s| *s = State::seeded_page_detail(false, true)),
             ("page-detail-inlinks", |s| {
                 let mut st = State::seeded_page_detail(false, true);
-                st.detail_section = DetailSectionTab::Inlinks;
+                st.set_page_section_in_pane(PaneSlot::Primary, PageSection::Inlinks);
                 *s = st;
             }),
             ("page-detail-dark", |s| *s = State::seeded_page_detail(true, true)),
+            ("tabs-and-path", |s| *s = State::seeded_tabs_and_path(false)),
+            ("split-master-detail", |s| {
+                *s = State::seeded_split_master_detail(false)
+            }),
+            ("split-compare", |s| *s = State::seeded_split_compare(false)),
+            ("split-compare-dark", |s| {
+                *s = State::seeded_split_compare(true)
+            }),
             ("flow", |s| *s = State::seeded_flow(false)),
             ("connected", |s| *s = State::seeded_sounding(false, true)),
             ("connected-dark", |s| *s = State::seeded_sounding(true, true)),
@@ -1106,6 +1485,7 @@ mod tests {
         );
         rt.frame(0.0);
 
+        assert!(rt.find("workspace-tab-bar").is_some());
         assert!(rt.find("verdict-strip").is_some());
         assert!(rt.find("crawl-config-ribbon").is_some());
         assert!(rt.find("sounding-canvas-pane").is_some());
@@ -1348,7 +1728,7 @@ mod tests {
     }
 
     #[test]
-    fn clicking_page_opens_full_screen_page_detail_and_navigates_back() {
+    fn structural_up_level_walk_climbs_page_to_template_to_overview_and_switches_tabs() {
         let mut rt = Runtime::new(
             State::seeded_sounding(false, true),
             view,
@@ -1360,24 +1740,35 @@ mod tests {
         );
         rt.frame(0.0);
 
+        // Jump straight from Overview outlier to Page Detail (opens a new workspace tab!)
         let (ox, oy) = rt.find("outlier-row-0").expect("first outlier row");
         rt.pointer_down(ox, oy);
         rt.pointer_up(ox, oy);
         rt.frame(1.0 / 60.0);
 
-        assert!(rt.state.page_detail_open);
+        assert_eq!(rt.state.workspace.tabs.len(), 2);
+        assert!(matches!(
+            rt.state.workspace.focused_route(),
+            WorkspaceRoute::Page { .. }
+        ));
         assert!(rt.find("page-detail-view").is_some());
         assert!(rt.find("detail-serp-preview").is_some());
         assert!(rt.find("detail-content-analysis-card").is_some());
         assert!(rt.find("detail-bot-path-card").is_some());
         assert!(rt.find("detail-benchmark-card").is_some());
 
-        // Switch to full Incoming Links tab (pinned above the fold)
+        // Switch to full Incoming Links tab
         let (ix, iy) = rt.find("detail-tab-inlinks").expect("inlinks tab");
         rt.pointer_down(ix, iy);
         rt.pointer_up(ix, iy);
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.detail_section, DetailSectionTab::Inlinks);
+        assert!(matches!(
+            rt.state.workspace.focused_route(),
+            WorkspaceRoute::Page {
+                section: PageSection::Inlinks,
+                ..
+            }
+        ));
         assert!(rt.find("detail-full-inlinks-card").is_some());
 
         // Switch to full Outgoing Links tab
@@ -1385,16 +1776,99 @@ mod tests {
         rt.pointer_down(tx, ty);
         rt.pointer_up(tx, ty);
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.detail_section, DetailSectionTab::Outlinks);
+        assert!(matches!(
+            rt.state.workspace.focused_route(),
+            WorkspaceRoute::Page {
+                section: PageSection::Outlinks,
+                ..
+            }
+        ));
         assert!(rt.find("detail-full-outlinks-card").is_some());
 
-        // Return cleanly to Overview
-        let (bx, by) = rt.find("page-detail-back").expect("back to overview");
-        rt.pointer_down(bx, by);
-        rt.pointer_up(bx, by);
+        // First Up goes to structural parent Template Cutaway (NOT chronological browser Back!)
+        let (ux, uy) = rt.find("pane-up-btn").expect("structural Up button");
+        rt.pointer_down(ux, uy);
+        rt.pointer_up(ux, uy);
         rt.frame(1.0 / 60.0);
-        assert!(!rt.state.page_detail_open);
+        assert!(matches!(
+            rt.state.workspace.focused_route(),
+            WorkspaceRoute::Template { .. }
+        ));
+        assert!(rt.find("template-cutaway-pane").is_some());
+
+        // Second Up climbs cleanly back to pinned Overview
+        let (ux2, uy2) = rt.find("pane-up-btn").expect("second Up button");
+        rt.pointer_down(ux2, uy2);
+        rt.pointer_up(ux2, uy2);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.workspace.focused_route(), &WorkspaceRoute::Overview);
         assert!(rt.find("verdict-strip").is_some());
+    }
+
+    #[test]
+    fn split_view_supports_master_detail_and_side_by_side_page_comparison() {
+        // 1) Master-Detail Split: Overview left + clicking outlier updates right pane
+        let mut md = Runtime::new(
+            State::seeded_split_master_detail(false),
+            view,
+            (1560.0, 900.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        md.frame(0.0);
+        assert!(md.state.workspace.is_split());
+        assert!(md.find("split-view-container").is_some());
+        assert!(md.find("pane-primary").is_some());
+        assert!(md.find("pane-secondary").is_some());
+        assert!(md.find("verdict-strip").is_some());
+        assert!(md.find("page-detail-view").is_some());
+
+        // 2) Side-by-Side Page Comparison: two Page Detail panes + live PageComparisonDelta strip
+        let mut cmp = Runtime::new(
+            State::seeded_split_compare(false),
+            view,
+            (1560.0, 900.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        cmp.frame(0.0);
+        assert!(cmp.find("page-comparison-delta").is_some());
+        let left_pid = cmp
+            .state
+            .workspace
+            .pane_route(PaneSlot::Primary)
+            .and_then(WorkspaceRoute::page_id);
+        let right_pid = cmp
+            .state
+            .workspace
+            .pane_route(PaneSlot::Secondary)
+            .and_then(WorkspaceRoute::page_id);
+        assert!(left_pid.is_some() && right_pid.is_some() && left_pid != right_pid);
+
+        // Swap panes cleanly via tab bar Swap button
+        let (sx, sy) = cmp.find("ws-split-swap").expect("swap panes button");
+        cmp.pointer_down(sx, sy);
+        cmp.pointer_up(sx, sy);
+        cmp.frame(1.0 / 60.0);
+        assert_eq!(
+            cmp.state
+                .workspace
+                .pane_route(PaneSlot::Primary)
+                .and_then(WorkspaceRoute::page_id),
+            right_pid
+        );
+
+        // Close split cleanly
+        let (cx, cy) = cmp.find("ws-split-toggle").expect("split toggle button");
+        cmp.pointer_down(cx, cy);
+        cmp.pointer_up(cx, cy);
+        cmp.frame(1.0 / 60.0);
+        assert!(!cmp.state.workspace.is_split());
+        assert!(cmp.find("split-view-container").is_none());
     }
 
     #[test]

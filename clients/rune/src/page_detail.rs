@@ -1,23 +1,18 @@
 use std::collections::HashSet;
 
 use crawl_app_api::{
-    CloudConnectionState, InkwakePalette, IssueSeverity, PageInspectorData, classify_url_template,
-    human_issue_label,
+    CloudConnectionState, InkwakePalette, IssueSeverity, OpenHint, PageInspectorData, PageSection,
+    PaneSlot, PathHop, WorkspaceRoute, human_issue_label, short_url_path,
 };
 use rune::{Cursor, El, ScrollSpec, col, el, row, spacer, text};
 
+use crate::panels;
 use crate::theme::{
     LayoutTier, TY_BODY, TY_CARD_TITLE, TY_EYEBROW, TY_HERO, TY_LABEL, TY_MONO, TY_MONO_SM,
     TY_PAGE_TITLE, TY_SERP_TITLE, TY_URL_HERO, ViewportLayout, action_button, calm_heading,
     card_col, hero_card_col, hero_pill, rgba, screentone_shape, status_badge, with_alpha,
 };
-use crate::{DetailSectionTab, State, UnlockIntent};
-
-fn short_url_path(url: &str) -> String {
-    url.find("://")
-        .and_then(|i| url[i + 3..].find('/').map(|j| url[i + 3 + j..].to_owned()))
-        .unwrap_or_else(|| url.to_owned())
-}
+use crate::{State, UnlockIntent};
 
 fn display_host_crumb(url: &str) -> String {
     let stripped = url
@@ -54,9 +49,19 @@ fn title_h1_alignment(title: Option<&str>, h1: Option<&str>) -> (&'static str, b
     }
 }
 
-/// Full-workspace Page Detail View (responsive across Wide/Desktop 2-col and Medium/Compact stacked scroll).
-pub fn page_detail_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
-    let Some(detail) = &s.inspector else {
+/// Full-workspace (or split-pane) Page Detail View.
+#[allow(clippy::too_many_arguments)]
+pub fn page_detail_view(
+    s: &State,
+    route: &WorkspaceRoute,
+    page_id: i64,
+    section: PageSection,
+    via_url: Option<&str>,
+    pane: PaneSlot,
+    p: InkwakePalette,
+    vp: ViewportLayout,
+) -> El {
+    let Some(cached) = s.page_cache.get(&page_id) else {
         return card_col("page-detail-empty", s.dark, p)
             .w_full()
             .grow(1.0)
@@ -70,25 +75,17 @@ pub fn page_detail_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El 
                     .color(rgba(p.ink)),
             )
             .child(
-                action_button("page-detail-back", "< Back to Overview", true, p)
-                    .on_press(|s: &mut State| s.close_page_detail()),
+                action_button("pane-up-btn", "^ Up to Overview", true, p)
+                    .on_press(move |s: &mut State| s.go_up_in_pane(pane)),
             );
     };
 
-    let (raw_tpl, _, _) = classify_url_template(&detail.row.url);
-    let tpl_label = if raw_tpl == "__ROOT_SINGLE__" {
-        if s.sounding.templates.iter().any(|t| t.id == "/:slug") {
-            "/:slug".to_owned()
-        } else {
-            "CORE (/)".to_owned()
-        }
-    } else {
-        raw_tpl
-    };
+    let detail = &cached.inspector;
+    let hops = cached.shortest_path.as_slice();
 
-    let nav_bar = detail_top_nav(s, detail, &tpl_label, p, vp);
-    let hero_card = detail_hero_card(s, detail, p, vp);
-    let section_tabs = detail_section_tabs_bar(s, detail, p, vp);
+    let nav_bar = detail_top_nav(s, route, detail, via_url, pane, p, vp);
+    let hero_card = detail_hero_card(s, detail, hops, p, vp);
+    let section_tabs = detail_section_tabs_bar(detail, section, pane, p, vp);
 
     if vp.is_stacked() {
         let mut flow = col()
@@ -101,8 +98,8 @@ pub fn page_detail_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El 
             .child(hero_card)
             .child(section_tabs);
 
-        match s.detail_section {
-            DetailSectionTab::Overview => {
+        match section {
+            PageSection::Overview => {
                 flow = flow
                     .child(detail_title_and_metadata_card(s, detail, p))
                     .child(detail_content_analysis_card(s, detail, p, vp));
@@ -124,19 +121,19 @@ pub fn page_detail_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El 
                         .child(detail_issues_card(s, detail, p))
                         .child(detail_benchmark_card(s, detail, p));
                 }
-                flow = flow.child(detail_bot_path_card(s, p));
+                flow = flow.child(detail_bot_path_card(s, hops, pane, p));
                 if !detail.redirect_chain.is_empty() {
                     flow = flow.child(detail_redirect_card(s, detail, p));
                 }
                 flow = flow
-                    .child(detail_links_preview_card(s, detail, p, vp))
-                    .child(detail_cloud_card(s, detail, p));
+                    .child(detail_links_preview_card(s, detail, pane, p, vp))
+                    .child(detail_cloud_card(s, detail, pane, p));
             }
-            DetailSectionTab::Inlinks => {
-                flow = flow.child(detail_full_inlinks_view(s, detail, p).min_h(360.0));
+            PageSection::Inlinks => {
+                flow = flow.child(detail_full_inlinks_view(s, detail, pane, p).min_h(360.0));
             }
-            DetailSectionTab::Outlinks => {
-                flow = flow.child(detail_full_outlinks_view(s, detail, p).min_h(360.0));
+            PageSection::Outlinks => {
+                flow = flow.child(detail_full_outlinks_view(s, detail, pane, p).min_h(360.0));
             }
         }
 
@@ -149,17 +146,17 @@ pub fn page_detail_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El 
             .min_h(0.0);
     }
 
-    let main_body = match s.detail_section {
-        DetailSectionTab::Overview => row()
+    let main_body = match section {
+        PageSection::Overview => row()
             .key("page-detail-columns")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
             .gap(vp.gap())
-            .child(detail_overview_left(s, detail, p, vp))
-            .child(detail_right_column(s, detail, p, vp)),
-        DetailSectionTab::Inlinks => detail_full_inlinks_view(s, detail, p),
-        DetailSectionTab::Outlinks => detail_full_outlinks_view(s, detail, p),
+            .child(detail_overview_left(s, detail, hops, pane, p, vp))
+            .child(detail_right_column(s, detail, pane, p, vp)),
+        PageSection::Inlinks => detail_full_inlinks_view(s, detail, pane, p),
+        PageSection::Outlinks => detail_full_outlinks_view(s, detail, pane, p),
     };
 
     col()
@@ -176,116 +173,67 @@ pub fn page_detail_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El 
 
 fn detail_top_nav(
     s: &State,
+    route: &WorkspaceRoute,
     detail: &PageInspectorData,
-    tpl_label: &str,
+    via_url: Option<&str>,
+    pane: PaneSlot,
     p: InkwakePalette,
     vp: ViewportLayout,
 ) -> El {
-    let tid_open = tpl_label.to_owned();
     let url_verify = detail.row.url.clone();
-    let has_back = !s.page_history.is_empty();
 
-    let mut left = row()
-        .gap(8.0)
-        .center_y()
-        .child(
-            action_button("page-detail-back", "< Overview", false, p)
-                .h(28.0)
-                .px(11.0)
-                .on_press(|s: &mut State| s.close_page_detail()),
-        );
-
-    if has_back {
-        left = left.child(
-            action_button("page-detail-history-back", "< Previous URL", false, p)
-                .h(28.0)
-                .px(10.0)
-                .on_press(|s: &mut State| s.pop_page_history()),
-        );
-    }
-
-    left = left
-        .child(text("/").font(TY_MONO_SM).color(rgba(p.muted)))
-        .child(
-            el().key("detail-tpl-crumb")
-                .role("button")
-                .label(format!("Open template {tpl_label}"))
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(8.0)
-                .py(4.0)
-                .radius(6.0)
-                .fill(rgba(p.sunk))
-                .hover_fill(rgba(p.sea_soft))
-                .on_press(move |s: &mut State| {
-                    s.page_detail_open = false;
-                    s.open_template_cutaway(tid_open.clone());
-                })
-                .child(
-                    text(format!("Template: {tpl_label}"))
-                        .font(TY_MONO_SM)
-                        .color(rgba(p.sea)),
-                ),
-        );
-    if !vp.is_compact() {
-        left = left
-            .child(text("/").font(TY_MONO_SM).color(rgba(p.muted)))
-            .child(
-                text(short_url_path(&detail.row.url))
-                    .font(TY_MONO_SM)
-                    .color(rgba(p.muted))
-                    .grow(1.0)
-                    .shrink()
-                    .truncate(),
-            );
-    }
-
-    let right = row()
+    let mut right = row()
         .gap(6.0)
         .center_y()
         .child(
             action_button("detail-prev-page", "< Prev", false, p)
-                .h(28.0)
-                .px(9.0)
-                .on_press(|s: &mut State| s.step_page_detail(-1)),
+                .h(26.0)
+                .px(8.0)
+                .on_press(move |s: &mut State| s.step_page_in_pane(pane, -1)),
         )
         .child(
             action_button("detail-next-page", "Next >", false, p)
-                .h(28.0)
-                .px(9.0)
-                .on_press(|s: &mut State| s.step_page_detail(1)),
-        )
-        .child(
-            action_button(
-                "detail-reverify-url",
-                if s.verify_in_progress {
-                    "Fetching..."
-                } else {
-                    "Re-fetch Live"
-                },
-                true,
-                p,
-            )
-            .h(28.0)
-            .px(12.0)
-            .on_press(move |s: &mut State| {
-                s.reverify_single_page(url_verify.clone());
-            }),
+                .h(26.0)
+                .px(8.0)
+                .on_press(move |s: &mut State| s.step_page_in_pane(pane, 1)),
         );
 
-    row()
-        .key("page-detail-header")
-        .w_full()
-        .center_y()
-        .justify_between()
-        .gap(10.0)
-        .child(left.grow(1.0).shrink().min_w(0.0))
-        .child(right)
+    if !s.workspace.is_split() && vp.width >= 820.0 {
+        right = right.child(
+            action_button("detail-compare-split", "|| Compare", false, p)
+                .h(26.0)
+                .px(9.0)
+                .on_press(move |s: &mut State| s.compare_page_in_split(pane)),
+        );
+    }
+
+    right = right.child(
+        action_button(
+            "detail-reverify-url",
+            if s.verify_in_progress {
+                "Fetching..."
+            } else if vp.is_compact() {
+                "Re-fetch"
+            } else {
+                "Re-fetch Live"
+            },
+            !s.workspace.is_split(),
+            p,
+        )
+        .h(26.0)
+        .px(10.0)
+        .on_press(move |s: &mut State| {
+            s.reverify_single_page(url_verify.clone());
+        }),
+    );
+
+    panels::structural_path_bar(route, via_url, pane, p, vp, right)
 }
 
 fn detail_hero_card(
     s: &State,
     detail: &PageInspectorData,
+    hops: &[PathHop],
     p: InkwakePalette,
     vp: ViewportLayout,
 ) -> El {
@@ -301,8 +249,8 @@ fn detail_hero_card(
     };
 
     let redirected = detail.row.final_url != detail.row.url;
-    let is_unlinked = s.shortest_path.len() == 1
-        && s.shortest_path[0]
+    let is_unlinked = hops.len() == 1
+        && hops[0]
             .anchor_text
             .to_ascii_lowercase()
             .contains("orphan");
@@ -358,7 +306,7 @@ fn detail_hero_card(
                 .center_y()
                 .child(status_badge(row_d.status_code, row_d.redirect_hops, p))
                 .child(title_block)
-                .child(if detail.has_raw_snapshot {
+                .child(if detail.has_raw_snapshot && vp.width >= 680.0 {
                     el().px(8.0)
                         .py(3.0)
                         .radius(6.0)
@@ -509,16 +457,17 @@ fn detail_hero_card(
 }
 
 fn detail_section_tabs_bar(
-    s: &State,
     detail: &PageInspectorData,
+    section: PageSection,
+    pane: PaneSlot,
     p: InkwakePalette,
     vp: ViewportLayout,
 ) -> El {
-    let tab = |key: &'static str, lbl: String, target: DetailSectionTab| {
-        hero_pill(key, &lbl, s.detail_section == target, p)
+    let tab = |key: &'static str, lbl: String, target: PageSection| {
+        hero_pill(key, &lbl, section == target, p)
             .h(28.0)
             .px(if vp.is_compact() { 9.0 } else { 12.0 })
-            .on_press(move |s: &mut State| s.detail_section = target)
+            .on_press(move |s: &mut State| s.set_page_section_in_pane(pane, target))
     };
 
     let mut bar = row()
@@ -537,7 +486,7 @@ fn detail_section_tabs_bar(
                     } else {
                         "Title, Content & SEO Audit".to_owned()
                     },
-                    DetailSectionTab::Overview,
+                    PageSection::Overview,
                 ))
                 .child(tab(
                     "detail-tab-inlinks",
@@ -546,7 +495,7 @@ fn detail_section_tabs_bar(
                     } else {
                         format!("Incoming Links ({})", detail.inlinks.len())
                     },
-                    DetailSectionTab::Inlinks,
+                    PageSection::Inlinks,
                 ))
                 .child(tab(
                     "detail-tab-outlinks",
@@ -555,7 +504,7 @@ fn detail_section_tabs_bar(
                     } else {
                         format!("Outgoing Links ({})", detail.outlinks.len())
                     },
-                    DetailSectionTab::Outlinks,
+                    PageSection::Outlinks,
                 )),
         );
     if vp.width >= 900.0 {
@@ -571,6 +520,8 @@ fn detail_section_tabs_bar(
 fn detail_overview_left(
     s: &State,
     detail: &PageInspectorData,
+    hops: &[PathHop],
+    pane: PaneSlot,
     p: InkwakePalette,
     vp: ViewportLayout,
 ) -> El {
@@ -582,13 +533,13 @@ fn detail_overview_left(
         .gap(14.0)
         .child(detail_title_and_metadata_card(s, detail, p))
         .child(detail_content_analysis_card(s, detail, p, vp))
-        .child(detail_bot_path_card(s, p));
+        .child(detail_bot_path_card(s, hops, pane, p));
 
     if !detail.redirect_chain.is_empty() {
         stack = stack.child(detail_redirect_card(s, detail, p));
     }
 
-    stack = stack.child(detail_links_preview_card(s, detail, p, vp));
+    stack = stack.child(detail_links_preview_card(s, detail, pane, p, vp));
 
     stack
         .scroll(ScrollSpec::default())
@@ -1026,8 +977,12 @@ fn detail_content_analysis_card(
         )
 }
 
-fn detail_bot_path_card(s: &State, p: InkwakePalette) -> El {
-    let hops = &s.shortest_path;
+fn detail_bot_path_card(
+    s: &State,
+    hops: &[PathHop],
+    pane: PaneSlot,
+    p: InkwakePalette,
+) -> El {
     let is_orphan = hops.len() == 1
         && hops[0]
             .anchor_text
@@ -1088,7 +1043,7 @@ fn detail_bot_path_card(s: &State, p: InkwakePalette) -> El {
                 .hover_fill(rgba(p.sea_soft))
                 .on_press(move |s: &mut State| {
                     if let Some(pid) = hop_pid {
-                        s.open_page_detail(pid);
+                        s.open_page_in_pane(pane, pid, OpenHint::Auto);
                     }
                 })
                 .child(
@@ -1219,6 +1174,7 @@ fn detail_redirect_card(s: &State, detail: &PageInspectorData, p: InkwakePalette
 fn detail_links_preview_card(
     s: &State,
     detail: &PageInspectorData,
+    pane: PaneSlot,
     p: InkwakePalette,
     vp: ViewportLayout,
 ) -> El {
@@ -1240,7 +1196,9 @@ fn detail_links_preview_card(
                     .label("All incoming links")
                     .focusable(true)
                     .cursor(Cursor::Pointer)
-                    .on_press(|s: &mut State| s.detail_section = DetailSectionTab::Inlinks)
+                    .on_press(move |s: &mut State| {
+                        s.set_page_section_in_pane(pane, PageSection::Inlinks);
+                    })
                     .child(text("View all ->").font(TY_MONO_SM).color(rgba(p.sea))),
             ),
     );
@@ -1271,7 +1229,9 @@ fn detail_links_preview_card(
                     .center_y()
                     .radius(4.0)
                     .hover_fill(rgba(p.sunk))
-                    .on_press(move |s: &mut State| s.open_page_by_url(&src_url))
+                    .on_press(move |s: &mut State| {
+                        s.open_page_by_url_in_pane(pane, &src_url, OpenHint::Auto);
+                    })
                     .child(
                         text(short_url_path(&inl.source_url))
                             .font(TY_MONO_SM)
@@ -1310,7 +1270,9 @@ fn detail_links_preview_card(
                     .label("All outgoing links")
                     .focusable(true)
                     .cursor(Cursor::Pointer)
-                    .on_press(|s: &mut State| s.detail_section = DetailSectionTab::Outlinks)
+                    .on_press(move |s: &mut State| {
+                        s.set_page_section_in_pane(pane, PageSection::Outlinks);
+                    })
                     .child(text("View all ->").font(TY_MONO_SM).color(rgba(p.sea))),
             ),
     );
@@ -1343,7 +1305,9 @@ fn detail_links_preview_card(
                     .focusable(true)
                     .cursor(Cursor::Pointer)
                     .hover_fill(rgba(p.sunk))
-                    .on_press(move |s: &mut State| s.open_page_by_url(&tgt_url));
+                    .on_press(move |s: &mut State| {
+                        s.open_page_by_url_in_pane(pane, &tgt_url, OpenHint::Auto);
+                    });
             }
             out_col = out_col.child(
                 r.child(
@@ -1390,7 +1354,12 @@ fn detail_links_preview_card(
 }
 
 /// Full-width dedicated Incoming Links tab table.
-fn detail_full_inlinks_view(s: &State, detail: &PageInspectorData, p: InkwakePalette) -> El {
+fn detail_full_inlinks_view(
+    s: &State,
+    detail: &PageInspectorData,
+    pane: PaneSlot,
+    p: InkwakePalette,
+) -> El {
     let divider = with_alpha(p.line_soft, 0.42);
     let content_count = detail
         .inlinks
@@ -1437,7 +1406,9 @@ fn detail_full_inlinks_view(s: &State, detail: &PageInspectorData, p: InkwakePal
                     .center_y()
                     .radius(6.0)
                     .hover_fill(rgba(p.sunk))
-                    .on_press(move |s: &mut State| s.open_page_by_url(&src_url))
+                    .on_press(move |s: &mut State| {
+                        s.open_page_by_url_in_pane(pane, &src_url, OpenHint::Auto);
+                    })
                     .child(
                         text(inl.source_url.clone())
                             .font(TY_MONO_SM)
@@ -1537,7 +1508,12 @@ fn detail_full_inlinks_view(s: &State, detail: &PageInspectorData, p: InkwakePal
 }
 
 /// Full-width dedicated Outgoing Links tab table.
-fn detail_full_outlinks_view(s: &State, detail: &PageInspectorData, p: InkwakePalette) -> El {
+fn detail_full_outlinks_view(
+    s: &State,
+    detail: &PageInspectorData,
+    pane: PaneSlot,
+    p: InkwakePalette,
+) -> El {
     let divider = with_alpha(p.line_soft, 0.42);
     let internal_count = detail.outlinks.iter().filter(|l| l.is_internal).count();
     let external_count = detail.outlinks.len().saturating_sub(internal_count);
@@ -1587,7 +1563,9 @@ fn detail_full_outlinks_view(s: &State, detail: &PageInspectorData, p: InkwakePa
                     .focusable(true)
                     .cursor(Cursor::Pointer)
                     .hover_fill(rgba(p.sunk))
-                    .on_press(move |s: &mut State| s.open_page_by_url(&tgt_url));
+                    .on_press(move |s: &mut State| {
+                        s.open_page_by_url_in_pane(pane, &tgt_url, OpenHint::Auto);
+                    });
             }
             list = list.child(
                 row_el
@@ -1696,12 +1674,13 @@ fn detail_full_outlinks_view(s: &State, detail: &PageInspectorData, p: InkwakePa
 fn detail_right_column(
     s: &State,
     detail: &PageInspectorData,
+    pane: PaneSlot,
     p: InkwakePalette,
     vp: ViewportLayout,
 ) -> El {
     let issues_card = detail_issues_card(s, detail, p);
     let benchmark_card = detail_benchmark_card(s, detail, p);
-    let cloud_card = detail_cloud_card(s, detail, p);
+    let cloud_card = detail_cloud_card(s, detail, pane, p);
 
     col()
         .key("detail-right-scroll")
@@ -1900,7 +1879,12 @@ fn detail_benchmark_card(s: &State, detail: &PageInspectorData, p: InkwakePalett
         )
 }
 
-fn detail_cloud_card(s: &State, detail: &PageInspectorData, p: InkwakePalette) -> El {
+fn detail_cloud_card(
+    s: &State,
+    detail: &PageInspectorData,
+    pane: PaneSlot,
+    p: InkwakePalette,
+) -> El {
     if let Some(ov) = &detail.overlay {
         let mut c = card_col("detail-cloud-card", s.dark, p)
             .w_full()
@@ -1974,9 +1958,11 @@ fn detail_cloud_card(s: &State, detail: &PageInspectorData, p: InkwakePalette) -
                     .gap(2.0)
                     .radius(6.0)
                     .fill(rgba(p.coral_soft))
-                    .on_press(move |s: &mut State| s.open_page_by_url(&comp_url))
+                    .on_press(move |s: &mut State| {
+                        s.open_page_by_url_in_pane(pane, &comp_url, OpenHint::InSplit);
+                    })
                     .child(
-                        text("CANNIBALIZATION PARTNER (CLICK TO INSPECT)")
+                        text("CANNIBALIZATION PARTNER (CLICK TO COMPARE SIDE-BY-SIDE)")
                             .font(TY_EYEBROW)
                             .color(rgba(p.coral)),
                     )
