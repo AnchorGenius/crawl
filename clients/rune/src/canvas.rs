@@ -2360,7 +2360,7 @@ pub fn template_cutaway_pane(
             .on_press(move |s: &mut State| s.drop_weir(weir_pat.clone())),
     );
 
-    let path_bar = panels::structural_path_bar(route, None, pane, p, vp, right_actions);
+    let path_bar = panels::structural_path_bar(s, route, None, pane, p, vp, right_actions);
 
     let summary_hero = hero_card_col("cutaway-summary-hero", s.dark, p)
         .w_full()
@@ -2658,6 +2658,7 @@ fn template_content_blueprint_card(
 
 /// Fallback view when a structural template route is missing from the active crawl run.
 pub fn template_missing_pane(
+    s: &State,
     label: &str,
     route: &WorkspaceRoute,
     dark: bool,
@@ -2665,7 +2666,7 @@ pub fn template_missing_pane(
     vp: ViewportLayout,
     pane: PaneSlot,
 ) -> El {
-    let path_bar = panels::structural_path_bar(route, None, pane, p, vp, el().size(1.0, 1.0));
+    let path_bar = panels::structural_path_bar(s, route, None, pane, p, vp, el().size(1.0, 1.0));
     col()
         .key("template-missing-shell")
         .w_full()

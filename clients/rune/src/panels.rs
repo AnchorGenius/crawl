@@ -15,8 +15,9 @@ use rune::{
 use crate::theme::{
     LayoutTier, TY_BRAND, TY_CARD_TITLE, TY_EYEBROW, TY_HERO, TY_LABEL, TY_MONO_SM, ViewportLayout,
     action_button, brand_emblem_tile, calm_heading, card_col, contract_meter, cta_shadow_color,
-    glint_dot, hard_shadow, health_ring_gauge, hero_card_col, ink_shadow_color, pill, rgba,
-    screentone_shape, section_heading, status_badge, verdict_tone_colors, with_alpha,
+    glint_dot, hard_shadow, health_ring_gauge, hero_card_col, icon_arrow_left, icon_arrow_right,
+    icon_arrow_up, icon_chevron_right, icon_home, ink_shadow_color, pill, rgba, screentone_shape,
+    section_heading, status_badge, verdict_tone_colors, with_alpha,
 };
 use crate::{OpticalLens, State, UnlockIntent};
 
@@ -387,7 +388,17 @@ pub fn workspace_tab_bar(
     let can_back = s.workspace.can_go_back(focused);
     let can_fwd = s.workspace.can_go_forward(focused);
 
-    let nav_arrow = |key: &'static str, lbl: &'static str, a11y: &'static str, enabled: bool| {
+    let nav_arrow = |key: &'static str, is_back: bool, a11y: &'static str, enabled: bool| {
+        let icon_color = if enabled {
+            rgba(p.ink)
+        } else {
+            with_alpha(p.muted, 0.34)
+        };
+        let glyph = if is_back {
+            icon_arrow_left(14.0, icon_color)
+        } else {
+            icon_arrow_right(14.0, icon_color)
+        };
         el().key(key)
             .role("button")
             .label(a11y)
@@ -397,52 +408,54 @@ pub fn workspace_tab_bar(
             } else {
                 Cursor::Default
             })
-            .h(22.0)
-            .w(22.0)
+            .h(28.0)
+            .w(30.0)
             .center()
-            .radius(5.0)
-            .hover_fill(if enabled {
+            .radius(6.0)
+            .fill(if enabled {
                 rgba(p.panel)
             } else {
                 Color::TRANSPARENT
             })
-            .child(
-                text(lbl).font(TY_MONO_SM).color(if enabled {
-                    rgba(p.ink)
+            .border(
+                1.0,
+                if enabled {
+                    with_alpha(p.line, if s.dark { 0.34 } else { 0.22 })
                 } else {
-                    with_alpha(p.muted, 0.45)
-                }),
+                    with_alpha(p.line_soft, if s.dark { 0.22 } else { 0.26 })
+                },
             )
+            .hover_fill(if enabled {
+                rgba(p.sea_soft)
+            } else {
+                Color::TRANSPARENT
+            })
+            .child(glyph)
     };
 
-    let mut tab_strip = row()
-        .key("ws-tab-strip")
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
+    let home_crawls_btn = row()
+        .key("ws-home-crawls")
+        .role("button")
+        .label("All Crawls & Dashboard Home")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .h(28.0)
+        .px(10.0)
+        .gap(6.0)
+        .center_y()
+        .radius(7.0)
+        .fill(rgba(p.panel))
+        .border(1.2, with_alpha(p.sea, if s.dark { 0.55 } else { 0.42 }))
+        .hover_fill(rgba(p.sea_soft))
+        .on_press(|s: &mut State| s.open_crawls_hub())
+        .child(icon_home(14.0, rgba(p.sea)))
+        .child(text("Crawls").font(TY_LABEL).color(rgba(p.sea)));
+
+    let nav_capsule = row()
         .gap(4.0)
         .center_y()
         .child(
-            el().key("ws-home-crawls")
-                .role("button")
-                .label("All Crawls & Launchpad")
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .h(24.0)
-                .px(8.0)
-                .center()
-                .radius(6.0)
-                .hover_fill(rgba(p.panel))
-                .on_press(|s: &mut State| s.open_crawls_hub())
-                .child(text("< Crawls").font(TY_LABEL).color(rgba(p.sea))),
-        )
-        .child(
-            el().w(1.0)
-                .h(14.0)
-                .fill(with_alpha(p.line, if s.dark { 0.28 } else { 0.18 })),
-        )
-        .child(
-            nav_arrow("ws-nav-back", "<", "Back (Alt+Left)", can_back).on_press(
+            nav_arrow("ws-nav-back", true, "Back (Alt+Left)", can_back).on_press(
                 move |s: &mut State| {
                     let pane = s.workspace.focused_pane;
                     s.go_back_in_pane(pane);
@@ -450,16 +463,26 @@ pub fn workspace_tab_bar(
             ),
         )
         .child(
-            nav_arrow("ws-nav-forward", ">", "Forward (Alt+Right)", can_fwd).on_press(
+            nav_arrow("ws-nav-forward", false, "Forward (Alt+Right)", can_fwd).on_press(
                 move |s: &mut State| {
                     let pane = s.workspace.focused_pane;
                     s.go_forward_in_pane(pane);
                 },
             ),
-        )
+        );
+
+    let mut tab_strip = row()
+        .key("ws-tab-strip")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(home_crawls_btn)
+        .child(nav_capsule)
         .child(
             el().w(1.0)
-                .h(14.0)
+                .h(18.0)
                 .fill(with_alpha(p.line, if s.dark { 0.28 } else { 0.18 })),
         );
 
@@ -496,11 +519,11 @@ pub fn workspace_tab_bar(
 
         let mut tab_el = row()
             .key(format!("ws-tab-{tid}"))
-            .h(24.0)
-            .px(7.0)
-            .gap(5.0)
+            .h(28.0)
+            .px(8.5)
+            .gap(6.0)
             .center_y()
-            .radius(6.0)
+            .radius(7.0)
             .fill(if is_focused {
                 rgba(p.paper)
             } else if is_visible {
@@ -630,10 +653,10 @@ pub fn workspace_tab_bar(
                 .label("Configure crawl profile")
                 .focusable(true)
                 .cursor(Cursor::Pointer)
-                .h(22.0)
-                .px(8.0)
+                .h(26.0)
+                .px(9.0)
                 .center()
-                .radius(5.0)
+                .radius(6.0)
                 .fill(rgba(p.panel))
                 .border(1.0, with_alpha(p.line, if s.dark { 0.24 } else { 0.14 }))
                 .hover_fill(rgba(p.sea_soft))
@@ -647,21 +670,21 @@ pub fn workspace_tab_bar(
             right = right
                 .child(
                     action_button("ws-split-swap", "Swap", false, p)
-                        .h(22.0)
-                        .px(8.0)
+                        .h(26.0)
+                        .px(9.0)
                         .on_press(|s: &mut State| s.workspace.swap_panes()),
                 )
                 .child(
                     pill("ws-split-toggle", "Split ON", true, p.sea, p.sea_soft, p)
-                        .h(22.0)
-                        .px(8.0)
+                        .h(26.0)
+                        .px(9.0)
                         .on_press(|s: &mut State| s.toggle_split()),
                 );
         } else {
             right = right.child(
                 action_button("ws-split-toggle", "|| Split", false, p)
-                    .h(22.0)
-                    .px(8.0)
+                    .h(26.0)
+                    .px(9.0)
                     .on_press(|s: &mut State| s.toggle_split()),
             );
         }
@@ -670,7 +693,7 @@ pub fn workspace_tab_bar(
     row()
         .key("workspace-tab-bar")
         .w_full()
-        .h(32.0)
+        .h(40.0)
         .px(12.0)
         .gap(8.0)
         .center_y()
@@ -682,8 +705,9 @@ pub fn workspace_tab_bar(
 }
 
 /// Shared Structural Up-Level Path Bar for Level 1 (Template) and Level 2 (Page) views.
-/// Deterministically climbs `Page -> Template -> Overview` instead of chronological browser history.
+/// Full clickable hierarchy: `Crawls Home > Active Crawl (Site Summary) > Template > Current Page`.
 pub fn structural_path_bar(
+    s: &State,
     route: &WorkspaceRoute,
     via_url: Option<&str>,
     pane: PaneSlot,
@@ -700,12 +724,56 @@ pub fn structural_path_bar(
 
     if route.parent().is_some() {
         left = left.child(
-            action_button("pane-up-btn", "^ Up", false, p)
-                .h(26.0)
+            row()
+                .key("pane-up-btn")
+                .role("button")
+                .label("Go up one level")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .h(28.0)
                 .px(9.0)
-                .on_press(move |s: &mut State| s.go_up_in_pane(pane)),
+                .gap(5.0)
+                .center_y()
+                .radius(7.0)
+                .fill(rgba(p.panel))
+                .border(1.0, with_alpha(p.line, if s.dark { 0.34 } else { 0.22 }))
+                .hover_fill(rgba(p.sea_soft))
+                .on_press(move |s: &mut State| s.go_up_in_pane(pane))
+                .child(icon_arrow_up(13.0, rgba(p.ink)))
+                .child(text("Up").font(TY_LABEL).color(rgba(p.ink2))),
         );
     }
+
+    let chev_c = with_alpha(p.muted, 0.55);
+
+    // Full clickable breadcrumb root back to Crawls Dashboard Home
+    if !vp.is_compact() {
+        left = left
+            .child(
+                row()
+                    .key("crumb-crawls-home")
+                    .role("button")
+                    .label("Go to Crawls Home")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .h(26.0)
+                    .px(8.0)
+                    .gap(5.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(rgba(p.sunk))
+                    .hover_fill(rgba(p.sea_soft))
+                    .on_press(|s: &mut State| s.open_crawls_hub())
+                    .child(icon_home(12.5, rgba(p.sea)))
+                    .child(text("Crawls").font(TY_MONO_SM).color(rgba(p.sea))),
+            )
+            .child(icon_chevron_right(11.0, chev_c));
+    }
+
+    let active_host = s
+        .active_run()
+        .map(|r| short_host_label(&r.start_url))
+        .filter(|h| !h.is_empty());
 
     let crumbs = route.structural_path();
     for (idx, crumb) in crumbs.into_iter().enumerate() {
@@ -714,12 +782,23 @@ pub fn structural_path_bar(
             continue;
         }
         if idx > 0 {
-            left = left.child(text("/").font(TY_MONO_SM).color(rgba(p.muted)));
+            left = left.child(icon_chevron_right(11.0, chev_c));
         }
+        let display_lbl = if idx == 0 && !crumb.is_current {
+            active_host
+                .clone()
+                .unwrap_or_else(|| crumb.label.clone())
+        } else {
+            crumb
+                .label
+                .strip_prefix("Template: ")
+                .unwrap_or(&crumb.label)
+                .to_owned()
+        };
         if crumb.is_current {
             left = left.child(
-                text(crumb.label)
-                    .font(TY_MONO_SM)
+                text(display_lbl)
+                    .font(TY_LABEL)
                     .color(rgba(p.ink))
                     .grow(1.0)
                     .shrink()
@@ -727,20 +806,25 @@ pub fn structural_path_bar(
             );
         } else {
             let target = crumb.target;
-            let lbl = crumb.label;
             left = left.child(
                 el().key(format!("crumb-{idx}"))
                     .role("button")
-                    .label(format!("Go to {lbl}"))
+                    .label(format!("Go to {display_lbl}"))
                     .focusable(true)
                     .cursor(Cursor::Pointer)
-                    .px(7.0)
-                    .py(3.0)
-                    .radius(5.0)
+                    .h(26.0)
+                    .px(8.0)
+                    .center()
+                    .radius(6.0)
                     .fill(rgba(p.sunk))
                     .hover_fill(rgba(p.sea_soft))
                     .on_press(move |s: &mut State| s.navigate_crumb_in_pane(pane, target.clone()))
-                    .child(text(lbl).font(TY_MONO_SM).color(rgba(p.sea)).truncate()),
+                    .child(
+                        text(display_lbl)
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.sea))
+                            .truncate(),
+                    ),
             );
         }
     }

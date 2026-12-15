@@ -585,3 +585,200 @@ pub fn contract_meter(key: &'static str, label: &'static str, pct: f32, p: Inkwa
                 .w(36.0),
         )
 }
+
+/// Crisp GPU stroke Home / Crawls Dashboard icon (scaled cleanly from 16x16 viewBox).
+pub fn icon_home(size: f32, color: Color) -> El {
+    canvas_with(move |bounds, _| {
+        let s = bounds[0].min(bounds[1]) / 16.0;
+        let sw = (1.65 * s).max(1.2);
+        let roof = format!(
+            "M {:.2} {:.2} L {:.2} {:.2} L {:.2} {:.2}",
+            2.2 * s,
+            7.7 * s,
+            8.0 * s,
+            2.4 * s,
+            13.8 * s,
+            7.7 * s
+        );
+        let walls = format!(
+            "M {:.2} {:.2} L {:.2} {:.2} L {:.2} {:.2} L {:.2} {:.2}",
+            4.0 * s,
+            6.6 * s,
+            4.0 * s,
+            13.4 * s,
+            12.0 * s,
+            13.4 * s,
+            12.0 * s,
+            6.6 * s
+        );
+        let door = format!(
+            "M {:.2} {:.2} L {:.2} {:.2} L {:.2} {:.2} L {:.2} {:.2}",
+            6.7 * s,
+            13.4 * s,
+            6.7 * s,
+            9.6 * s,
+            9.3 * s,
+            9.6 * s,
+            9.3 * s,
+            13.4 * s
+        );
+        Shape::new()
+            .stroke_svg(&roof, sw, LineCap::Round, color)
+            .stroke_svg(&walls, sw, LineCap::Round, color)
+            .stroke_svg(&door, sw * 0.9, LineCap::Round, color)
+    })
+    .size(size, size)
+}
+
+/// Crisp GPU stroke Back Arrow icon (<-).
+pub fn icon_arrow_left(size: f32, color: Color) -> El {
+    canvas_with(move |bounds, _| {
+        let s = bounds[0].min(bounds[1]) / 16.0;
+        let sw = (1.75 * s).max(1.25);
+        let stem = format!(
+            "M {:.2} {:.2} L {:.2} {:.2}",
+            13.0 * s,
+            8.0 * s,
+            3.4 * s,
+            8.0 * s
+        );
+        let head = format!(
+            "M {:.2} {:.2} L {:.2} {:.2} L {:.2} {:.2}",
+            7.4 * s,
+            3.8 * s,
+            3.2 * s,
+            8.0 * s,
+            7.4 * s,
+            12.2 * s
+        );
+        Shape::new()
+            .stroke_svg(&stem, sw, LineCap::Round, color)
+            .stroke_svg(&head, sw, LineCap::Round, color)
+    })
+    .size(size, size)
+}
+
+/// Crisp GPU stroke Forward Arrow icon (->).
+pub fn icon_arrow_right(size: f32, color: Color) -> El {
+    canvas_with(move |bounds, _| {
+        let s = bounds[0].min(bounds[1]) / 16.0;
+        let sw = (1.75 * s).max(1.25);
+        let stem = format!(
+            "M {:.2} {:.2} L {:.2} {:.2}",
+            3.0 * s,
+            8.0 * s,
+            12.6 * s,
+            8.0 * s
+        );
+        let head = format!(
+            "M {:.2} {:.2} L {:.2} {:.2} L {:.2} {:.2}",
+            8.6 * s,
+            3.8 * s,
+            12.8 * s,
+            8.0 * s,
+            8.6 * s,
+            12.2 * s
+        );
+        Shape::new()
+            .stroke_svg(&stem, sw, LineCap::Round, color)
+            .stroke_svg(&head, sw, LineCap::Round, color)
+    })
+    .size(size, size)
+}
+
+/// Crisp GPU stroke Up-Level Arrow icon.
+pub fn icon_arrow_up(size: f32, color: Color) -> El {
+    canvas_with(move |bounds, _| {
+        let s = bounds[0].min(bounds[1]) / 16.0;
+        let sw = (1.75 * s).max(1.25);
+        let stem = format!(
+            "M {:.2} {:.2} L {:.2} {:.2}",
+            8.0 * s,
+            13.0 * s,
+            8.0 * s,
+            3.4 * s
+        );
+        let head = format!(
+            "M {:.2} {:.2} L {:.2} {:.2} L {:.2} {:.2}",
+            3.8 * s,
+            7.4 * s,
+            8.0 * s,
+            3.2 * s,
+            12.2 * s,
+            7.4 * s
+        );
+        Shape::new()
+            .stroke_svg(&stem, sw, LineCap::Round, color)
+            .stroke_svg(&head, sw, LineCap::Round, color)
+    })
+    .size(size, size)
+}
+
+/// Crisp GPU stroke Breadcrumb Chevron separator (>).
+pub fn icon_chevron_right(size: f32, color: Color) -> El {
+    canvas_with(move |bounds, _| {
+        let s = bounds[0].min(bounds[1]) / 16.0;
+        let sw = (1.6 * s).max(1.1);
+        let path = format!(
+            "M {:.2} {:.2} L {:.2} {:.2} L {:.2} {:.2}",
+            6.0 * s,
+            3.6 * s,
+            10.4 * s,
+            8.0 * s,
+            6.0 * s,
+            12.4 * s
+        );
+        Shape::new().stroke_svg(&path, sw, LineCap::Round, color)
+    })
+    .size(size, size)
+}
+
+/// Crisp GPU stroke Chain-Link icon for inline linked-content badges.
+pub fn icon_link(size: f32, color: Color) -> El {
+    canvas_with(move |bounds, _| {
+        let s = bounds[0].min(bounds[1]) / 16.0;
+        let sw = (1.55 * s).max(1.1);
+        let left_loop = format!(
+            "M {:.2} {:.2} L {:.2} {:.2} C {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} L {:.2} {:.2}",
+            6.6 * s,
+            10.6 * s,
+            4.8 * s,
+            12.4 * s,
+            3.2 * s,
+            13.6 * s,
+            1.6 * s,
+            11.4 * s,
+            3.4 * s,
+            9.6 * s,
+            5.2 * s,
+            7.8 * s
+        );
+        let right_loop = format!(
+            "M {:.2} {:.2} L {:.2} {:.2} C {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} L {:.2} {:.2}",
+            9.4 * s,
+            5.4 * s,
+            11.2 * s,
+            3.6 * s,
+            12.8 * s,
+            2.4 * s,
+            14.4 * s,
+            4.6 * s,
+            12.6 * s,
+            6.4 * s,
+            10.8 * s,
+            8.2 * s
+        );
+        let bridge = format!(
+            "M {:.2} {:.2} L {:.2} {:.2}",
+            6.2 * s,
+            9.8 * s,
+            9.8 * s,
+            6.2 * s
+        );
+        Shape::new()
+            .stroke_svg(&left_loop, sw, LineCap::Round, color)
+            .stroke_svg(&right_loop, sw, LineCap::Round, color)
+            .stroke_svg(&bridge, sw, LineCap::Round, color)
+    })
+    .size(size, size)
+}

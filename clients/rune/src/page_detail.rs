@@ -331,7 +331,7 @@ fn detail_top_nav(
         }),
     );
 
-    panels::structural_path_bar(route, via_url, pane, p, vp, right)
+    panels::structural_path_bar(s, route, via_url, pane, p, vp, right)
 }
 
 /// Calm, compact Page Masthead:

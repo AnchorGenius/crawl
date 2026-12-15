@@ -129,6 +129,7 @@ pub struct State {
     pub page_cache: HashMap<i64, CachedPageDetail>,
     pub detail_show_all_tech: bool,
     pub expanded_content_sections: HashSet<usize>,
+    pub content_links_only: bool,
     pub template_blueprints: HashMap<String, TemplateContentBlueprint>,
 
     // Live 5-URL Verify state
@@ -234,6 +235,7 @@ impl State {
             page_cache: HashMap::new(),
             detail_show_all_tech: false,
             expanded_content_sections: HashSet::new(),
+            content_links_only: false,
             template_blueprints: HashMap::new(),
             verify_in_progress: false,
             last_verify: None,
@@ -1024,6 +1026,7 @@ impl State {
         self.ledger_open = false;
         self.detail_show_all_tech = false;
         self.expanded_content_sections.clear();
+        self.content_links_only = false;
         self.workspace.open_from_pane(source_pane, route, hint);
     }
 
@@ -1035,6 +1038,16 @@ impl State {
 
     pub fn expand_content_section(&mut self, order: usize) {
         self.expanded_content_sections.insert(order);
+    }
+
+    pub fn expand_all_content_sections(&mut self, orders: &[usize]) {
+        for &ord in orders {
+            self.expanded_content_sections.insert(ord);
+        }
+    }
+
+    pub fn collapse_all_content_sections(&mut self) {
+        self.expanded_content_sections.clear();
     }
 
     pub fn open_page_by_url_in_pane(
@@ -1727,7 +1740,7 @@ fn render_pane(
             if let Some(tpl) = s.sounding.templates.iter().find(|t| t.id == *template_id) {
                 canvas::template_cutaway_pane(s, tpl, &route, p, pane_vp, pane)
             } else {
-                canvas::template_missing_pane(template_id, &route, s.dark, p, pane_vp, pane)
+                canvas::template_missing_pane(s, template_id, &route, s.dark, p, pane_vp, pane)
             }
         }
         WorkspaceRoute::Page {
@@ -1746,7 +1759,7 @@ fn render_pane(
             pane_vp,
         ),
         WorkspaceRoute::Ledger { .. } => {
-            canvas::template_missing_pane("URL Ledger", &route, s.dark, p, pane_vp, pane)
+            canvas::template_missing_pane(s, "URL Ledger", &route, s.dark, p, pane_vp, pane)
         }
     };
 
@@ -1988,6 +2001,12 @@ fn spec() -> AppSpec<State> {
                 *s = State::seeded_page_history(true, PageSection::History)
             }),
             ("page-content", |s| *s = State::seeded_page_content(false)),
+            ("page-content-expanded", |s| {
+                let mut st = State::seeded_page_content(false);
+                st.expand_content_section(2);
+                st.expand_content_section(3);
+                *s = st;
+            }),
             ("page-content-dark", |s| *s = State::seeded_page_content(true)),
             ("cutaway-blueprint", |s| {
                 *s = State::seeded_cutaway_blueprint(false)
@@ -2674,7 +2693,7 @@ mod tests {
         let mut rt = Runtime::new(
             State::seeded_page_content(false),
             view,
-            (1340.0, 920.0),
+            (1340.0, 1280.0),
             Env {
                 system_dark: false,
                 scale: 1.0,
@@ -2683,10 +2702,15 @@ mod tests {
         rt.frame(0.0);
 
         assert!(rt.find("detail-tab-content").is_some());
+        assert!(rt.find("crumb-crawls-home").is_some());
         assert!(rt.find("content-metrics-strip").is_some());
+        assert!(rt.find("content-flow-minimap").is_some());
+        assert!(rt.find("content-linked-targets-card").is_some());
         assert!(rt.find("content-lints-card").is_some());
         assert!(rt.find("content-terms-card").is_some());
         assert!(rt.find("content-outline-tree").is_some());
+        assert!(rt.find("content-filter-links").is_some());
+        assert!(rt.find("content-expand-all").is_some());
         assert!(rt.find("content-chrome-headings").is_some());
         assert!(rt.find("content-sec-body-2").is_none());
 
@@ -2695,6 +2719,29 @@ mod tests {
         rt.pointer_up(sx, sy);
         rt.frame(1.0 / 60.0);
         assert!(rt.find("content-sec-body-2").is_some());
+        assert!(rt.find("content-sec-highlights-2").is_some());
+
+        // Clicking Crawls breadcrumb returns cleanly to Crawls Dashboard Home
+        let (hx, hy) = rt.find("crumb-crawls-home").expect("crawls home crumb");
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.cold_start_mode);
+        assert!(rt.find("cold-start-sheet").is_some());
+
+        // Clicking Return to active crawl restores the exact open Content tab
+        let (rx, ry) = rt
+            .find("return-active-crawl-btn")
+            .expect("return to active crawl button");
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.cold_start_mode);
+        let (ex, ey) = rt.find("content-expand-all").expect("expand all button");
+        rt.pointer_down(ex, ey);
+        rt.pointer_up(ex, ey);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("content-sec-body-3").is_some());
 
         // Clicking a lint linked to a specific section expands that section cleanly
         let active_pid = rt
