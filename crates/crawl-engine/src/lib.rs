@@ -1,3 +1,7 @@
+pub mod content;
+pub mod content_dom;
+pub mod content_signals;
+pub mod content_types;
 pub mod crawler;
 pub mod js_renderer;
 pub mod parser;
@@ -6,6 +10,16 @@ pub mod robots;
 pub mod sitemap;
 pub mod types;
 
+pub use content::{analyze_content_html, decompress_snapshot_utf8};
+pub use content_dom::extract_dom_content;
+pub use content_signals::{diff_content_sections, enrich_content_signals};
+pub use content_types::{
+    ChromeHeading, ChunkFitness, ContentAnalysis, ContentBoundaryKind, ContentLint,
+    ContentLintSeverity, ContentSection, DuplicateLinkTarget, HeadingCountBreakdown,
+    PassageReadiness, ReadabilityStats, SectionDiff, SectionDiffKind, SectionElements, SectionLink,
+    TemplateContentBlueprint, TemplatePageOutlier, TemplateSectionConsensus, TermAlignment,
+    TermSignal,
+};
 pub use crawler::{CrawlEngine, CrawlError, LiveWeirs};
 pub use js_renderer::{CHROME_BIN_ENV, JsBrowserRenderer, detect_chrome_binary};
 pub use renderer::{FetchOutcome, HttpRenderer, PageRenderer, RenderError};

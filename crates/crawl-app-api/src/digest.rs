@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    IssueSeverity, PageHistoryReport, PageInspectorData, PathHop, SoundingReport, VerdictTone,
-    human_issue_label,
+    ContentAnalysis, IssueSeverity, PageHistoryReport, PageInspectorData, PathHop, SoundingReport,
+    VerdictTone, human_issue_label,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +41,19 @@ pub struct PageDigest {
 }
 
 impl PageDigest {
+    /// Compute digest including deterministic content lints when available.
+    ///
+    /// Enriched in slice `ca/3-store`.
+    pub fn compute_with_content(
+        detail: &PageInspectorData,
+        hops: &[PathHop],
+        site: &SoundingReport,
+        history: Option<&PageHistoryReport>,
+        _content: Option<&ContentAnalysis>,
+    ) -> Self {
+        Self::compute(detail, hops, site, history)
+    }
+
     pub fn compute(
         detail: &PageInspectorData,
         hops: &[PathHop],

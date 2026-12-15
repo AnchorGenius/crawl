@@ -13,6 +13,7 @@ pub const MAX_JUMP_HISTORY: usize = 32;
 pub enum PageSection {
     #[default]
     Overview,
+    Content,
     Inlinks,
     Outlinks,
     History,

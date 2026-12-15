@@ -197,6 +197,14 @@ pub fn page_detail_view(
                     flow = flow.child(detail_redirect_card(s, detail, p));
                 }
             }
+            PageSection::Content => {
+                flow = flow.child(
+                    card_col("detail-content-placeholder", s.dark, p)
+                        .w_full()
+                        .padding(16.0)
+                        .child(text("Content analysis loading...").font(TY_LABEL).color(rgba(p.muted))),
+                );
+            }
             PageSection::Inlinks => {
                 flow = flow.child(detail_full_inlinks_view(s, detail, pane, p).min_h(360.0));
             }
@@ -237,6 +245,12 @@ pub fn page_detail_view(
                 p,
             ))
             .child(detail_right_column(s, detail, hops, history, pane, p, vp)),
+        PageSection::Content => card_col("detail-content-placeholder", s.dark, p)
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .padding(16.0)
+            .child(text("Content analysis loading...").font(TY_LABEL).color(rgba(p.muted))),
         PageSection::Inlinks => detail_full_inlinks_view(s, detail, pane, p),
         PageSection::Outlinks => detail_full_outlinks_view(s, detail, pane, p),
         PageSection::History => detail_full_history_view(s, detail, history, pane, p, vp),

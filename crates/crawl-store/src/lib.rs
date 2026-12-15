@@ -1,3 +1,4 @@
+pub mod content_store;
 pub mod history;
 pub mod sounding;
 
@@ -11,6 +12,13 @@ use rusqlite::{Connection, OptionalExtension, params, types::Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use crawl_engine::{
+    ChromeHeading, ChunkFitness, ContentAnalysis, ContentBoundaryKind, ContentLint,
+    ContentLintSeverity, ContentSection, DuplicateLinkTarget, HeadingCountBreakdown,
+    PassageReadiness, ReadabilityStats, SectionDiff, SectionDiffKind, SectionElements, SectionLink,
+    TemplateContentBlueprint, TemplatePageOutlier, TemplateSectionConsensus, TermAlignment,
+    TermSignal,
+};
 pub use history::{
     ChangeDirection, PageChangeItem, PageHistoryReport, PageRunDelta, PageRunSnapshot,
     PageTransitionEvent, assemble_page_history, format_relative_unix_ms, format_unix_ms_short,
@@ -1088,6 +1096,20 @@ impl CrawlStore {
     }
 
     /// Stamp explicit run timestamps (used for reproducible historical demos and imports).
+    /// Run deterministic content analysis on a page's stored gzipped HTML snapshot.
+    pub fn page_content_analysis(&self, page_id: i64) -> Result<Option<ContentAnalysis>, StoreError> {
+        content_store::load_page_content_analysis(&self.conn, page_id)
+    }
+
+    /// Build cross-page deterministic content blueprint for a template in `run_id`.
+    pub fn template_content_blueprint(
+        &self,
+        run_id: i64,
+        template_id: &str,
+    ) -> Result<TemplateContentBlueprint, StoreError> {
+        content_store::build_template_content_blueprint(&self.conn, run_id, template_id)
+    }
+
     pub fn set_run_timestamps(
         &self,
         run_id: i64,

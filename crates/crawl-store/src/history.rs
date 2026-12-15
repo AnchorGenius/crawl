@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use crawl_engine::PageIssue;
+use crawl_engine::{PageIssue, SectionDiff};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
@@ -53,6 +53,8 @@ pub struct PageTransitionEvent {
     pub to_page_id: i64,
     pub timestamp_unix_ms: i64,
     pub changes: Vec<PageChangeItem>,
+    #[serde(default)]
+    pub section_diffs: Vec<SectionDiff>,
 }
 
 /// Signed numeric delta between the currently viewed run snapshot and its immediate predecessor.
@@ -228,6 +230,7 @@ pub fn assemble_page_history(
             to_page_id: curr.page_id,
             timestamp_unix_ms: curr.started_at_unix_ms.max(curr.fetched_at_unix_ms),
             changes,
+            section_diffs: Vec::new(),
         });
     }
 

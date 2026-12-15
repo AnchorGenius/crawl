@@ -18,7 +18,12 @@ use tokio::sync::{broadcast, mpsc, watch};
 // Re-export only client-facing view models, query types, sync client, and config so UI clients
 // and CLI depend exclusively on `crawl-app-api`.
 pub use crawl_engine::{
-    CrawlConfig, CrawlPreset, IssueSeverity, PageIssue, detect_chrome_binary,
+    ChromeHeading, ChunkFitness, ContentAnalysis, ContentBoundaryKind, ContentLint,
+    ContentLintSeverity, ContentSection, CrawlConfig, CrawlPreset, DuplicateLinkTarget,
+    HeadingCountBreakdown, IssueSeverity, PageIssue, PassageReadiness, ReadabilityStats,
+    SectionDiff, SectionDiffKind, SectionElements, SectionLink, TemplateContentBlueprint,
+    TemplatePageOutlier, TemplateSectionConsensus, TermAlignment, TermSignal,
+    analyze_content_html, detect_chrome_binary,
 };
 pub use crawl_store::{
     AnomalyBucket, BridgeSimulation, CannibalizationArc, ChangeDirection, CrawlDiff, DEPTH_LABELS,
@@ -784,6 +789,22 @@ impl AppHandle {
     ) -> Result<PageHistoryReport, AppError> {
         let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
         Ok(store.page_history(url, active_run_id)?)
+    }
+
+    /// Deterministic content structure analysis parsed from a stored page's raw HTML snapshot.
+    pub fn page_content_analysis(&self, page_id: i64) -> Result<Option<ContentAnalysis>, AppError> {
+        let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+        Ok(store.page_content_analysis(page_id)?)
+    }
+
+    /// Cross-page deterministic content blueprint (consensus headings & outliers) for a template.
+    pub fn template_content_blueprint(
+        &self,
+        run_id: i64,
+        template_id: &str,
+    ) -> Result<TemplateContentBlueprint, AppError> {
+        let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+        Ok(store.template_content_blueprint(run_id, template_id)?)
     }
 
     pub fn find_page_id_by_url(&self, run_id: i64, url: &str) -> Result<Option<i64>, AppError> {
