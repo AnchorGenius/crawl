@@ -852,62 +852,86 @@ fn content_outline_tree(
                     .truncate(),
             );
 
-            let mut right = row().gap(8.0).center_y();
-
-            // Proportional word-weight bar on medium+ screens
-            if vp.width >= 760.0 {
-                let ratio = (sec.word_count as f32 / max_words as f32).clamp(0.04, 1.0);
-                let bar_c = if sec.chunk_fitness == ChunkFitness::Dense {
-                    rgba(p.warn)
-                } else {
-                    with_alpha(p.ink2, if s.dark { 0.45 } else { 0.32 })
-                };
-                right = right.child(
-                    row()
-                        .w(48.0)
-                        .h(5.0)
-                        .radius(3.0)
-                        .fill(rgba(p.panel))
-                        .child(el().grow(ratio).h_full().radius(3.0).fill(bar_c))
-                        .child(el().grow((1.0 - ratio).max(0.0)).h_full()),
-                );
-            }
-
-            right = right.child(
-                text(format!("{}w · ~{}t", sec.word_count, sec.estimated_tokens))
-                    .font(TY_MONO_SM)
-                    .color(with_alpha(p.muted, 0.72)),
-            );
-
+            let is_container_heading = sec.word_count == 0
+                && ca
+                    .sections
+                    .iter()
+                    .any(|child| child.parent_order == Some(sec.order));
             let elem_txt = element_counters_summary(sec);
-            if !elem_txt.is_empty() && vp.width >= 960.0 {
-                right = right.child(
-                    text(elem_txt.clone())
-                        .font(TY_MONO_SM)
-                        .color(with_alpha(p.muted, 0.72)),
-                );
-            }
 
-            let link_starved = sec.internal_link_count == 0 && sec.word_count >= 300;
-            if link_starved {
+            let mut right = row().gap(10.0).center_y();
+
+            if is_container_heading {
                 right = right.child(
-                    el().px(6.0)
-                        .py(2.0)
-                        .radius(4.0)
-                        .fill(rgba(p.warn_soft))
-                        .border(1.0, with_alpha(p.warn, 0.55))
-                        .child(text("0 int").font(TY_MONO_SM).color(rgba(p.warn))),
+                    text(if sec.level == 1 {
+                        "Page title"
+                    } else {
+                        "Section group"
+                    })
+                    .font(TY_MONO_SM)
+                    .color(with_alpha(p.muted, 0.65)),
                 );
             } else {
-                right = right.child(
-                    text(format!("{} int", sec.internal_link_count))
-                        .font(TY_MONO_SM)
-                        .color(with_alpha(p.muted, 0.72)),
-                );
-            }
+                // Proportional word-weight bar on medium+ screens
+                if vp.width >= 760.0 {
+                    let ratio = (sec.word_count as f32 / max_words as f32).clamp(0.04, 1.0);
+                    let bar_c = if sec.chunk_fitness == ChunkFitness::Dense {
+                        rgba(p.warn)
+                    } else {
+                        with_alpha(p.ink2, if s.dark { 0.45 } else { 0.32 })
+                    };
+                    right = right.child(
+                        row()
+                            .w(48.0)
+                            .h(5.0)
+                            .radius(3.0)
+                            .fill(rgba(p.panel))
+                            .child(el().grow(ratio).h_full().radius(3.0).fill(bar_c))
+                            .child(el().grow((1.0 - ratio).max(0.0)).h_full()),
+                    );
+                }
 
-            if vp.width >= 640.0 {
-                right = right.child(chunk_fitness_badge(sec.chunk_fitness, p));
+                right = right.child(
+                    text(format!("{}w · ~{}t", sec.word_count, sec.estimated_tokens))
+                        .font(TY_MONO_SM)
+                        .color(with_alpha(p.muted, 0.75)),
+                );
+
+                if !elem_txt.is_empty() && vp.width >= 960.0 {
+                    right = right.child(
+                        el().px(5.5)
+                            .py(1.5)
+                            .radius(4.0)
+                            .fill(rgba(p.panel))
+                            .child(
+                                text(elem_txt.clone())
+                                    .font(TY_MONO_SM)
+                                    .color(with_alpha(p.muted, 0.78)),
+                            ),
+                    );
+                }
+
+                let link_starved = sec.internal_link_count == 0 && sec.word_count >= 300;
+                if link_starved {
+                    right = right.child(
+                        el().px(6.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .fill(rgba(p.warn_soft))
+                            .border(1.0, with_alpha(p.warn, 0.55))
+                            .child(text("0 int").font(TY_MONO_SM).color(rgba(p.warn))),
+                    );
+                } else {
+                    right = right.child(
+                        text(format!("{} int", sec.internal_link_count))
+                            .font(TY_MONO_SM)
+                            .color(with_alpha(p.muted, 0.72)),
+                    );
+                }
+
+                if vp.width >= 640.0 {
+                    right = right.child(chunk_fitness_badge(sec.chunk_fitness, p));
+                }
             }
 
             right = right.child(

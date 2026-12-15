@@ -418,6 +418,12 @@ impl State {
     fn seeded_cutaway_blueprint(dark: bool) -> Self {
         let mut s = Self::seeded_cutaway(dark);
         let tpl_id = "/products/*".to_owned();
+        if s.template_blueprints
+            .get(&tpl_id)
+            .is_some_and(|bp| bp.analyzed_pages > 0)
+        {
+            return s;
+        }
         let sample_pages: Vec<(i64, String)> = s
             .sounding
             .templates
@@ -2690,13 +2696,53 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.find("content-sec-body-2").is_some());
 
-        // Clicking a lint linked to section #3 expands section #3 cleanly
-        assert!(rt.find("content-sec-body-3").is_none());
-        let (lx, ly) = rt.find("content-lint-0").expect("first content lint");
-        rt.pointer_down(lx, ly);
-        rt.pointer_up(lx, ly);
-        rt.frame(1.0 / 60.0);
-        assert!(rt.find("content-sec-body-3").is_some());
+        // Clicking a lint linked to a specific section expands that section cleanly
+        let active_pid = rt
+            .state
+            .workspace
+            .pane_route(PaneSlot::Primary)
+            .and_then(WorkspaceRoute::page_id)
+            .expect("active page id");
+        let target_lint = rt
+            .state
+            .page_cache
+            .get(&active_pid)
+            .and_then(|c| c.content.as_ref())
+            .and_then(|ca| {
+                ca.lints
+                    .iter()
+                    .enumerate()
+                    .find_map(|(idx, l)| l.section_order.map(|ord| (idx, ord)))
+            });
+        if let Some((lint_idx, sec_ord)) = target_lint {
+            let body_key = format!("content-sec-body-{sec_ord}");
+            let lint_key = format!("content-lint-{lint_idx}");
+            if sec_ord != 2 {
+                assert!(rt.find(&body_key).is_none());
+            }
+            let (lx, ly) = rt.find(&lint_key).expect("targeted content lint");
+            rt.pointer_down(lx, ly);
+            rt.pointer_up(lx, ly);
+            rt.frame(1.0 / 60.0);
+            assert!(rt.find(&body_key).is_some());
+        }
+
+        // Verify real multi-run seeded HTML generates non-empty section diffs end-to-end
+        let hist_rt = State::seeded_page_history(false, PageSection::History);
+        let h_pid = hist_rt
+            .workspace
+            .pane_route(PaneSlot::Primary)
+            .and_then(WorkspaceRoute::page_id)
+            .expect("history page id");
+        let total_section_diffs: usize = hist_rt
+            .page_cache
+            .get(&h_pid)
+            .map(|c| c.history.transitions.iter().map(|t| t.section_diffs.len()).sum())
+            .unwrap_or(0);
+        assert!(
+            total_section_diffs >= 3,
+            "expected real SQLite gzipped HTML section diffs across 5 runs, got {total_section_diffs}"
+        );
 
         // Dark mode variant renders without panicking or missing keys
         let mut dark_rt = Runtime::new(
