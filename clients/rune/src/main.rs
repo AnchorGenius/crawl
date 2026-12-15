@@ -13,21 +13,23 @@
 #![forbid(unsafe_code)]
 
 mod canvas;
+mod content_view;
 mod page_detail;
 mod panels;
 mod theme;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use crawl_app_api::{
     ActivityLevel, ActivityLog, AppEvent, AppHandle, BridgeSimulation, CloudSyncConfig, Command,
-    CrawlConfig, CrawlPreset, InkwakePalette, OpenHint, PageComparisonDelta, PageHistoryReport,
-    PageInspectorData, PageQuery, PageSection, PageSlice, PaneSlot, PathHop, RunRecord,
-    RunSilhouette, SortColumn, SoundingReport, StatusFilter, VerifyReport, WorkspaceRoute,
-    WorkspaceState, classify_url_template, detect_chrome_binary, short_host_label,
+    ContentAnalysis, CrawlConfig, CrawlPreset, InkwakePalette, OpenHint, PageComparisonDelta,
+    PageHistoryReport, PageInspectorData, PageQuery, PageSection, PageSlice, PaneSlot, PathHop,
+    RunRecord, RunSilhouette, SortColumn, SoundingReport, StatusFilter, TemplateContentBlueprint,
+    TemplatePageOutlier, TemplateSectionConsensus, VerifyReport, WorkspaceRoute, WorkspaceState,
+    classify_url_template, detect_chrome_binary, short_host_label,
 };
 use rune::{App, AppSpec, Cx, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, spacer};
 
@@ -38,6 +40,7 @@ pub struct CachedPageDetail {
     pub inspector: PageInspectorData,
     pub shortest_path: Vec<PathHop>,
     pub history: PageHistoryReport,
+    pub content: Option<ContentAnalysis>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -125,6 +128,8 @@ pub struct State {
     pub workspace: WorkspaceState,
     pub page_cache: HashMap<i64, CachedPageDetail>,
     pub detail_show_all_tech: bool,
+    pub expanded_content_sections: HashSet<usize>,
+    pub template_blueprints: HashMap<String, TemplateContentBlueprint>,
 
     // Live 5-URL Verify state
     pub verify_in_progress: bool,
@@ -228,6 +233,8 @@ impl State {
             workspace: WorkspaceState::new(),
             page_cache: HashMap::new(),
             detail_show_all_tech: false,
+            expanded_content_sections: HashSet::new(),
+            template_blueprints: HashMap::new(),
             verify_in_progress: false,
             last_verify: None,
             ledger_open: false,
@@ -386,6 +393,120 @@ impl State {
     fn seeded_cutaway(dark: bool) -> Self {
         let mut s = Self::seeded_sounding(dark, false);
         s.open_template_in_pane(PaneSlot::Primary, "/products/*".into(), OpenHint::Auto);
+        s
+    }
+
+    fn seeded_page_content(dark: bool) -> Self {
+        let mut s = Self::seeded_page_detail(dark, true);
+        s.set_page_section_in_pane(PaneSlot::Primary, PageSection::Content);
+        if let Some(pid) = s
+            .workspace
+            .pane_route(PaneSlot::Primary)
+            .and_then(WorkspaceRoute::page_id)
+            && let Some(cached) = s.page_cache.get_mut(&pid)
+            && cached
+                .content
+                .as_ref()
+                .is_none_or(|c| !c.has_source_html)
+        {
+            let url = cached.inspector.row.url.clone();
+            cached.content = Some(ContentAnalysis::demo_sample(&url));
+        }
+        s
+    }
+
+    fn seeded_cutaway_blueprint(dark: bool) -> Self {
+        let mut s = Self::seeded_cutaway(dark);
+        let tpl_id = "/products/*".to_owned();
+        let sample_pages: Vec<(i64, String)> = s
+            .sounding
+            .templates
+            .iter()
+            .find(|t| t.id == tpl_id)
+            .map(|t| {
+                t.sample_pages
+                    .iter()
+                    .map(|sp| (sp.page_id, sp.url.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let (p1_id, p1_url) = sample_pages
+            .first()
+            .cloned()
+            .or_else(|| s.slice.rows.first().map(|r| (r.id, r.url.clone())))
+            .unwrap_or((1, "https://example-shop.test/products/trail-runner-v4".into()));
+        let (p2_id, p2_url) = sample_pages
+            .get(1)
+            .cloned()
+            .or_else(|| s.slice.rows.get(1).map(|r| (r.id, r.url.clone())))
+            .unwrap_or((2, "https://example-shop.test/products/alpine-pack-28l".into()));
+
+        let bp = TemplateContentBlueprint {
+            template_id: tpl_id.clone(),
+            analyzed_pages: 8,
+            median_body_words: 790,
+            median_signal_ratio_pct: 78,
+            median_flesch: 64.2,
+            consensus_headings: vec![
+                TemplateSectionConsensus {
+                    normalized_heading: "overview & specs".into(),
+                    display_heading: "Overview & Specs".into(),
+                    level: 2,
+                    present_pages: 8,
+                    total_pages: 8,
+                    coverage_pct: 100,
+                    avg_words: 210,
+                },
+                TemplateSectionConsensus {
+                    normalized_heading: "key features".into(),
+                    display_heading: "Key Features".into(),
+                    level: 2,
+                    present_pages: 7,
+                    total_pages: 8,
+                    coverage_pct: 88,
+                    avg_words: 245,
+                },
+                TemplateSectionConsensus {
+                    normalized_heading: "sizing & fit guide".into(),
+                    display_heading: "Sizing & Fit Guide".into(),
+                    level: 2,
+                    present_pages: 6,
+                    total_pages: 8,
+                    coverage_pct: 75,
+                    avg_words: 190,
+                },
+                TemplateSectionConsensus {
+                    normalized_heading: "pricing & license".into(),
+                    display_heading: "Pricing & License".into(),
+                    level: 2,
+                    present_pages: 6,
+                    total_pages: 8,
+                    coverage_pct: 75,
+                    avg_words: 145,
+                },
+            ],
+            outliers: vec![
+                TemplatePageOutlier {
+                    page_id: p1_id,
+                    url: p1_url,
+                    body_words: 410,
+                    signal_ratio_pct: 66,
+                    missing_headings: vec!["Pricing & License".into()],
+                },
+                TemplatePageOutlier {
+                    page_id: p2_id,
+                    url: p2_url,
+                    body_words: 285,
+                    signal_ratio_pct: 52,
+                    missing_headings: vec![
+                        "Sizing & Fit Guide".into(),
+                        "Pricing & License".into(),
+                    ],
+                },
+            ],
+        };
+        s.template_blueprints.insert(tpl_id, bp);
         s
     }
 
@@ -646,6 +767,8 @@ impl State {
             };
             self.selected_page_id = None;
             self.page_cache.clear();
+            self.expanded_content_sections.clear();
+            self.template_blueprints.clear();
             self.workspace.reset_to_overview();
             return;
         };
@@ -736,12 +859,14 @@ impl State {
             .app
             .page_history(&inspector.row.url, page_run_id)
             .unwrap_or_default();
+        let content = self.app.page_content_analysis(page_id).ok().flatten();
         self.page_cache.insert(
             page_id,
             CachedPageDetail {
                 inspector,
                 shortest_path,
                 history,
+                content,
             },
         );
         true
@@ -765,12 +890,14 @@ impl State {
                     .app
                     .page_history(&inspector.row.url, page_run_id)
                     .unwrap_or_default();
+                let content = self.app.page_content_analysis(pid).ok().flatten();
                 self.page_cache.insert(
                     pid,
                     CachedPageDetail {
                         inspector,
                         shortest_path,
                         history,
+                        content,
                     },
                 );
             }
@@ -807,6 +934,8 @@ impl State {
         self.active_run_id = Some(run_id);
         self.workspace.reset_to_overview();
         self.page_cache.clear();
+        self.expanded_content_sections.clear();
+        self.template_blueprints.clear();
         self.ledger_template_scope = None;
         self.ledger_issue_scope = None;
         self.bridge_sim = None;
@@ -827,6 +956,18 @@ impl State {
         }
     }
 
+    pub fn ensure_template_blueprint_loaded(&mut self, template_id: &str) {
+        if self.template_blueprints.contains_key(template_id) {
+            return;
+        }
+        let Some(run_id) = self.active_run_id else {
+            return;
+        };
+        if let Ok(bp) = self.app.template_content_blueprint(run_id, template_id) {
+            self.template_blueprints.insert(template_id.to_owned(), bp);
+        }
+    }
+
     fn sync_template_scope(&mut self, template_id: &str) {
         self.ledger_template_scope = Some(template_id.to_owned());
         self.ledger_issue_scope = None;
@@ -838,6 +979,7 @@ impl State {
         {
             self.selected_cause_id = Some(cause.id.clone());
         }
+        self.ensure_template_blueprint_loaded(template_id);
         self.refresh_ledger();
     }
 
@@ -875,7 +1017,18 @@ impl State {
         self.selected_page_id = Some(page_id);
         self.ledger_open = false;
         self.detail_show_all_tech = false;
+        self.expanded_content_sections.clear();
         self.workspace.open_from_pane(source_pane, route, hint);
+    }
+
+    pub fn toggle_content_section(&mut self, order: usize) {
+        if !self.expanded_content_sections.remove(&order) {
+            self.expanded_content_sections.insert(order);
+        }
+    }
+
+    pub fn expand_content_section(&mut self, order: usize) {
+        self.expanded_content_sections.insert(order);
     }
 
     pub fn open_page_by_url_in_pane(
@@ -1346,6 +1499,8 @@ impl State {
                 self.cold_start_mode = false;
                 self.workspace.reset_to_overview();
                 self.page_cache.clear();
+                self.expanded_content_sections.clear();
+                self.template_blueprints.clear();
                 self.bridge_sim = None;
                 self.last_verify = None;
                 self.running = true;
@@ -1825,6 +1980,11 @@ fn spec() -> AppSpec<State> {
             }),
             ("page-history-dark", |s| {
                 *s = State::seeded_page_history(true, PageSection::History)
+            }),
+            ("page-content", |s| *s = State::seeded_page_content(false)),
+            ("page-content-dark", |s| *s = State::seeded_page_content(true)),
+            ("cutaway-blueprint", |s| {
+                *s = State::seeded_cutaway_blueprint(false)
             }),
             ("split-compare-runs", |s| {
                 *s = State::seeded_split_compare_runs(false)
@@ -2501,5 +2661,147 @@ mod tests {
         assert!(rt.state.workspace.is_split());
         assert!(rt.find("split-view-container").is_some());
         assert!(rt.find("page-comparison-delta").is_some());
+    }
+
+    #[test]
+    fn page_content_scene_renders_structure_and_expands_section_on_click() {
+        let mut rt = Runtime::new(
+            State::seeded_page_content(false),
+            view,
+            (1340.0, 920.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+
+        assert!(rt.find("detail-tab-content").is_some());
+        assert!(rt.find("content-metrics-strip").is_some());
+        assert!(rt.find("content-lints-card").is_some());
+        assert!(rt.find("content-terms-card").is_some());
+        assert!(rt.find("content-outline-tree").is_some());
+        assert!(rt.find("content-chrome-headings").is_some());
+        assert!(rt.find("content-sec-body-2").is_none());
+
+        let (sx, sy) = rt.find("content-sec-2").expect("section 2 row");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("content-sec-body-2").is_some());
+
+        // Clicking a lint linked to section #3 expands section #3 cleanly
+        assert!(rt.find("content-sec-body-3").is_none());
+        let (lx, ly) = rt.find("content-lint-0").expect("first content lint");
+        rt.pointer_down(lx, ly);
+        rt.pointer_up(lx, ly);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("content-sec-body-3").is_some());
+
+        // Dark mode variant renders without panicking or missing keys
+        let mut dark_rt = Runtime::new(
+            State::seeded_page_content(true),
+            view,
+            (1340.0, 920.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        dark_rt.frame(0.0);
+        assert!(dark_rt.find("content-metrics-strip").is_some());
+        assert!(dark_rt.find("content-terms-card").is_some());
+        assert!(dark_rt.find("content-outline-tree").is_some());
+    }
+
+    #[test]
+    fn cutaway_blueprint_scene_renders_consensus_and_outliers() {
+        let mut rt = Runtime::new(
+            State::seeded_cutaway_blueprint(false),
+            view,
+            (1340.0, 920.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+
+        assert!(rt.find("template-cutaway-pane").is_some());
+        assert!(rt.find("cutaway-content-blueprint").is_some());
+        assert!(rt.find("bp-consensus-0").is_some());
+        assert!(rt.find("bp-outlier-0").is_some());
+        assert!(rt.find("bp-outlier-1").is_some());
+
+        // Clicking an outlier page drills directly into Page Detail
+        let (ox, oy) = rt.find("bp-outlier-0").expect("first outlier row");
+        rt.pointer_down(ox, oy);
+        rt.pointer_up(ox, oy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("page-detail-view").is_some());
+    }
+
+    #[test]
+    fn history_section_diffs_render_in_preview_and_timeline() {
+        use crawl_app_api::{SectionDiff, SectionDiffKind};
+
+        let mut st = State::seeded_page_history(false, PageSection::Overview);
+        let pid = st
+            .workspace
+            .pane_route(PaneSlot::Primary)
+            .and_then(WorkspaceRoute::page_id)
+            .expect("active page id");
+        if let Some(cached) = st.page_cache.get_mut(&pid)
+            && let Some(tr) = cached.history.transitions.last_mut()
+        {
+            tr.section_diffs = vec![
+                SectionDiff {
+                    kind: SectionDiffKind::Added,
+                    level: 2,
+                    heading_text: "Pricing & Warranty".into(),
+                    word_diff: 140,
+                    internal_link_diff: 2,
+                    summary: "Added Pricing & Warranty".into(),
+                },
+                SectionDiff {
+                    kind: SectionDiffKind::Edited,
+                    level: 2,
+                    heading_text: "Sizing, Drop & Outsole Specs".into(),
+                    word_diff: 35,
+                    internal_link_diff: 0,
+                    summary: "Edited specs".into(),
+                },
+                SectionDiff {
+                    kind: SectionDiffKind::Removed,
+                    level: 3,
+                    heading_text: "Legacy Foam Notes".into(),
+                    word_diff: -85,
+                    internal_link_diff: 0,
+                    summary: "Removed legacy notes".into(),
+                },
+            ];
+        }
+
+        let mut rt = Runtime::new(
+            st,
+            view,
+            (1440.0, 900.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        assert!(rt.find("evo-secdiff-0").is_some());
+        assert!(rt.find("evo-secdiff-1").is_some());
+        assert!(rt.find("evo-secdiff-2").is_none(), "preview caps at 2 section diffs");
+
+        let (hx, hy) = rt.find("detail-tab-history").expect("history tab");
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("hist-secdiff-5-0-0").is_some());
+        assert!(rt.find("hist-secdiff-5-0-1").is_some());
+        assert!(rt.find("hist-secdiff-5-1-0").is_some());
     }
 }
