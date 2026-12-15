@@ -709,20 +709,22 @@ pub fn structural_path_bar(
 
     let crumbs = route.structural_path();
     for (idx, crumb) in crumbs.into_iter().enumerate() {
+        let show_current = !vp.is_compact() || idx == 0;
+        if crumb.is_current && !show_current {
+            continue;
+        }
         if idx > 0 {
             left = left.child(text("/").font(TY_MONO_SM).color(rgba(p.muted)));
         }
         if crumb.is_current {
-            if !vp.is_compact() || idx == 0 {
-                left = left.child(
-                    text(crumb.label)
-                        .font(TY_MONO_SM)
-                        .color(rgba(p.ink))
-                        .grow(1.0)
-                        .shrink()
-                        .truncate(),
-                );
-            }
+            left = left.child(
+                text(crumb.label)
+                    .font(TY_MONO_SM)
+                    .color(rgba(p.ink))
+                    .grow(1.0)
+                    .shrink()
+                    .truncate(),
+            );
         } else {
             let target = crumb.target;
             let lbl = crumb.label;

@@ -29,7 +29,7 @@ use crawl_app_api::{
     RunSilhouette, SortColumn, SoundingReport, StatusFilter, VerifyReport, WorkspaceRoute,
     WorkspaceState, classify_url_template, detect_chrome_binary, short_host_label,
 };
-use rune::{App, AppSpec, Cx, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row};
+use rune::{App, AppSpec, Cx, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, spacer};
 
 use crate::theme::{ViewportLayout, rgba, with_alpha};
 
@@ -124,6 +124,7 @@ pub struct State {
     // Pure Workspace Navigation Engine (Structural Hierarchy, Tabs, Split View) + Page Cache
     pub workspace: WorkspaceState,
     pub page_cache: HashMap<i64, CachedPageDetail>,
+    pub detail_show_all_tech: bool,
 
     // Live 5-URL Verify state
     pub verify_in_progress: bool,
@@ -226,6 +227,7 @@ impl State {
             outlier_tab: OutlierTab::Slowest,
             workspace: WorkspaceState::new(),
             page_cache: HashMap::new(),
+            detail_show_all_tech: false,
             verify_in_progress: false,
             last_verify: None,
             ledger_open: false,
@@ -438,6 +440,26 @@ impl State {
             .map(|r| r.id)
         {
             s.open_page_in_pane(PaneSlot::Primary, target, OpenHint::Auto);
+        }
+        s
+    }
+
+    fn seeded_page_caution(dark: bool) -> Self {
+        let mut s = Self::seeded_healthy_skewed(dark);
+        let target = s
+            .sounding
+            .slowest_pages
+            .first()
+            .map(|p| p.page_id)
+            .or_else(|| {
+                s.slice
+                    .rows
+                    .iter()
+                    .max_by_key(|r| r.response_time_ms)
+                    .map(|r| r.id)
+            });
+        if let Some(pid) = target {
+            s.open_page_in_pane(PaneSlot::Primary, pid, OpenHint::Auto);
         }
         s
     }
@@ -852,6 +874,7 @@ impl State {
         };
         self.selected_page_id = Some(page_id);
         self.ledger_open = false;
+        self.detail_show_all_tech = false;
         self.workspace.open_from_pane(source_pane, route, hint);
     }
 
@@ -1631,24 +1654,41 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Compact profile pill lives in the workspace tab bar whenever we are not showing the full config ribbon.
     let show_compact_cfg_in_tabs = split_active || !matches!(single_route, WorkspaceRoute::Overview);
 
-    let mut workspace = col()
-        .key("workspace-body")
-        .w_full()
-        .grow(1.0)
+    let avail_w = (vp.width - vp.shell_pad() * 2.0).max(320.0);
+    let max_measure = if split_active {
+        1680.0
+    } else if matches!(single_route, WorkspaceRoute::Page { .. }) {
+        1200.0
+    } else {
+        1440.0
+    };
+    let constrained = !is_cold && avail_w > max_measure + 16.0;
+    let content_w = if constrained { max_measure } else { avail_w };
+
+    let mut inner = col()
+        .key("workspace-inner")
+        .h_full()
         .min_h(0.0)
-        .padding(vp.shell_pad())
         .gap(vp.gap());
+    inner = if constrained {
+        inner.w(content_w)
+    } else {
+        inner.w_full().grow(1.0)
+    };
 
     if is_cold {
-        workspace = workspace.child(canvas::cold_start_view(s, p, vp));
+        inner = inner.child(canvas::cold_start_view(s, p, vp));
     } else if split_active {
+        let split_vp = ViewportLayout::from_size((content_w, vp.height));
         if let Some(delta) = s.active_comparison_delta() {
-            workspace = workspace.child(panels::page_comparison_delta_bar(&delta, s.dark, p, vp));
+            inner = inner.child(panels::page_comparison_delta_bar(
+                &delta, s.dark, p, split_vp,
+            ));
         }
-        let pane_w = ((vp.width - vp.shell_pad() * 2.0 - 10.0) * 0.5 - 14.0).max(340.0);
+        let pane_w = ((content_w - 10.0) * 0.5 - 14.0).max(340.0);
         let pane_h = (vp.height - 160.0).max(400.0);
         let pane_vp = ViewportLayout::from_size((pane_w, pane_h));
-        workspace = workspace.child(
+        inner = inner.child(
             row()
                 .key("split-view-container")
                 .w_full()
@@ -1659,7 +1699,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(render_pane(s, p, PaneSlot::Secondary, pane_vp, true)),
         );
         if let Some(drawer) = panels::scoped_ledger_drawer(s, p) {
-            workspace = workspace.child(drawer);
+            inner = inner.child(drawer);
         }
         let either_is_overview = matches!(
             s.workspace.pane_route(PaneSlot::Primary),
@@ -1669,24 +1709,44 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             Some(WorkspaceRoute::Overview | WorkspaceRoute::Template { .. })
         );
         if either_is_overview {
-            workspace = workspace.child(panels::optical_bezel(s, p, vp));
+            inner = inner.child(panels::optical_bezel(s, p, split_vp));
         }
     } else {
         let drawer_h = if s.activity_drawer_open { 180.0 } else { 0.0 }
             + if s.ledger_open { 215.0 } else { 0.0 };
         let single_vp =
-            ViewportLayout::from_size((vp.width, (vp.height - 38.0 - drawer_h).max(320.0)));
-        workspace = workspace.child(render_pane(s, p, active_pane, single_vp, false));
+            ViewportLayout::from_size((content_w, (vp.height - 38.0 - drawer_h).max(320.0)));
+        inner = inner.child(render_pane(s, p, active_pane, single_vp, false));
         if let Some(drawer) = panels::scoped_ledger_drawer(s, p) {
-            workspace = workspace.child(drawer);
+            inner = inner.child(drawer);
         }
         if matches!(
             single_route,
             WorkspaceRoute::Overview | WorkspaceRoute::Template { .. }
         ) {
-            workspace = workspace.child(panels::optical_bezel(s, p, vp));
+            inner = inner.child(panels::optical_bezel(s, p, single_vp));
         }
     }
+
+    let workspace = if constrained {
+        row()
+            .key("workspace-body")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .padding(vp.shell_pad())
+            .child(spacer())
+            .child(inner)
+            .child(spacer())
+    } else {
+        col()
+            .key("workspace-body")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .padding(vp.shell_pad())
+            .child(inner)
+    };
 
     let mut shell = col()
         .key("main-shell")
@@ -1755,6 +1815,8 @@ fn spec() -> AppSpec<State> {
                 *s = st;
             }),
             ("page-detail-dark", |s| *s = State::seeded_page_detail(true, true)),
+            ("page-caution", |s| *s = State::seeded_page_caution(false)),
+            ("page-caution-dark", |s| *s = State::seeded_page_caution(true)),
             ("page-digest", |s| {
                 *s = State::seeded_page_history(false, PageSection::Overview)
             }),
@@ -2138,10 +2200,17 @@ mod tests {
             WorkspaceRoute::Page { .. }
         ));
         assert!(rt.find("page-detail-view").is_some());
+        assert!(rt.find("detail-digest-card").is_some());
         assert!(rt.find("detail-serp-preview").is_some());
-        assert!(rt.find("detail-content-analysis-card").is_some());
-        assert!(rt.find("detail-bot-path-card").is_some());
         assert!(rt.find("detail-benchmark-card").is_some());
+        assert!(rt.find("detail-tech-drawer").is_none());
+
+        // Progressive disclosure: click Show details -> expands passing technical drawer
+        let (dx, dy) = rt.find("detail-toggle-tech").expect("toggle tech details");
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("detail-tech-drawer").is_some());
 
         // Switch to full Incoming Links tab
         let (ix, iy) = rt.find("detail-tab-inlinks").expect("inlinks tab");

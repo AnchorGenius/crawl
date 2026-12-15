@@ -25,6 +25,7 @@ pub struct ContractCheck {
 pub struct PageCallout {
     pub tag: String,
     pub message: String,
+    pub detail: String,
     pub status: CheckStatus,
 }
 
@@ -257,31 +258,38 @@ impl PageDigest {
             alt_check,
         ];
 
-        // Synthesized high-signal Operator Callouts (capped at 4 highest-value items)
-        let mut callouts = Vec::new();
+        // Synthesized, deduplicated Operator Callouts (single source of truth for Needs Attention).
+        let mut callouts: Vec<PageCallout> = Vec::new();
+        let mut covered_codes: std::collections::HashSet<&str> = std::collections::HashSet::new();
 
         if row.status_code >= 400 {
+            covered_codes.insert("http_4xx");
+            covered_codes.insert("http_5xx");
+            covered_codes.insert("broken_page");
             callouts.push(PageCallout {
                 tag: "HTTP".into(),
-                message: format!(
-                    "Returns HTTP {} ({} internal pages still link here).",
-                    row.status_code,
+                message: format!("Returns HTTP {}", row.status_code),
+                detail: format!(
+                    "{} internal page(s) still link here. Fix or redirect incoming links.",
                     detail.inlinks.len()
                 ),
                 status: CheckStatus::Fail,
             });
         }
 
-        if let Some(first_crit) = detail
+        for iss in detail
             .issues
             .iter()
-            .find(|i| i.severity == IssueSeverity::Critical)
+            .filter(|i| i.severity == IssueSeverity::Critical)
         {
-            callouts.push(PageCallout {
-                tag: "CRITICAL".into(),
-                message: format!("{}: {}", human_issue_label(&first_crit.code), first_crit.message),
-                status: CheckStatus::Fail,
-            });
+            if covered_codes.insert(iss.code.as_str()) {
+                callouts.push(PageCallout {
+                    tag: "CRITICAL".into(),
+                    message: human_issue_label(&iss.code),
+                    detail: iss.message.clone(),
+                    status: CheckStatus::Fail,
+                });
+            }
         }
 
         if let Some(ov) = &detail.overlay
@@ -289,44 +297,19 @@ impl PageDigest {
         {
             callouts.push(PageCallout {
                 tag: "COMPETING".into(),
-                message: format!("Cannibalizing search intent with {comp}."),
+                message: "Search intent cannibalization".into(),
+                detail: format!("Competing directly with {comp}."),
                 status: CheckStatus::Fail,
             });
         }
 
-        if is_orphan {
-            callouts.push(PageCallout {
-                tag: "ORPHAN".into(),
-                message: "Zero crawled internal inlinks (discovered via XML sitemap only).".into(),
-                status: CheckStatus::Warn,
-            });
-        } else if detail.inlinks.len() >= 20 {
-            let editorial_in = detail
-                .inlinks
-                .iter()
-                .filter(|l| !l.in_boilerplate_landmark)
-                .count();
-            let boiler_pct =
-                ((detail.inlinks.len().saturating_sub(editorial_in)) as f32 / detail.inlinks.len() as f32) * 100.0;
-            if boiler_pct >= 85.0 {
-                callouts.push(PageCallout {
-                    tag: "LINKS".into(),
-                    message: format!(
-                        "{boiler_pct:.0}% nav/chrome inlinks ({editorial_in} of {} editorial).",
-                        detail.inlinks.len()
-                    ),
-                    status: CheckStatus::Warn,
-                });
-            }
-        }
-
         if row.response_time_ms >= 800 || slow_ratio >= 1.45 {
+            covered_codes.insert("slow_ttfb");
+            covered_codes.insert("slow_response");
             callouts.push(PageCallout {
                 tag: "SPEED".into(),
-                message: format!(
-                    "{}ms TTFB ({slow_ratio:.1}x slower than site p50 {p50}ms).",
-                    row.response_time_ms
-                ),
+                message: format!("{}ms TTFB", row.response_time_ms),
+                detail: format!("{slow_ratio:.1}x slower than site median ({p50}ms)."),
                 status: if row.response_time_ms >= 800 {
                     CheckStatus::Fail
                 } else {
@@ -335,29 +318,100 @@ impl PageDigest {
             });
         }
 
-        if row.word_count < 300 && row.status_code < 400 {
+        if is_orphan {
+            covered_codes.insert("orphan_page");
             callouts.push(PageCallout {
-                tag: "THIN".into(),
-                message: format!(
-                    "Only {} words vs site median {}w.",
-                    row.word_count, med_words
-                ),
+                tag: "ORPHAN".into(),
+                message: if detail.inlinks.is_empty() {
+                    "Unlinked orphan (0 inlinks)".into()
+                } else {
+                    "Unreachable from homepage (D0)".into()
+                },
+                detail: if detail.inlinks.is_empty() {
+                    "Discovered via XML sitemap only. Add an internal link from a D1 or D2 hub."
+                        .into()
+                } else {
+                    format!(
+                        "{} inlink(s) come from self or unlinked pages. Link from a D1 or D2 hub.",
+                        detail.inlinks.len()
+                    )
+                },
                 status: CheckStatus::Warn,
             });
-        } else if detail.images_missing_alt > 0 && callouts.len() < 4 {
+        } else if detail.inlinks.len() >= 20 {
+            let editorial_in = detail
+                .inlinks
+                .iter()
+                .filter(|l| !l.in_boilerplate_landmark)
+                .count();
+            let boiler_pct = ((detail.inlinks.len().saturating_sub(editorial_in)) as f32
+                / detail.inlinks.len() as f32)
+                * 100.0;
+            if boiler_pct >= 85.0 {
+                callouts.push(PageCallout {
+                    tag: "LINKS".into(),
+                    message: format!("{boiler_pct:.0}% nav/chrome inlinks"),
+                    detail: format!(
+                        "Only {editorial_in} of {} inlinks sit inside editorial body copy.",
+                        detail.inlinks.len()
+                    ),
+                    status: CheckStatus::Warn,
+                });
+            }
+        }
+
+        if row.word_count < 300 && row.status_code < 400 {
+            covered_codes.insert("thin_content");
             callouts.push(PageCallout {
-                tag: "MEDIA".into(),
-                message: format!(
-                    "{} of {} images lack alt text.",
-                    detail.images_missing_alt, detail.images_count
-                ),
+                tag: "THIN".into(),
+                message: format!("Thin content ({} words)", row.word_count),
+                detail: format!("Below 300w threshold (site median {med_words}w)."),
                 status: CheckStatus::Warn,
             });
         }
 
+        if detail.images_missing_alt > 0 {
+            covered_codes.insert("images_missing_alt");
+            let alt_pct = if detail.images_count == 0 {
+                100.0
+            } else {
+                ((detail.images_count.saturating_sub(detail.images_missing_alt)) as f32
+                    / detail.images_count as f32)
+                    * 100.0
+            };
+            callouts.push(PageCallout {
+                tag: "MEDIA".into(),
+                message: format!(
+                    "{} of {} images missing alt text",
+                    detail.images_missing_alt, detail.images_count
+                ),
+                detail: format!("{alt_pct:.0}% alt text coverage across page images."),
+                status: CheckStatus::Warn,
+            });
+        }
+
+        for iss in detail
+            .issues
+            .iter()
+            .filter(|i| i.severity != IssueSeverity::Critical)
+        {
+            if covered_codes.insert(iss.code.as_str()) && callouts.len() < 5 {
+                callouts.push(PageCallout {
+                    tag: match iss.severity {
+                        IssueSeverity::Warning => "WARN",
+                        _ => "NOTICE",
+                    }
+                    .into(),
+                    message: human_issue_label(&iss.code),
+                    detail: iss.message.clone(),
+                    status: CheckStatus::Warn,
+                });
+            }
+        }
+
         if let Some(hist) = history
             && let Some(delta) = &hist.active_vs_previous
-            && callouts.len() < 4
+            && callouts.len() < 6
         {
             let mut parts = Vec::new();
             if delta.issues_diff < 0 {
@@ -382,29 +436,24 @@ impl PageDigest {
                 };
                 callouts.push(PageCallout {
                     tag: "EVOLUTION".into(),
-                    message: format!("vs Run #{}: {}", delta.previous_run_id, parts.join(" · ")),
+                    message: format!("Changed vs Run #{}", delta.previous_run_id),
+                    detail: parts.join(" · "),
                     status: st,
                 });
             }
         }
 
-        if callouts.is_empty() {
-            callouts.push(PageCallout {
-                tag: "CLEAN".into(),
-                message: format!(
-                    "All technical checks passed ({}ms TTFB, {}w, {} inlinks).",
-                    row.response_time_ms,
-                    row.word_count,
-                    detail.inlinks.len()
-                ),
-                status: CheckStatus::Pass,
-            });
-        }
-        callouts.truncate(4);
+        // Sort strictly Fail -> Warn -> Pass so the operator's eye hits the highest urgency first.
+        callouts.sort_by_key(|c| match c.status {
+            CheckStatus::Fail => 0u8,
+            CheckStatus::Warn => 1u8,
+            CheckStatus::Pass => 2u8,
+        });
+        callouts.truncate(6);
 
-        // 1-sentence executive takeaway
+        // 1-sentence executive takeaway (strictly aligned with VerdictTone)
         let role_prose = if is_orphan {
-            "unlinked orphan page".to_owned()
+            "unlinked page".to_owned()
         } else if row.depth == 0 {
             "D0 root page".to_owned()
         } else if row.depth == 1 && detail.inlinks.len() >= 15 {
@@ -439,23 +488,38 @@ impl PageDigest {
                 row.depth,
                 row.response_time_ms
             )
-        } else if warn_n > 0 {
-            let names: Vec<String> = detail
-                .issues
-                .iter()
-                .filter(|i| i.severity == IssueSeverity::Warning)
-                .take(2)
-                .map(|i| human_issue_label(&i.code))
-                .collect();
-            format!(
-                "Indexable {} ({}w, {}ms TTFB) with {} warning{}: {}.",
-                role_prose,
-                row.word_count,
-                row.response_time_ms,
-                warn_n,
-                if warn_n == 1 { "" } else { "s" },
-                names.join(", ")
-            )
+        } else if tone != VerdictTone::Healthy {
+            let mut reasons = Vec::new();
+            if row.response_time_ms >= 800 {
+                reasons.push(format!(
+                    "{}ms TTFB ({slow_ratio:.1}x p50)",
+                    row.response_time_ms
+                ));
+            }
+            if is_orphan {
+                reasons.push("unreachable from D0".to_owned());
+            }
+            if warn_n > 0 {
+                for iss in detail
+                    .issues
+                    .iter()
+                    .filter(|i| i.severity == IssueSeverity::Warning)
+                    .take(2)
+                {
+                    reasons.push(human_issue_label(&iss.code).to_ascii_lowercase());
+                }
+            }
+            if reasons.is_empty() && detail.images_missing_alt > 0 {
+                reasons.push(format!("{} images missing alt", detail.images_missing_alt));
+            }
+            if reasons.is_empty() {
+                format!(
+                    "Needs attention on this {} ({}w, {}ms TTFB).",
+                    role_prose, row.word_count, row.response_time_ms
+                )
+            } else {
+                format!("Needs attention: {}.", reasons.join(" · "))
+            }
         } else if info_n > 0 {
             format!(
                 "Healthy {} ({}w, {} inlinks, {}ms TTFB). Only {} minor notice{}.",
@@ -468,7 +532,7 @@ impl PageDigest {
             )
         } else {
             format!(
-                "Healthy {} ({}w, {} inlinks, {}ms TTFB) with zero technical faults.",
+                "Healthy {} ({}w, {} inlinks, {}ms TTFB) with zero faults.",
                 role_prose,
                 row.word_count,
                 detail.inlinks.len(),
@@ -553,5 +617,84 @@ mod tests {
         assert!(digest.callouts.iter().any(|c| c.tag == "LINKS" && c.message.contains("95% nav/chrome")));
         assert!(digest.callouts.iter().any(|c| c.tag == "SPEED"));
         assert_eq!(digest.checklist.len(), 7);
+    }
+
+    #[test]
+    fn slow_unlinked_caution_page_orders_fail_first_and_never_says_healthy() {
+        let detail = PageInspectorData {
+            run_id: 1,
+            fetched_at_unix_ms: 1_765_000_000_000,
+            row: PageRow {
+                id: 99,
+                url: "https://example.test/software/rustfs".into(),
+                final_url: "https://example.test/software/rustfs".into(),
+                status_code: 200,
+                depth: 0,
+                title: Some("RustFS - Self-hosted software".into()),
+                h1: Some("RustFS".into()),
+                word_count: 2294,
+                internal_links_count: 77,
+                external_links_count: 13,
+                redirect_hops: 0,
+                issues_count: 1,
+                critical_count: 0,
+                response_time_ms: 1767,
+                overlay: None,
+            },
+            content_type: Some("text/html".into()),
+            meta_description: Some("Open-source distributed object storage system written in Rust.".into()),
+            canonical_url: Some("https://example.test/software/rustfs".into()),
+            robots_meta: None,
+            heading_count: 31,
+            images_count: 28,
+            images_missing_alt: 10,
+            json_ld_types: vec!["BreadcrumbList".into(), "SoftwareApplication".into()],
+            redirect_chain: Vec::new(),
+            issues: vec![PageIssue {
+                code: "images_missing_alt".into(),
+                severity: IssueSeverity::Info,
+                message: "10 image(s) missing alt text.".into(),
+            }],
+            outlinks: Vec::new(),
+            inlinks: vec![
+                InlinkRef {
+                    source_url: "https://example.test/software/rustfs".into(),
+                    anchor_text: "RustFS".into(),
+                    in_boilerplate_landmark: true,
+                },
+                InlinkRef {
+                    source_url: "https://example.test/software/seaweedfs".into(),
+                    anchor_text: "Details".into(),
+                    in_boilerplate_landmark: false,
+                },
+            ],
+            raw_html_sha256: Some("08f5e1fddf4c5af7".into()),
+            has_raw_snapshot: true,
+            overlay: None,
+        };
+        let hops = vec![PathHop {
+            page_id: Some(99),
+            url: "https://example.test/software/rustfs".into(),
+            status_code: 200,
+            depth: 0,
+            anchor_text: "Orphan (discovered via sitemap)".into(),
+        }];
+        let mut site = SoundingReport::default();
+        site.latency_histogram.p50_ms = 203;
+        site.word_breakdown.median_words = 1238;
+
+        let digest = PageDigest::compute(&detail, &hops, &site, None);
+        assert_eq!(digest.tone, VerdictTone::Caution);
+        assert!(!digest.executive_summary.to_ascii_lowercase().contains("healthy"));
+        assert!(digest.executive_summary.contains("Needs attention"));
+        // Highest urgency (Fail: SPEED 1767ms) must sort first
+        assert_eq!(digest.callouts[0].tag, "SPEED");
+        assert_eq!(digest.callouts[0].status, CheckStatus::Fail);
+        // Orphan callout should not contradict 2 inlinks by claiming "Zero crawled internal inlinks"
+        let orphan = digest.callouts.iter().find(|c| c.tag == "ORPHAN").expect("orphan callout");
+        assert!(orphan.message.contains("Unreachable from homepage"));
+        assert!(!orphan.detail.contains("Zero"));
+        // Deduplicated: images_missing_alt must appear once (as MEDIA), not duplicated as NOTICE
+        assert_eq!(digest.callouts.iter().filter(|c| c.tag == "MEDIA" || c.tag == "NOTICE").count(), 1);
     }
 }
