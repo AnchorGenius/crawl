@@ -1,8 +1,10 @@
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ContentAnalysis, IssueSeverity, PageHistoryReport, PageInspectorData, PathHop, SoundingReport,
-    VerdictTone, human_issue_label,
+    ContentAnalysis, ContentLint, ContentLintSeverity, IssueSeverity, PageHistoryReport,
+    PageInspectorData, PathHop, SoundingReport, VerdictTone, human_issue_label,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,16 +44,147 @@ pub struct PageDigest {
 
 impl PageDigest {
     /// Compute digest including deterministic content lints when available.
-    ///
-    /// Enriched in slice `ca/3-store`.
     pub fn compute_with_content(
         detail: &PageInspectorData,
         hops: &[PathHop],
         site: &SoundingReport,
         history: Option<&PageHistoryReport>,
-        _content: Option<&ContentAnalysis>,
+        content: Option<&ContentAnalysis>,
     ) -> Self {
-        Self::compute(detail, hops, site, history)
+        let mut digest = Self::compute(detail, hops, site, history);
+        let Some(ca) = content.filter(|c| c.has_source_html) else {
+            return digest;
+        };
+
+        let has_images_alt = detail.images_missing_alt > 0
+            || detail
+                .issues
+                .iter()
+                .any(|i| matches!(i.code.as_str(), "images_missing_alt" | "missing_alt_text"))
+            || digest.callouts.iter().any(|c| c.tag == "MEDIA");
+        let has_missing_h1 = detail.issues.iter().any(|i| i.code == "missing_h1")
+            || digest
+                .callouts
+                .iter()
+                .any(|c| c.message.to_ascii_lowercase().contains("missing h1"));
+
+        let preexisting_tags: HashSet<String> =
+            digest.callouts.iter().map(|c| c.tag.clone()).collect();
+        let mut seen_messages: HashSet<String> = digest
+            .callouts
+            .iter()
+            .map(|c| c.message.trim().to_ascii_lowercase())
+            .collect();
+        let mut seen_codes: HashSet<String> = HashSet::new();
+
+        let mut try_push_lint = |lint: &ContentLint, callouts: &mut Vec<PageCallout>| {
+            let code = lint.code.as_str();
+            if matches!(code, "images_missing_alt" | "missing_alt_text") && has_images_alt {
+                return;
+            }
+            if code == "missing_h1" && has_missing_h1 {
+                return;
+            }
+            if code == "thin_content" && preexisting_tags.contains("THIN") {
+                return;
+            }
+            if !seen_codes.insert(code.to_owned()) {
+                return;
+            }
+            let tag = content_lint_tag(code);
+            if preexisting_tags.contains(tag) {
+                return;
+            }
+            let msg_key = lint.headline.trim().to_ascii_lowercase();
+            if msg_key.is_empty() || !seen_messages.insert(msg_key) {
+                return;
+            }
+            let status = match lint.severity {
+                ContentLintSeverity::Critical => CheckStatus::Fail,
+                ContentLintSeverity::Warning | ContentLintSeverity::Info => CheckStatus::Warn,
+            };
+            callouts.push(PageCallout {
+                tag: tag.to_owned(),
+                message: lint.headline.clone(),
+                detail: lint.detail.clone(),
+                status,
+            });
+        };
+
+        // 1. Critical content lints first so they outrank warnings/notices.
+        for lint in ca
+            .lints
+            .iter()
+            .filter(|l| l.severity == ContentLintSeverity::Critical)
+        {
+            try_push_lint(lint, &mut digest.callouts);
+        }
+
+        // 2. Warning content lints (defer link_starved_section until space check).
+        for lint in ca.lints.iter().filter(|l| {
+            l.severity == ContentLintSeverity::Warning && l.code != "link_starved_section"
+        }) {
+            try_push_lint(lint, &mut digest.callouts);
+        }
+
+        // 3. link_starved_section if space allows.
+        for lint in ca
+            .lints
+            .iter()
+            .filter(|l| l.code == "link_starved_section")
+        {
+            if digest.callouts.len() < 6 {
+                try_push_lint(lint, &mut digest.callouts);
+            }
+        }
+
+        // Gentle score adjustment for high-signal structural/pacing faults (-4 each, max -12).
+        let mut penalty: i32 = 0;
+        let mut penalized_codes: HashSet<&str> = HashSet::new();
+        for lint in &ca.lints {
+            if matches!(
+                lint.severity,
+                ContentLintSeverity::Critical | ContentLintSeverity::Warning
+            ) && matches!(
+                lint.code.as_str(),
+                "multiple_h1" | "skipped_heading_level" | "boilerplate_bloat" | "wall_of_text"
+            ) && penalized_codes.insert(lint.code.as_str())
+            {
+                penalty = (penalty + 4).min(12);
+            }
+        }
+        if penalty > 0 {
+            digest.score = (i32::from(digest.score) - penalty).clamp(5, 100) as u8;
+            if digest.tone == VerdictTone::Healthy && digest.score < 88 {
+                digest.tone = VerdictTone::Caution;
+                if digest.executive_summary.starts_with("Healthy") {
+                    let fault_names: Vec<&str> = ca
+                        .lints
+                        .iter()
+                        .filter(|l| {
+                            matches!(
+                                l.severity,
+                                ContentLintSeverity::Critical | ContentLintSeverity::Warning
+                            )
+                        })
+                        .map(|l| l.headline.as_str())
+                        .take(2)
+                        .collect();
+                    if !fault_names.is_empty() {
+                        digest.executive_summary =
+                            format!("Needs attention: {}.", fault_names.join(" · "));
+                    }
+                }
+            }
+        }
+
+        digest.callouts.sort_by_key(|c| match c.status {
+            CheckStatus::Fail => 0u8,
+            CheckStatus::Warn => 1u8,
+            CheckStatus::Pass => 2u8,
+        });
+        digest.callouts.truncate(6);
+        digest
     }
 
     pub fn compute(
@@ -564,6 +697,30 @@ impl PageDigest {
     }
 }
 
+fn content_lint_tag(code: &str) -> &'static str {
+    match code {
+        "multiple_h1"
+        | "missing_h1"
+        | "skipped_heading_level"
+        | "empty_section"
+        | "empty_heading"
+        | "chrome_polluted_heading" => "OUTLINE",
+        "boilerplate_bloat" | "low_signal_ratio" => "BLOAT",
+        "wall_of_text" | "dense_section" | "dense_passage" => "WALL",
+        "link_starved_section" | "duplicate_link_target" | "duplicate_links" => "LINKS",
+        "buried_lead" | "weak_lead" | "title_h1_mismatch" | "title_lead_mismatch" => "LEAD",
+        other if other.contains("bloat") || other.contains("chrome") || other.contains("signal") => {
+            "BLOAT"
+        }
+        other if other.contains("wall") || other.contains("dense") || other.contains("readability") => {
+            "WALL"
+        }
+        other if other.contains("link") || other.contains("anchor") => "LINKS",
+        other if other.contains("lead") || other.contains("title") => "LEAD",
+        _ => "OUTLINE",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -709,5 +866,214 @@ mod tests {
         assert!(!orphan.detail.contains("Zero"));
         // Deduplicated: images_missing_alt must appear once (as MEDIA), not duplicated as NOTICE
         assert_eq!(digest.callouts.iter().filter(|c| c.tag == "MEDIA" || c.tag == "NOTICE").count(), 1);
+    }
+
+    #[test]
+    fn compute_with_content_merges_structural_lints_adjusts_score_and_deduplicates() {
+        let mut inlinks = Vec::new();
+        for i in 0..30 {
+            inlinks.push(InlinkRef {
+                source_url: format!("https://example.test/p/{i}"),
+                anchor_text: "Guide".into(),
+                in_boilerplate_landmark: i >= 2,
+            });
+        }
+        let detail = PageInspectorData {
+            run_id: 1,
+            fetched_at_unix_ms: 1_765_000_000_000,
+            row: PageRow {
+                id: 42,
+                url: "https://example.test/guides/trail".into(),
+                final_url: "https://example.test/guides/trail".into(),
+                status_code: 200,
+                depth: 1,
+                title: Some("Trail Running Guide for Wet Terrain".into()),
+                h1: Some("Trail Running Guide".into()),
+                word_count: 1400,
+                internal_links_count: 12,
+                external_links_count: 2,
+                redirect_hops: 0,
+                issues_count: 1,
+                critical_count: 0,
+                response_time_ms: 160,
+                overlay: None,
+            },
+            content_type: Some("text/html".into()),
+            meta_description: Some("Detailed wet trail running guide with outsole comparisons.".into()),
+            canonical_url: Some("https://example.test/guides/trail".into()),
+            robots_meta: None,
+            heading_count: 8,
+            images_count: 4,
+            images_missing_alt: 1,
+            json_ld_types: vec!["Article".into()],
+            redirect_chain: Vec::new(),
+            issues: vec![PageIssue {
+                code: "images_missing_alt".into(),
+                severity: IssueSeverity::Info,
+                message: "1 image(s) missing alt text.".into(),
+            }],
+            outlinks: Vec::new(),
+            inlinks,
+            raw_html_sha256: Some("abc".into()),
+            has_raw_snapshot: true,
+            overlay: None,
+        };
+        let mut site = SoundingReport::default();
+        site.latency_histogram.p50_ms = 180;
+        site.word_breakdown.median_words = 1000;
+
+        let base = PageDigest::compute(&detail, &[], &site, None);
+        assert_eq!(base.tone, VerdictTone::Healthy);
+        assert_eq!(base.score, 97);
+
+        let content = ContentAnalysis {
+            url: detail.row.url.clone(),
+            has_source_html: true,
+            lints: vec![
+                ContentLint {
+                    code: "multiple_h1".into(),
+                    severity: ContentLintSeverity::Critical,
+                    section_order: Some(2),
+                    headline: "Multiple H1 headings found (2)".into(),
+                    detail: "Keep a single primary H1 inside <main>.".into(),
+                },
+                ContentLint {
+                    code: "boilerplate_bloat".into(),
+                    severity: ContentLintSeverity::Warning,
+                    section_order: None,
+                    headline: "High boilerplate chrome ratio".into(),
+                    detail: "Only 38% of words sit inside editorial copy.".into(),
+                },
+                ContentLint {
+                    code: "wall_of_text".into(),
+                    severity: ContentLintSeverity::Warning,
+                    section_order: Some(3),
+                    headline: "Dense wall of text in Outsole Specs".into(),
+                    detail: "420 words without subheadings or lists.".into(),
+                },
+                ContentLint {
+                    code: "skipped_heading_level".into(),
+                    severity: ContentLintSeverity::Warning,
+                    section_order: Some(4),
+                    headline: "Heading jumps from H2 to H4".into(),
+                    detail: "Use H3 under H2 for clean outline nesting.".into(),
+                },
+                ContentLint {
+                    code: "images_missing_alt".into(),
+                    severity: ContentLintSeverity::Warning,
+                    section_order: Some(1),
+                    headline: "Images missing alt text".into(),
+                    detail: "Duplicate of page-level alt check.".into(),
+                },
+                ContentLint {
+                    code: "link_starved_section".into(),
+                    severity: ContentLintSeverity::Info,
+                    section_order: Some(3),
+                    headline: "Link-starved section".into(),
+                    detail: "Should skip because LINKS tag is already surfaced.".into(),
+                },
+            ],
+            ..ContentAnalysis::default()
+        };
+
+        let enriched = PageDigest::compute_with_content(&detail, &[], &site, None, Some(&content));
+        // 4 penalized fault codes capped at -12: 97 - 12 = 85 (< 88 -> Caution)
+        assert_eq!(enriched.score, 85);
+        assert_eq!(enriched.tone, VerdictTone::Caution);
+        assert!(enriched.callouts.len() <= 6);
+        // Critical multiple_h1 -> Fail sorts first with OUTLINE tag
+        assert_eq!(enriched.callouts[0].tag, "OUTLINE");
+        assert_eq!(enriched.callouts[0].status, CheckStatus::Fail);
+        assert!(enriched.callouts.iter().any(|c| c.tag == "BLOAT"));
+        assert!(enriched.callouts.iter().any(|c| c.tag == "WALL"));
+        // MEDIA and LINKS must not be duplicated
+        assert_eq!(enriched.callouts.iter().filter(|c| c.tag == "MEDIA").count(), 1);
+        assert_eq!(enriched.callouts.iter().filter(|c| c.tag == "LINKS").count(), 1);
+    }
+
+    #[test]
+    fn compute_with_content_ignores_missing_html_and_surfaces_link_starved_when_space_allows() {
+        let detail = PageInspectorData {
+            run_id: 1,
+            fetched_at_unix_ms: 1_765_000_000_000,
+            row: PageRow {
+                id: 7,
+                url: "https://example.test/guides/clean".into(),
+                final_url: "https://example.test/guides/clean".into(),
+                status_code: 200,
+                depth: 1,
+                title: Some("Clean Running Guide for Marathoners".into()),
+                h1: Some("Clean Running Guide".into()),
+                word_count: 950,
+                internal_links_count: 4,
+                external_links_count: 1,
+                redirect_hops: 0,
+                issues_count: 0,
+                critical_count: 0,
+                response_time_ms: 140,
+                overlay: None,
+            },
+            content_type: Some("text/html".into()),
+            meta_description: Some("Clean guide with healthy metadata.".into()),
+            canonical_url: Some("https://example.test/guides/clean".into()),
+            robots_meta: None,
+            heading_count: 4,
+            images_count: 2,
+            images_missing_alt: 0,
+            json_ld_types: vec!["Article".into()],
+            redirect_chain: Vec::new(),
+            issues: Vec::new(),
+            outlinks: Vec::new(),
+            inlinks: Vec::new(),
+            raw_html_sha256: Some("def".into()),
+            has_raw_snapshot: true,
+            overlay: None,
+        };
+        let mut site = SoundingReport::default();
+        site.latency_histogram.p50_ms = 180;
+        site.word_breakdown.median_words = 800;
+
+        let base = PageDigest::compute(&detail, &[], &site, None);
+
+        let no_html = ContentAnalysis {
+            url: detail.row.url.clone(),
+            has_source_html: false,
+            lints: vec![ContentLint {
+                code: "multiple_h1".into(),
+                severity: ContentLintSeverity::Critical,
+                section_order: Some(1),
+                headline: "Should be ignored".into(),
+                detail: "No source HTML".into(),
+            }],
+            ..ContentAnalysis::default()
+        };
+        assert_eq!(
+            PageDigest::compute_with_content(&detail, &[], &site, None, Some(&no_html)),
+            base
+        );
+
+        let with_link_lint = ContentAnalysis {
+            url: detail.row.url.clone(),
+            has_source_html: true,
+            lints: vec![ContentLint {
+                code: "link_starved_section".into(),
+                severity: ContentLintSeverity::Info,
+                section_order: Some(2),
+                headline: "Link-starved section: Training Plan".into(),
+                detail: "340 words with 0 internal links.".into(),
+            }],
+            ..ContentAnalysis::default()
+        };
+        let enriched =
+            PageDigest::compute_with_content(&detail, &[], &site, None, Some(&with_link_lint));
+        assert_eq!(enriched.score, base.score);
+        assert_eq!(enriched.tone, VerdictTone::Healthy);
+        let links_callout = enriched
+            .callouts
+            .iter()
+            .find(|c| c.tag == "LINKS")
+            .expect("link_starved_section surfaced");
+        assert_eq!(links_callout.status, CheckStatus::Warn);
+        assert!(links_callout.message.contains("Training Plan"));
     }
 }

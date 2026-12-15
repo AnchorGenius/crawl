@@ -2,14 +2,15 @@ use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crawl_app_api::{
-    ChangeDirection, CheckStatus, CloudConnectionState, InkwakePalette, OpenHint, PageChangeItem,
-    PageDigest, PageHistoryReport, PageInspectorData, PageRunDelta, PageRunSnapshot, PageSection,
-    PaneSlot, PathHop, Rgba8, VerdictTone, WorkspaceRoute, format_relative_unix_ms,
-    format_unix_ms_short, short_url_path,
+    ChangeDirection, CheckStatus, CloudConnectionState, ContentAnalysis, InkwakePalette, OpenHint,
+    PageChangeItem, PageDigest, PageHistoryReport, PageInspectorData, PageRunDelta,
+    PageRunSnapshot, PageSection, PaneSlot, PathHop, Rgba8, SectionDiff, SectionDiffKind,
+    VerdictTone, WorkspaceRoute, format_relative_unix_ms, format_unix_ms_short, short_url_path,
 };
 use rune::shape::{LineCap, Shape};
 use rune::{Color, Cursor, El, ScrollSpec, canvas_with, col, el, row, spacer, text};
 
+use crate::content_view;
 use crate::panels;
 use crate::theme::{
     LayoutTier, TY_BODY, TY_CARD_TITLE, TY_EYEBROW, TY_HERO, TY_LABEL, TY_MONO_SM, TY_PAGE_TITLE,
@@ -141,12 +142,14 @@ pub fn page_detail_view(
     let detail = &cached.inspector;
     let hops = cached.shortest_path.as_slice();
     let history = &cached.history;
-    let digest = PageDigest::compute(detail, hops, &s.sounding, Some(history));
+    let digest =
+        PageDigest::compute_with_content(detail, hops, &s.sounding, Some(history), cached.content.as_ref());
     let show_bot_path = hops.len() >= 2 || (s.detail_show_all_tech && !hops.is_empty());
 
     let nav_bar = detail_top_nav(s, route, detail, via_url, pane, p, vp);
     let masthead = detail_masthead(s, detail, &digest, history, pane, p, vp);
-    let section_tabs = detail_section_tabs_bar(detail, history, section, pane, p, vp);
+    let section_tabs =
+        detail_section_tabs_bar(detail, history, cached.content.as_ref(), section, pane, p, vp);
 
     if vp.is_stacked() {
         let mut flow = col()
@@ -198,12 +201,14 @@ pub fn page_detail_view(
                 }
             }
             PageSection::Content => {
-                flow = flow.child(
-                    card_col("detail-content-placeholder", s.dark, p)
-                        .w_full()
-                        .padding(16.0)
-                        .child(text("Content analysis loading...").font(TY_LABEL).color(rgba(p.muted))),
-                );
+                flow = flow.child(content_view::detail_content_structure_view(
+                    s,
+                    detail,
+                    cached.content.as_ref(),
+                    pane,
+                    p,
+                    vp,
+                ));
             }
             PageSection::Inlinks => {
                 flow = flow.child(detail_full_inlinks_view(s, detail, pane, p).min_h(360.0));
@@ -245,12 +250,14 @@ pub fn page_detail_view(
                 p,
             ))
             .child(detail_right_column(s, detail, hops, history, pane, p, vp)),
-        PageSection::Content => card_col("detail-content-placeholder", s.dark, p)
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .padding(16.0)
-            .child(text("Content analysis loading...").font(TY_LABEL).color(rgba(p.muted))),
+        PageSection::Content => content_view::detail_content_structure_view(
+            s,
+            detail,
+            cached.content.as_ref(),
+            pane,
+            p,
+            vp,
+        ),
         PageSection::Inlinks => detail_full_inlinks_view(s, detail, pane, p),
         PageSection::Outlinks => detail_full_outlinks_view(s, detail, pane, p),
         PageSection::History => detail_full_history_view(s, detail, history, pane, p, vp),
@@ -631,6 +638,7 @@ fn detail_masthead(
 fn detail_section_tabs_bar(
     detail: &PageInspectorData,
     history: &PageHistoryReport,
+    content: Option<&ContentAnalysis>,
     section: PageSection,
     pane: PaneSlot,
     p: InkwakePalette,
@@ -644,6 +652,10 @@ fn detail_section_tabs_bar(
     };
 
     let run_count = history.snapshots.len().max(1);
+    let content_label = match content.filter(|c| c.has_source_html) {
+        Some(ca) => format!("Content ({})", ca.sections.len()),
+        None => "Content".to_owned(),
+    };
     let mut bar = row()
         .key("detail-section-tabs")
         .w_full()
@@ -661,6 +673,11 @@ fn detail_section_tabs_bar(
                         "Digest & Audit".to_owned()
                     },
                     PageSection::Overview,
+                ))
+                .child(tab(
+                    "detail-tab-content",
+                    content_label,
+                    PageSection::Content,
                 ))
                 .child(tab(
                     "detail-tab-inlinks",
@@ -2014,6 +2031,59 @@ fn change_item_chip(item: &PageChangeItem, p: InkwakePalette) -> El {
         )
 }
 
+fn section_diff_chip(key: String, diff: &SectionDiff, p: InkwakePalette) -> El {
+    let (bg, border_c, fg, prefix) = match diff.kind {
+        SectionDiffKind::Added => (
+            rgba(p.good_soft),
+            with_alpha(p.good, 0.55),
+            rgba(p.good),
+            "+ Added",
+        ),
+        SectionDiffKind::Removed => (
+            rgba(p.coral_soft),
+            with_alpha(p.coral, 0.65),
+            rgba(p.coral),
+            "- Removed",
+        ),
+        SectionDiffKind::Edited => (
+            rgba(p.sea_soft),
+            with_alpha(p.sea, 0.55),
+            rgba(p.sea),
+            "~ Edited",
+        ),
+    };
+    let lvl = if diff.level == 0 {
+        "Lead".to_owned()
+    } else {
+        format!("H{}", diff.level)
+    };
+    let word_note = if diff.word_diff != 0 {
+        format!(" ({:+}w)", diff.word_diff)
+    } else {
+        String::new()
+    };
+    let label = format!("{prefix} {lvl} \"{}\"{word_note}", diff.heading_text);
+
+    row()
+        .key(key)
+        .px(7.5)
+        .py(3.0)
+        .gap(5.0)
+        .center_y()
+        .radius(5.0)
+        .fill(bg)
+        .border(1.0, border_c)
+        .child(el().size(5.5, 5.5).radius(3.0).fill(fg))
+        .child(
+            text(label)
+                .font(TY_MONO_SM)
+                .color(fg)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        )
+}
+
 /// Compact multi-crawl evolution preview in the Right Rail (shown only when >= 2 crawls exist).
 fn detail_evolution_preview_card(
     s: &State,
@@ -2054,7 +2124,7 @@ fn detail_evolution_preview_card(
 
     let mut changes_col = col().w_full().gap(4.0);
     if let Some(tr) = active_transition {
-        if tr.changes.is_empty() {
+        if tr.changes.is_empty() && tr.section_diffs.is_empty() {
             changes_col = changes_col.child(
                 text(format!(
                     "No measurable changes between Run #{} and Run #{}.",
@@ -2069,8 +2139,13 @@ fn detail_evolution_preview_card(
                     .font(TY_EYEBROW)
                     .color(with_alpha(p.muted, 0.80)),
             );
-            for item in tr.changes.iter().take(3) {
-                changes_col = changes_col.child(change_item_chip(item, p).w_full());
+            for (idx, item) in tr.changes.iter().take(3).enumerate() {
+                changes_col = changes_col
+                    .child(change_item_chip(item, p).key(format!("evo-change-{idx}")).w_full());
+            }
+            for (idx, sd) in tr.section_diffs.iter().take(2).enumerate() {
+                changes_col = changes_col
+                    .child(section_diff_chip(format!("evo-secdiff-{idx}"), sd, p).w_full());
             }
         }
     }
@@ -2579,20 +2654,59 @@ fn detail_full_history_view(
                         .color(with_alpha(p.muted, 0.72)),
                 );
             } else if let Some(tr) = history.transition_for_run(snap.run_id) {
-                if tr.changes.is_empty() {
+                if tr.changes.is_empty() && tr.section_diffs.is_empty() {
                     diff_area = diff_area.child(
                         text(format!("No measurable changes vs Run #{}.", tr.from_run_id))
                             .font(TY_MONO_SM)
                             .color(with_alpha(p.muted, 0.72)),
                     );
                 } else {
-                    for chunk in tr.changes.chunks(chips_per_row) {
-                        let mut r = row().w_full().gap(6.0);
-                        for ch in chunk {
-                            r = r.child(change_item_chip(ch, p));
+                    for (cidx, chunk) in tr.changes.chunks(chips_per_row).enumerate() {
+                        let mut r = row()
+                            .key(format!("hist-chg-row-{}-{cidx}", snap.run_id))
+                            .w_full()
+                            .gap(6.0);
+                        for (iidx, ch) in chunk.iter().enumerate() {
+                            r = r.child(
+                                change_item_chip(ch, p)
+                                    .key(format!("hist-chg-{}-{cidx}-{iidx}", snap.run_id)),
+                            );
                         }
                         r = r.child(spacer());
                         diff_area = diff_area.child(r);
+                    }
+                    if !tr.section_diffs.is_empty() {
+                        let sec_per_row = if vp.width >= 1020.0 { 2 } else { 1 };
+                        for (sidx, chunk) in tr.section_diffs.chunks(sec_per_row).enumerate() {
+                            let mut r = row()
+                                .key(format!("hist-secdiff-row-{}-{sidx}", snap.run_id))
+                                .w_full()
+                                .gap(6.0);
+                            for (didx, sd) in chunk.iter().enumerate() {
+                                r = r.child(
+                                    section_diff_chip(
+                                        format!("hist-secdiff-{}-{sidx}-{didx}", snap.run_id),
+                                        sd,
+                                        p,
+                                    )
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0),
+                                );
+                            }
+                            for pad in chunk.len()..sec_per_row {
+                                r = r.child(
+                                    el().key(format!(
+                                        "hist-secdiff-pad-{}-{sidx}-{pad}",
+                                        snap.run_id
+                                    ))
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0),
+                                );
+                            }
+                            diff_area = diff_area.child(r);
+                        }
                     }
                 }
             }

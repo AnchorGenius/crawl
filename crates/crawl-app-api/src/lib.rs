@@ -1149,6 +1149,9 @@ impl AppHandle {
         };
         let mk_page = |path: &str, depth: u32, words: u32, ms: u64, links: Vec<ExtractedLink>| {
             let url = format!("https://example-catalog.test{path}");
+            let title = format!("Catalog Page {path}");
+            let html = demo_catalog_html(path, &title, &links);
+            let (raw_gzip, raw_sha) = crawl_engine::parser::compress_snapshot(html.as_bytes());
             CrawledPage {
                 url: url.clone(),
                 final_url: url.clone(),
@@ -1156,7 +1159,7 @@ impl AppHandle {
                 content_type: Some("text/html".into()),
                 redirect_chain: vec![],
                 depth,
-                title: Some(format!("Catalog Page {path}")),
+                title: Some(title),
                 meta_description: Some("Healthy catalog page with clean metadata.".into()),
                 canonical_url: Some(url),
                 robots_meta: Some("index,follow".into()),
@@ -1175,8 +1178,8 @@ impl AppHandle {
                     message: "1 image(s) missing alt text.".into(),
                 }],
                 response_time_ms: ms,
-                raw_html_gzip: None,
-                raw_html_sha256: None,
+                raw_html_gzip: Some(raw_gzip),
+                raw_html_sha256: Some(raw_sha),
                 fetched_at_unix_ms: 1_760_000_000_000,
             }
         };
@@ -1493,7 +1496,6 @@ impl AppHandle {
             has_meta: bool,
             has_canon_bug: bool,
             inlink_count: usize,
-            sha: &'static str,
         }
         let run_specs = [
             HistoryRunSpec {
@@ -1506,7 +1508,6 @@ impl AppHandle {
                 has_meta: false,
                 has_canon_bug: true,
                 inlink_count: 1,
-                sha: "a41f90c2b7e81d01c9f482a0e1d57b63",
             },
             HistoryRunSpec {
                 age_ms: 4 * day_ms,
@@ -1518,7 +1519,6 @@ impl AppHandle {
                 has_meta: true,
                 has_canon_bug: true,
                 inlink_count: 2,
-                sha: "b83e21d9c40a7f02e5a913c7d82b4e11",
             },
             HistoryRunSpec {
                 age_ms: 2 * day_ms,
@@ -1530,7 +1530,6 @@ impl AppHandle {
                 has_meta: true,
                 has_canon_bug: false,
                 inlink_count: 3,
-                sha: "c92d47e1a58b3c03f7b204d9e61a8f24",
             },
             HistoryRunSpec {
                 age_ms: day_ms,
@@ -1542,7 +1541,6 @@ impl AppHandle {
                 has_meta: true,
                 has_canon_bug: false,
                 inlink_count: 5,
-                sha: "d64a83f0b29c5e04a8c315e2f70b9c38",
             },
             HistoryRunSpec {
                 age_ms: 12 * 60_000,
@@ -1554,7 +1552,6 @@ impl AppHandle {
                 has_meta: true,
                 has_canon_bug: false,
                 inlink_count: 7,
-                sha: "e7b49c1a02f8d405b9d426f3a81c0d49",
             },
         ];
 
@@ -1572,7 +1569,6 @@ impl AppHandle {
                 has_meta,
                 has_canon_bug,
                 inlink_count,
-                sha,
             } = spec;
             let run_id = store.create_run("https://example-shop.test/")?;
             let ts = now_ms - age_ms;
@@ -1618,8 +1614,12 @@ impl AppHandle {
                 Vec::new(),
                 target_issues,
             );
+            let hist_html = trail_runner_history_html(idx, title);
+            let (hist_gzip, hist_sha) =
+                crawl_engine::parser::compress_snapshot(hist_html.as_bytes());
             target_page.response_time_ms = ttfb;
-            target_page.raw_html_sha256 = Some(sha.to_owned());
+            target_page.raw_html_gzip = Some(hist_gzip);
+            target_page.raw_html_sha256 = Some(hist_sha);
             target_page.canonical_url = Some(if has_canon_bug {
                 "https://staging.example-shop.test/products/trail-runner-v4".into()
             } else {
@@ -1754,6 +1754,9 @@ fn demo_page(
     } else {
         "https://example-shop.test/deals".into()
     };
+    let has_h1 = !issues.iter().any(|i| i.code == "missing_h1") && status_code < 400;
+    let html = demo_shop_html(path, status_code, title, has_h1);
+    let (raw_gzip, raw_sha) = crawl_engine::parser::compress_snapshot(html.as_bytes());
     CrawledPage {
         url,
         final_url: final_url.clone(),
@@ -1769,10 +1772,10 @@ fn demo_page(
         },
         canonical_url: Some(final_url),
         robots_meta: None,
-        h1: if issues.iter().any(|i| i.code == "missing_h1") || status_code >= 400 {
-            None
-        } else {
+        h1: if has_h1 {
             title.map(ToOwned::to_owned)
+        } else {
+            None
         },
         heading_count: if word_count > 0 { 6 } else { 0 },
         word_count,
@@ -1796,10 +1799,315 @@ fn demo_page(
         }],
         issues,
         response_time_ms: 65 + u64::from(depth) * 28,
-        raw_html_gzip: Some(vec![0x1f, 0x8b, 0x08]),
-        raw_html_sha256: Some("demo-sha256-ready-for-adr-0033".into()),
+        raw_html_gzip: Some(raw_gzip),
+        raw_html_sha256: Some(raw_sha),
         fetched_at_unix_ms: 1_765_618_000_000,
     }
+}
+
+fn demo_shop_nav() -> &'static str {
+    "<nav aria-label=\"Primary\">\
+        <a href=\"https://example-shop.test/\">Home</a>\
+        <a href=\"https://example-shop.test/guides/running-shoes-flat-feet\">Guides</a>\
+        <a href=\"https://example-shop.test/products/trail-runner-v4\">Trail Gear</a>\
+        <a href=\"https://example-shop.test/pricing\">Club Pricing</a>\
+        <a href=\"https://example-shop.test/blog/arch-support-myths\">Blog</a>\
+    </nav>"
+}
+
+fn demo_shop_footer() -> &'static str {
+    "<footer>\
+        <h3>Subscribe to Newsletter</h3>\
+        <p>Weekly trail testing notes, seasonal clearance notices, and gear care reminders.</p>\
+        <a href=\"https://example-shop.test/pricing\">Club Pricing</a>\
+        <a href=\"https://example-shop.test/size-chart/eu-to-us\">Size Chart</a>\
+        <a href=\"https://example-shop.test/guides/wet-grip-outsoles\">Outsole Guide</a>\
+        <p>Copyright Example Shop Running Gear.</p>\
+    </footer>"
+}
+
+fn demo_shop_html(path: &str, status_code: u16, title: Option<&str>, has_h1: bool) -> String {
+    let page_title = title.unwrap_or("Example Shop Page");
+    let nav = demo_shop_nav();
+    let footer = demo_shop_footer();
+    if status_code >= 400 {
+        return format!(
+            "<!doctype html><html lang=\"en\"><head><title>HTTP {status_code} | Example Shop</title></head>\
+             <body>{nav}<main><h1>Error {status_code}</h1><p>This page at {path} is unavailable. Visit our \
+             <a href=\"https://example-shop.test/guides/running-shoes-flat-feet\">running shoe guides</a> instead.</p>\
+             </main>{footer}</body></html>"
+        );
+    }
+
+    let h1_tag = if has_h1 {
+        format!("<h1>{page_title}</h1>")
+    } else {
+        String::new()
+    };
+
+    if path.starts_with("/products/") {
+        let include_sizing = path != "/products/recovery-slide";
+        let include_warranty = path != "/products/merino-ankle-sock";
+        let sizing_section = if include_sizing {
+            "<h2>Sizing &amp; Outsole Fit</h2>\
+             <p>Measured true to size across standard D and E lasts with consistent heel lockdown on steep climbs. \
+             Pair with our <a href=\"https://example-shop.test/size-chart/eu-to-us\">EU to US shoe size chart</a> \
+             before ordering for long alpine loops.</p>\
+             <table><thead><tr><th>Spec</th><th>Measured</th></tr></thead>\
+             <tbody><tr><td>Heel Drop</td><td>6mm</td></tr><tr><td>Lug Depth</td><td>4.5mm</td></tr>\
+             <tr><td>Weight (US 9)</td><td>292g</td></tr></tbody></table>\
+             <h3>Wide Foot Fit Notes</h3>\
+             <p>Runners with wider forefeet should pick the Wide last to avoid toe rub during long descents.</p>"
+        } else {
+            ""
+        };
+        let warranty_section = if include_warranty {
+            "<h2>Care &amp; Warranty</h2>\
+             <p>Rinse mud with cool water after wet runs and air dry away from direct radiators. Covered by a \
+             two-year seam and sole delamination warranty through club support.</p>"
+        } else {
+            ""
+        };
+        return format!(
+            "<!doctype html><html lang=\"en\"><head><title>{page_title}</title></head><body>{nav}<main>\
+             {h1_tag}\
+             <h2>Overview</h2>\
+             <p>{page_title} is engineered for high-mileage runners who need dependable traction and breathable \
+             protection across rocky and wet routes. Tested over 400km of mixed terrain by our gear lab.</p>\
+             <h2>Key Features</h2>\
+             <p>Every component balances durability with low weight so your stride stays responsive late in the race.</p>\
+             <ul>\
+               <li>Bonded waterproof upper with gusseted tongue to keep grit out</li>\
+               <li>Dual-density midsole foam tuned for rock protection and energy return</li>\
+               <li>High-carbon rubber lugs with wet-stone grip channels</li>\
+             </ul>\
+             <p>Compare wet-rock traction in our \
+             <a href=\"https://example-shop.test/guides/wet-grip-outsoles\">wet-grip outsole review</a>.</p>\
+             {sizing_section}\
+             {warranty_section}\
+             </main>{footer}</body></html>"
+        );
+    }
+
+    if path.starts_with("/shop?") {
+        return format!(
+            "<!doctype html><html lang=\"en\"><head><title>{page_title}</title></head><body>{nav}\
+             <aside><p>Filter by color navy black slate green red blue white gray orange yellow. \
+             Filter by size 38 39 40 41 42 43 44 45 46. Sort by price low high rating newest popular \
+             in stock sale clearance brand waterproof stability road trail track.</p></aside>\
+             <main>{h1_tag}<h2>Filtered Catalog View</h2>\
+             <p>Showing sorted running gear items for {path}. Browse the \
+             <a href=\"https://example-shop.test/products/trail-runner-v4\">Trail Runner v4</a>.</p>\
+             </main>{footer}</body></html>"
+        );
+    }
+
+    format!(
+        "<!doctype html><html lang=\"en\"><head><title>{page_title}</title></head><body>{nav}<main>\
+         {h1_tag}\
+         <h2>Overview</h2>\
+         <p>{page_title} brings together field-tested measurements, biomechanics notes, and practical gear advice \
+         for everyday runners. Read our \
+         <a href=\"https://example-shop.test/guides/running-shoes-flat-feet\">flat feet shoe guide</a> \
+         and <a href=\"https://example-shop.test/products/trail-runner-v4\">Trail Runner v4 specs</a>.</p>\
+         <h2>Testing Methodology</h2>\
+         <p>Each model logs at least 120km across wet tarmac, packed gravel, and steep technical singletrack before scoring.</p>\
+         <ul>\
+           <li>Wet-surface slip angle testing on slick granite slabs</li>\
+           <li>Midsole rebound checks at 0km, 100km, and 300km</li>\
+           <li>Upper drainage and drying time measured after creek crossings</li>\
+         </ul>\
+         <h2>Key Takeaways</h2>\
+         <table><thead><tr><th>Metric</th><th>Benchmark</th></tr></thead>\
+         <tbody><tr><td>Target Drop</td><td>4mm to 8mm</td></tr><tr><td>Drainage</td><td>Under 18 min</td></tr></tbody></table>\
+         <p>Use these benchmarks to match cushion stack and lug depth to your weekly terrain mix.</p>\
+         </main>{footer}</body></html>"
+    )
+}
+
+fn trail_runner_history_html(run_idx: usize, title: &str) -> String {
+    let nav = demo_shop_nav();
+    let heavy_footer = "<footer>\
+        <h3>Newsletter &amp; Store Directory</h3>\
+        <p>Sign up for weekly running sales, promo codes, store events, gift cards, student discounts, \
+        military discounts, corporate bulk orders, international shipping terms, customs policy, return labels, \
+        warranty claims, privacy policy, cookie preferences, accessibility statement, careers, press kit, \
+        affiliate program, investor relations, wholesale inquiries, club sponsorships, race calendar, \
+        size exchange instructions, gift wrap options, order tracking, and seasonal clearance notices.</p>\
+        <p>Shop by category: road shoes, trail shoes, track spikes, recovery slides, compression socks, \
+        hydration vests, GPS watches, headlamps, windbreakers, thermal tights, running belts, nutrition gels, \
+        electrolyte tabs, insoles, gaiters, trekking poles, duffel bags, foam rollers, massage balls.</p>\
+        <a href=\"https://example-shop.test/pricing\">Club Pricing</a>\
+        <a href=\"https://example-shop.test/size-chart/eu-to-us\">Size Chart</a>\
+    </footer>";
+    let clean_footer = demo_shop_footer();
+
+    let overview_v1 = "<h2>Overview</h2>\
+        <p>Trail Runner v4 is a lightweight waterproof trail running shoe built for damp singletrack.</p>";
+
+    let membrane_v2 = "<h2>Waterproof Membrane Specs</h2>\
+        <p>The bonded three-layer liner blocks standing water while venting warm vapor during climbs.</p>\
+        <ul>\
+          <li>Hydrostatic head rating: 20,000mm waterproof column</li>\
+          <li>Gusseted tongue height: 42mm splash barrier</li>\
+          <li>Seam-sealed forefoot flex zone for dry creek crossings</li>\
+        </ul>";
+
+    let membrane_v4 = "<h2>Waterproof Membrane Specs</h2>\
+        <p>The bonded three-layer liner blocks standing water while venting warm vapor during steep climbs. \
+        In 40km of cold creek crossings and muddy switchbacks, socks stayed dry without heat buildup above 14C. \
+        Compare lab drainage results in our \
+        <a href=\"https://example-shop.test/guides/trail-guide-1\">wet trail testing guide</a>.</p>\
+        <ul>\
+          <li>Hydrostatic head rating: 20,000mm waterproof column</li>\
+          <li>Gusseted tongue height: 42mm splash barrier</li>\
+          <li>Seam-sealed forefoot flex zone tested across 10,000 bend cycles</li>\
+          <li>Recycled ripstop collar resists scree abrasion</li>\
+        </ul>";
+
+    let sizing_v3 = "<h2>Sizing &amp; Outsole Fit</h2>\
+        <p>True-to-size midfoot lockdown with a 6mm heel-to-toe drop and 4.5mm Vibram lugs for confident footing.</p>\
+        <table><thead><tr><th>Spec</th><th>Value</th></tr></thead>\
+        <tbody><tr><td>Drop</td><td>6mm</td></tr><tr><td>Weight (US 9)</td><td>292g</td></tr>\
+        <tr><td>Lug Depth</td><td>4.5mm</td></tr></tbody></table>";
+
+    let sizing_v5 = "<h2>Sizing &amp; Outsole Fit</h2>\
+        <p>True-to-size midfoot lockdown with a 6mm heel-to-toe drop, 31mm heel stack, and 4.5mm Vibram Megagrip lugs. \
+        After 350km of wet granite and shale, outsole tread retained 85 percent of original lug height.</p>\
+        <table><thead><tr><th>Spec</th><th>Measured</th></tr></thead>\
+        <tbody><tr><td>Drop</td><td>6mm (31mm / 25mm)</td></tr><tr><td>Weight (US 9)</td><td>292g</td></tr>\
+        <tr><td>Lug Depth</td><td>4.5mm Vibram Megagrip</td></tr><tr><td>Durability</td><td>550km+</td></tr></tbody></table>";
+
+    let wide_fit_h3 = "<h3>Wide Foot Fit Notes</h3>\
+        <p>Runners with EE forefoot width should select the Wide last to prevent pinky-toe rub on steep switchbacks.</p>";
+
+    let wet_compare_v5 = "<h2>How Does It Compare on Wet Trails?</h2>\
+        <p>On slick limestone and wet roots, Trail Runner v4 stops 18 percent shorter than standard road-to-trail hybrids. \
+        See full head-to-head field charts in our \
+        <a href=\"https://example-shop.test/guides/trail-guide-1\">wet trail guide</a> and \
+        <a href=\"https://example-shop.test/guides/trail-guide-2\">alpine grip comparison</a>.</p>\
+        <table><thead><tr><th>Model</th><th>Wet Grip</th><th>Waterproof</th></tr></thead>\
+        <tbody><tr><td>Trail Runner v4</td><td>9.4 / 10</td><td>Yes</td></tr>\
+        <tr><td>Trail Runner v3</td><td>8.6 / 10</td><td>Yes</td></tr></tbody></table>";
+
+    match run_idx {
+        // Run #1: missing H1, only 1 H2 ("Overview"), thin copy, heavy footer boilerplate.
+        0 => format!(
+            "<!doctype html><html lang=\"en\"><head><title>{title}</title></head><body>{nav}\
+             <main>{overview_v1}</main>{heavy_footer}</body></html>"
+        ),
+        // Run #2: still missing H1, keeps "Overview", adds H2 "Waterproof Membrane Specs" with <ul>.
+        1 => format!(
+            "<!doctype html><html lang=\"en\"><head><title>{title}</title></head><body>{nav}\
+             <main>{overview_v1}{membrane_v2}</main>{clean_footer}</body></html>"
+        ),
+        // Run #3: adds H1, keeps "Overview" and "Waterproof Membrane Specs", adds H2 "Sizing & Outsole Fit" with <table>.
+        2 => format!(
+            "<!doctype html><html lang=\"en\"><head><title>{title}</title></head><body>{nav}\
+             <main><h1>{title}</h1>{overview_v1}{membrane_v2}{sizing_v3}</main>{clean_footer}</body></html>"
+        ),
+        // Run #4: removes "Overview", edits "Waterproof Membrane Specs" (more copy + internal link), adds H3 "Wide Foot Fit Notes".
+        3 => format!(
+            "<!doctype html><html lang=\"en\"><head><title>{title}</title></head><body>{nav}\
+             <main><h1>{title}</h1>{membrane_v4}{sizing_v3}{wide_fit_h3}</main>{clean_footer}</body></html>"
+        ),
+        // Run #5: edits "Sizing & Outsole Fit", adds question H2 "How Does It Compare on Wet Trails?" with table + internal links.
+        _ => format!(
+            "<!doctype html><html lang=\"en\"><head><title>{title}</title></head><body>{nav}\
+             <main><h1>{title}</h1>{membrane_v4}{sizing_v5}{wide_fit_h3}{wet_compare_v5}</main>{clean_footer}</body></html>"
+        ),
+    }
+}
+
+fn demo_catalog_html(path: &str, title: &str, links: &[ExtractedLink]) -> String {
+    let nav = "<nav aria-label=\"Primary\">\
+        <a href=\"https://example-catalog.test/\">Directory</a>\
+        <a href=\"https://example-catalog.test/ai/directory\">AI Tools</a>\
+        <a href=\"https://example-catalog.test/compare/pair-1\">Comparisons</a>\
+        <a href=\"https://example-catalog.test/software/app-1\">Software</a>\
+    </nav>";
+    let footer = "<footer>\
+        <p>Self-Hosted Software Catalog. Community maintained directory and deployment guides.</p>\
+        <a href=\"https://example-catalog.test/\">Home</a>\
+        <a href=\"https://example-catalog.test/ai/directory\">AI Directory</a>\
+    </footer>";
+
+    let link_items: String = links
+        .iter()
+        .take(4)
+        .map(|l| format!("<li><a href=\"{}\">{}</a></li>", l.target_url, l.anchor_text))
+        .collect();
+    let related_block = if link_items.is_empty() {
+        String::new()
+    } else {
+        format!("<ul>{link_items}</ul>")
+    };
+
+    if let Some(slug) = path.strip_prefix("/software/app-") {
+        let app_num: u32 = slug.parse().unwrap_or(0);
+        // Intentionally omit 1-2 consensus headings on specific pages so Template Content Blueprint
+        // lights up with real consensus + outlier data immediately.
+        let include_install = app_num != 7 && app_num != 19;
+        let include_pricing = app_num != 12 && app_num != 19;
+
+        let install_section = if include_install {
+            let docker_h3 = if !app_num.is_multiple_of(5) {
+                "<h3>Docker Compose Setup</h3>\
+                 <p>Pin a tagged release image, mount a persistent volume for application data, and place \
+                 a TLS reverse proxy in front of port 8080.</p>"
+            } else {
+                ""
+            };
+            format!(
+                "<h2>Installation</h2>\
+                 <p>Deploy App #{app_num} on Linux or macOS using a single static binary or container image. \
+                 Backups run cleanly with standard SQLite or PostgreSQL snapshots.</p>\
+                 {docker_h3}"
+            )
+        } else {
+            String::new()
+        };
+
+        let pricing_section = if include_pricing {
+            "<h2>Pricing &amp; License</h2>\
+             <p>Core self-hosted edition is open source under MIT or Apache-2.0 with optional commercial team support.</p>\
+             <table><thead><tr><th>Tier</th><th>License</th><th>Price</th></tr></thead>\
+             <tbody><tr><td>Community</td><td>Open Source</td><td>Free</td></tr>\
+             <tr><td>Team</td><td>Commercial Support</td><td>$19 / month</td></tr></tbody></table>"
+        } else {
+            ""
+        };
+
+        return format!(
+            "<!doctype html><html lang=\"en\"><head><title>{title}</title></head><body>{nav}<main>\
+             <h1>Heading {path}</h1>\
+             <h2>Overview</h2>\
+             <p>Self-hosted application #{app_num} provides fast local-first workflows with full data ownership \
+             and predictable resource usage on modest hardware.</p>\
+             <h2>Key Features</h2>\
+             <p>Designed for small teams and homelabs that want zero vendor lock-in and clean automation APIs.</p>\
+             <ul>\
+               <li>Single binary deployment with automatic schema migrations</li>\
+               <li>Role-based access controls and audit logs</li>\
+               <li>REST and webhook integrations for CI pipelines</li>\
+             </ul>\
+             {related_block}\
+             {install_section}\
+             {pricing_section}\
+             </main>{footer}</body></html>"
+        );
+    }
+
+    format!(
+        "<!doctype html><html lang=\"en\"><head><title>{title}</title></head><body>{nav}<main>\
+         <h1>Heading {path}</h1>\
+         <h2>Overview</h2>\
+         <p>Curated overview for {path} covering deployment footprint, maintenance cadence, and community activity.</p>\
+         <h2>Key Highlights</h2>\
+         <p>Compare architecture choices, storage engines, and resource usage across top self-hosted tools.</p>\
+         {related_block}\
+         </main>{footer}</body></html>"
+    )
 }
 
 #[cfg(test)]
@@ -2480,5 +2788,60 @@ mod tests {
             home.overlay.as_ref().and_then(|o| o.gsc_clicks_28d),
             Some(1234)
         );
+    }
+
+    #[test]
+    fn demo_seeders_store_real_gzip_html_snapshots_for_content_analysis_and_history() {
+        // 1. Multi-run history demo: 5 evolving HTML snapshots for /products/trail-runner-v4
+        let app = AppHandle::open_in_memory().expect("app");
+        let latest_run = app.seed_multi_run_history_demo().expect("history demo");
+        let history = app
+            .page_history(
+                "https://example-shop.test/products/trail-runner-v4",
+                latest_run,
+            )
+            .expect("history");
+        assert_eq!(history.snapshots.len(), 5);
+        assert_eq!(history.transitions.len(), 4);
+
+        let mut prev_sha: Option<String> = None;
+        for (idx, snap) in history.snapshots.iter().enumerate() {
+            let ca = app
+                .page_content_analysis(snap.page_id)
+                .expect("analysis query")
+                .expect("page exists");
+            assert!(ca.has_source_html, "run #{} should have real gzipped HTML", idx + 1);
+            assert!(snap.raw_html_sha256.is_some());
+            assert_ne!(snap.raw_html_sha256, prev_sha, "each run must have distinct HTML sha");
+            prev_sha = snap.raw_html_sha256.clone();
+        }
+
+        // Verify the 5 generated HTML variants contain the expected headings.
+        let r1 = trail_runner_history_html(0, "Trail Runner v4");
+        assert!(!r1.contains("<h1>") && r1.contains("<h2>Overview</h2>"));
+        let r2 = trail_runner_history_html(1, "Trail Runner v4 Waterproof");
+        assert!(r2.contains("<h2>Waterproof Membrane Specs</h2>") && r2.contains("<ul>"));
+        let r3 = trail_runner_history_html(2, "Trail Runner v4 Waterproof");
+        assert!(r3.contains("<h1>") && r3.contains("<h2>Sizing &amp; Outsole Fit</h2>") && r3.contains("<table>"));
+        let r4 = trail_runner_history_html(3, "Trail Runner v4 Waterproof Shoe");
+        assert!(!r4.contains("<h2>Overview</h2>") && r4.contains("<h3>Wide Foot Fit Notes</h3>"));
+        let r5 = trail_runner_history_html(4, "Trail Runner v4 Waterproof Shoe");
+        assert!(r5.contains("<h2>How Does It Compare on Wet Trails?</h2>"));
+
+        // 2. Sounding demo: /products/* pages have stored HTML snapshots for blueprint scanning.
+        let shop_app = AppHandle::open_in_memory().expect("shop app");
+        let shop_run = shop_app.seed_sounding_demo_run(false).expect("sounding demo");
+        let shop_bp = shop_app
+            .template_content_blueprint(shop_run, "/products/*")
+            .expect("products blueprint");
+        assert_eq!(shop_bp.analyzed_pages, 4);
+
+        // 3. Healthy skewed catalog demo: /software/* pages have stored HTML snapshots.
+        let cat_app = AppHandle::open_in_memory().expect("cat app");
+        let cat_run = cat_app.seed_healthy_skewed_demo_run().expect("catalog demo");
+        let cat_bp = cat_app
+            .template_content_blueprint(cat_run, "/software/*")
+            .expect("software blueprint");
+        assert_eq!(cat_bp.analyzed_pages, 90);
     }
 }

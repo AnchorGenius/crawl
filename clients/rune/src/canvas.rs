@@ -3,8 +3,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crawl_app_api::{
     CloudConnectionState, CrawlPreset, DEPTH_LABELS, InkwakePalette, IssueSeverity, OpenHint,
-    PaneSlot, SamplePageSummary, TemplateColumn, WorkspaceRoute, format_relative_unix_ms,
-    format_unix_ms_short, short_host_label, short_url_path,
+    PaneSlot, SamplePageSummary, TemplateColumn, TemplateContentBlueprint, WorkspaceRoute,
+    format_relative_unix_ms, format_unix_ms_short, short_host_label, short_url_path,
 };
 use rune::shape::{LineCap, Shape, StrokeStyle};
 use rune::tok::{radius, type_};
@@ -2266,6 +2266,14 @@ pub fn template_cutaway_pane(
             .child(text("Open rows ->").font(TY_MONO_SM).color(rgba(p.sea))),
     );
 
+    if let Some(bp) = s
+        .template_blueprints
+        .get(&tpl.id)
+        .filter(|bp| bp.analyzed_pages > 0)
+    {
+        buckets_col = buckets_col.child(template_content_blueprint_card(s, bp, pane, p, vp));
+    }
+
     // Representative Pages in Template: direct drill-down from Level 1 (Template) -> Level 2 (Page Detail)
     if !tpl.sample_pages.is_empty() {
         let mut samples_list = col()
@@ -2446,6 +2454,206 @@ pub fn template_cutaway_pane(
             .child(summary_hero)
             .child(detail_card.grow(1.0).shrink().min_h(0.0))
     }
+}
+
+/// Calm Tier-2 cross-page Template Content Blueprint card inside Template Cutaway.
+fn template_content_blueprint_card(
+    s: &State,
+    bp: &TemplateContentBlueprint,
+    pane: PaneSlot,
+    p: InkwakePalette,
+    vp: ViewportLayout,
+) -> El {
+    let summary_txt = format!(
+        "{} analyzed · median {}w · {}% body · Flesch {:.0}",
+        bp.analyzed_pages, bp.median_body_words, bp.median_signal_ratio_pct, bp.median_flesch
+    );
+    let summary_fg = if bp.median_signal_ratio_pct < 40 {
+        rgba(p.warn)
+    } else {
+        with_alpha(p.muted, 0.72)
+    };
+
+    let header = if vp.is_compact() {
+        col()
+            .w_full()
+            .gap(3.0)
+            .child(calm_heading("Template Content Blueprint", p))
+            .child(
+                text(summary_txt)
+                    .font(TY_MONO_SM)
+                    .color(summary_fg)
+                    .w_full()
+                    .wrap(),
+            )
+    } else {
+        row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(8.0)
+            .child(calm_heading("Template Content Blueprint", p))
+            .child(
+                text(summary_txt)
+                    .font(TY_MONO_SM)
+                    .color(summary_fg)
+                    .truncate(),
+            )
+    };
+
+    let mut card = card_col("cutaway-content-blueprint", s.dark, p)
+        .w_full()
+        .padding(14.0)
+        .gap(10.0)
+        .child(header);
+
+    if !bp.consensus_headings.is_empty() {
+        let mut skeleton = col()
+            .key("bp-consensus-list")
+            .w_full()
+            .gap(6.0)
+            .child(
+                text("CONSENSUS H2 SKELETON")
+                    .font(TY_EYEBROW)
+                    .color(with_alpha(p.muted, 0.78)),
+            );
+
+        let bar_fill = with_alpha(p.ink2, if s.dark { 0.48 } else { 0.36 });
+        for (idx, ch) in bp.consensus_headings.iter().take(8).enumerate() {
+            let pct_clamped = ch.coverage_pct.min(100);
+            let frac = (f32::from(pct_clamped) / 100.0).clamp(0.04, 1.0);
+            let lvl_tag = if ch.level == 0 {
+                "LEAD".to_owned()
+            } else {
+                format!("H{}", ch.level)
+            };
+
+            let mut bar_row = row()
+                .key(format!("bp-consensus-{idx}"))
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    el().px(5.5)
+                        .py(1.5)
+                        .radius(4.0)
+                        .fill(rgba(p.sunk))
+                        .border(1.0, with_alpha(p.line_soft, 0.42))
+                        .child(
+                            text(lvl_tag)
+                                .font(TY_MONO_SM)
+                                .color(with_alpha(p.muted, 0.82)),
+                        ),
+                )
+                .child(
+                    text(ch.display_heading.clone())
+                        .font(TY_LABEL)
+                        .color(rgba(p.ink))
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                );
+
+            if vp.width >= 680.0 {
+                bar_row = bar_row.child(
+                    row()
+                        .w(96.0)
+                        .h(6.0)
+                        .radius(3.0)
+                        .fill(rgba(p.sunk))
+                        .child(el().grow(frac).h_full().radius(3.0).fill(bar_fill))
+                        .child(el().grow((1.0 - frac).max(0.0)).h_full()),
+                );
+            }
+
+            bar_row = bar_row.child(
+                text(format!(
+                    "{}% ({}/{}) · avg {}w",
+                    pct_clamped, ch.present_pages, ch.total_pages, ch.avg_words
+                ))
+                .font(TY_MONO_SM)
+                .color(with_alpha(p.muted, 0.78)),
+            );
+
+            skeleton = skeleton.child(bar_row);
+        }
+
+        card = card.child(skeleton);
+    }
+
+    if !bp.outliers.is_empty() {
+        let mut outliers_col = col()
+            .key("bp-outliers-list")
+            .w_full()
+            .pt(2.0)
+            .gap(5.0)
+            .child(
+                text("OUTLIER PAGES MISSING SECTIONS")
+                    .font(TY_EYEBROW)
+                    .color(with_alpha(p.muted, 0.78)),
+            );
+
+        for (idx, outlier) in bp.outliers.iter().take(5).enumerate() {
+            let pid = outlier.page_id;
+            let short = short_url_path(&outlier.url);
+            let missing_label = if outlier.missing_headings.is_empty() {
+                format!("Thin ({}w)", outlier.body_words)
+            } else {
+                format!("Missing: {}", outlier.missing_headings.join(", "))
+            };
+
+            outliers_col = outliers_col.child(
+                row()
+                    .key(format!("bp-outlier-{idx}"))
+                    .role("button")
+                    .label(format!("Inspect outlier page {short}"))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .px(9.0)
+                    .py(6.5)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(rgba(p.sunk))
+                    .border(1.0, with_alpha(p.line, if s.dark { 0.20 } else { 0.12 }))
+                    .hover_fill(rgba(p.sea_soft))
+                    .on_press(move |s: &mut State| {
+                        s.open_page_in_pane(pane, pid, OpenHint::Auto);
+                    })
+                    .child(
+                        text(short)
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.ink))
+                            .grow(1.0)
+                            .shrink()
+                            .truncate(),
+                    )
+                    .child(
+                        text(format!("{}w", outlier.body_words))
+                            .font(TY_MONO_SM)
+                            .color(with_alpha(p.muted, 0.72)),
+                    )
+                    .child(
+                        el().px(7.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .fill(rgba(p.warn_soft))
+                            .border(1.0, with_alpha(p.warn, 0.55))
+                            .child(
+                                text(missing_label)
+                                    .font(TY_MONO_SM)
+                                    .color(rgba(p.warn))
+                                    .truncate(),
+                            ),
+                    ),
+            );
+        }
+
+        card = card.child(outliers_col);
+    }
+
+    card
 }
 
 /// Fallback view when a structural template route is missing from the active crawl run.

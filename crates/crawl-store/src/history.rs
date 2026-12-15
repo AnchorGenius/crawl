@@ -210,7 +210,17 @@ pub fn build_page_history(
         });
     }
 
-    Ok(assemble_page_history(trimmed, active_run_id, snapshots))
+    let mut report = assemble_page_history(trimmed, active_run_id, snapshots);
+    for tr in &mut report.transitions {
+        if let Some(prev) = report.snapshots.iter().find(|s| s.run_id == tr.from_run_id) {
+            tr.section_diffs = crate::content_store::diff_stored_page_sections(
+                conn,
+                prev.page_id,
+                tr.to_page_id,
+            )?;
+        }
+    }
+    Ok(report)
 }
 
 /// Pure transition and delta builder (also directly unit-testable without SQLite).
