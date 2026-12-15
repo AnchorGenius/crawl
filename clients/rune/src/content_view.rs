@@ -6,11 +6,11 @@ use crawl_app_api::{
     short_host_label, short_url_path,
 };
 use rune::shape::{LineCap, Shape};
-use rune::{Color, Cursor, El, ScrollSpec, canvas_with, col, el, row, spacer, text};
+use rune::{Color, Cursor, El, canvas_with, col, el, row, spacer, text};
 
 use crate::theme::{
     TY_BODY, TY_EYEBROW, TY_HERO, TY_LABEL, TY_MONO_SM, ViewportLayout, calm_heading, card_col,
-    icon_link, rgba, with_alpha,
+    icon_link, pane_scroll_key, rgba, vscroll_keyed, with_alpha,
 };
 use crate::State;
 
@@ -79,13 +79,11 @@ pub fn detail_content_structure_view(
     if vp.is_stacked() {
         stack
     } else {
-        stack
-            .scroll(ScrollSpec::default())
-            .key("detail-content-scroll")
-            .w_full()
-            .grow(1.0)
-            .shrink()
-            .min_h(0.0)
+        vscroll_keyed(
+            stack.w_full().grow(1.0).shrink().min_h(0.0),
+            pane_scroll_key("detail-content-scroll", pane),
+            p,
+        )
     }
 }
 

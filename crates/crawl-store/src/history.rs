@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use crawl_engine::{PageIssue, SectionDiff};
+use crawl_engine::{PageIssue, SchemaDiff, SectionDiff};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
@@ -55,6 +55,8 @@ pub struct PageTransitionEvent {
     pub changes: Vec<PageChangeItem>,
     #[serde(default)]
     pub section_diffs: Vec<SectionDiff>,
+    #[serde(default)]
+    pub schema_diffs: Vec<SchemaDiff>,
 }
 
 /// Signed numeric delta between the currently viewed run snapshot and its immediate predecessor.
@@ -218,6 +220,11 @@ pub fn build_page_history(
                 prev.page_id,
                 tr.to_page_id,
             )?;
+            tr.schema_diffs = crate::schema_store::diff_stored_page_structured_data(
+                conn,
+                prev.page_id,
+                tr.to_page_id,
+            )?;
         }
     }
     Ok(report)
@@ -241,6 +248,7 @@ pub fn assemble_page_history(
             timestamp_unix_ms: curr.started_at_unix_ms.max(curr.fetched_at_unix_ms),
             changes,
             section_diffs: Vec::new(),
+            schema_diffs: Vec::new(),
         });
     }
 
@@ -661,5 +669,98 @@ mod tests {
         assert_eq!(format_unix_ms_short(1_734_214_500_000), "Dec 14, 22:15");
         assert_eq!(format_relative_unix_ms(1_000_000, 1_000_000 + 600_000), "10m ago");
         assert_eq!(format_relative_unix_ms(1_000_000, 1_000_000 + 7_200_000), "2h ago");
+    }
+
+    #[test]
+    fn build_page_history_populates_schema_diffs_across_stored_runs() {
+        use crawl_engine::{CrawledPage, SchemaDiffKind};
+
+        use crate::CrawlStore;
+
+        let mut store = CrawlStore::open_in_memory().expect("store");
+        let run1 = store.create_run("https://example.test/").expect("run 1");
+        let run2 = store.create_run("https://example.test/").expect("run 2");
+
+        let make_page = |html: &str, ts: i64| {
+            let (gz, sha) = crawl_engine::parser::compress_snapshot(html.as_bytes());
+            CrawledPage {
+                url: "https://example.test/products/pack".into(),
+                final_url: "https://example.test/products/pack".into(),
+                status_code: 200,
+                content_type: Some("text/html; charset=utf-8".into()),
+                redirect_chain: Vec::new(),
+                depth: 1,
+                title: Some("Alpine Pack".into()),
+                meta_description: Some("Ultralight alpine pack.".into()),
+                canonical_url: Some("https://example.test/products/pack".into()),
+                robots_meta: None,
+                h1: Some("Alpine Pack".into()),
+                heading_count: 2,
+                word_count: 420,
+                internal_links_count: 4,
+                external_links_count: 0,
+                images_count: 2,
+                images_missing_alt: 0,
+                json_ld_types: vec!["Product".into()],
+                links: Vec::new(),
+                issues: Vec::new(),
+                response_time_ms: 120,
+                raw_html_gzip: Some(gz),
+                raw_html_sha256: Some(sha),
+                fetched_at_unix_ms: ts,
+            }
+        };
+
+        let html_run1 = r#"<!doctype html><html lang="en"><head>
+            <title>Alpine Pack</title>
+            <meta property="og:title" content="Alpine Pack">
+            <script type="application/ld+json">
+            { "@context": "https://schema.org", "@type": "Product", "name": "Alpine Pack" }
+            </script>
+        </head><body><h1>Alpine Pack</h1></body></html>"#;
+
+        let html_run2 = r#"<!doctype html><html lang="en"><head>
+            <title>Alpine Pack</title>
+            <meta property="og:title" content="Alpine Pack">
+            <meta property="og:description" content="Ultralight alpine pack.">
+            <meta property="og:image" content="https://example.test/og/pack.png">
+            <meta property="og:url" content="https://example.test/products/pack">
+            <meta name="twitter:card" content="summary_large_image">
+            <script type="application/ld+json">
+            {
+              "@context": "https://schema.org",
+              "@type": "Product",
+              "name": "Alpine Pack",
+              "offers": { "@type": "Offer", "price": "199", "priceCurrency": "USD" }
+            }
+            </script>
+        </head><body><h1>Alpine Pack</h1></body></html>"#;
+
+        store
+            .record_page(run1, &make_page(html_run1, 1_765_000_000_000))
+            .expect("record run 1");
+        store
+            .record_page(run2, &make_page(html_run2, 1_765_086_400_000))
+            .expect("record run 2");
+
+        let report = store
+            .page_history("https://example.test/products/pack", run2)
+            .expect("history");
+        assert_eq!(report.transitions.len(), 1);
+        let tr = &report.transitions[0];
+        assert!(
+            tr.schema_diffs
+                .iter()
+                .any(|d| d.kind == SchemaDiffKind::Fixed && d.target.contains("Product")),
+            "expected Product rich result fix in {:?}",
+            tr.schema_diffs
+        );
+        assert!(
+            tr.schema_diffs
+                .iter()
+                .any(|d| d.kind == SchemaDiffKind::Added && d.target == "Offer"),
+            "expected Offer addition in {:?}",
+            tr.schema_diffs
+        );
     }
 }

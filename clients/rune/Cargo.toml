@@ -16,6 +16,7 @@ path = "src/main.rs"
 crawl-app-api = { path = "../../crates/crawl-app-api" }
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "e5292d86df53754b1d1a909c151d3be1082d3605", features = ["woff2"] }
+rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "e5292d86df53754b1d1a909c151d3be1082d3605", default-features = false }
 
 [patch.crates-io]
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "e5292d86df53754b1d1a909c151d3be1082d3605" }

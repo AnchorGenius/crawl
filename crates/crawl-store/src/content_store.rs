@@ -115,7 +115,7 @@ pub fn build_template_content_blueprint(
     Ok(assemble_template_blueprint(template_id, &analyzed_pages))
 }
 
-fn is_flat_root_run(conn: &Connection, run_id: i64) -> Result<bool, StoreError> {
+pub(crate) fn is_flat_root_run(conn: &Connection, run_id: i64) -> Result<bool, StoreError> {
     let mut stmt = conn.prepare("SELECT url FROM pages WHERE run_id = ?1")?;
     let urls = stmt
         .query_map(params![run_id], |r| r.get::<_, String>(0))?

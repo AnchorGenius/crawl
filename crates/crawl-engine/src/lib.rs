@@ -7,6 +7,10 @@ pub mod js_renderer;
 pub mod parser;
 pub mod renderer;
 pub mod robots;
+pub mod schema;
+pub mod schema_extract;
+pub mod schema_types;
+pub mod schema_validate;
 pub mod sitemap;
 pub mod types;
 
@@ -24,6 +28,18 @@ pub use crawler::{CrawlEngine, CrawlError, LiveWeirs};
 pub use js_renderer::{CHROME_BIN_ENV, JsBrowserRenderer, detect_chrome_binary};
 pub use renderer::{FetchOutcome, HttpRenderer, PageRenderer, RenderError};
 pub use robots::RobotsPolicy;
+pub use schema::analyze_structured_data_html;
+pub use schema_extract::{
+    ExtractedEntity, ExtractedStructuredData, PageDomContext, extract_structured_data,
+};
+pub use schema_types::{
+    DiscoveryMeta, FeedLink, HreflangLink, JsonLdBlock, RichResultEligibility, SchemaDiff,
+    SchemaDiffKind, SchemaEntity, SchemaEntityStatus, SchemaFinding, SchemaParityCheck,
+    SchemaPropStatus, SchemaProperty, SchemaSeverity, SchemaSyntax, SchemaValueKind,
+    SocialCardMeta, StructuredDataAnalysis, TemplateSchemaBlueprint, TemplateSchemaOutlier,
+    TemplateSchemaTypeCoverage,
+};
+pub use schema_validate::{diff_structured_data, validate_structured_data};
 pub use sitemap::{ParsedSitemap, decode_sitemap_bytes, decode_xml_entities, parse_sitemap_xml};
 pub use types::{
     CrawlConfig, CrawlPreset, CrawlProgressEvent, CrawledPage, ExtractedLink, IssueSeverity,

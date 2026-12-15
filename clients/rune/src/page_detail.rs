@@ -4,18 +4,21 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crawl_app_api::{
     ChangeDirection, CheckStatus, CloudConnectionState, ContentAnalysis, InkwakePalette, OpenHint,
     PageChangeItem, PageDigest, PageHistoryReport, PageInspectorData, PageRunDelta,
-    PageRunSnapshot, PageSection, PaneSlot, PathHop, Rgba8, SectionDiff, SectionDiffKind,
-    VerdictTone, WorkspaceRoute, format_relative_unix_ms, format_unix_ms_short, short_url_path,
+    PageRunSnapshot, PageSection, PaneSlot, PathHop, Rgba8, SchemaDiff, SchemaDiffKind,
+    SectionDiff, SectionDiffKind, StructuredDataAnalysis, VerdictTone, WorkspaceRoute,
+    format_relative_unix_ms, format_unix_ms_short, short_url_path,
 };
 use rune::shape::{LineCap, Shape};
-use rune::{Color, Cursor, El, ScrollSpec, canvas_with, col, el, row, spacer, text};
+use rune::{Color, Cursor, El, canvas_with, col, el, row, spacer, text};
 
 use crate::content_view;
 use crate::panels;
+use crate::schema_view;
 use crate::theme::{
-    LayoutTier, TY_BODY, TY_CARD_TITLE, TY_EYEBROW, TY_HERO, TY_LABEL, TY_MONO_SM, TY_PAGE_TITLE,
-    TY_SERP_TITLE, TY_URL_HERO, ViewportLayout, action_button, calm_heading, card_col,
-    health_ring_gauge, hero_card_col, hero_pill, rgba, section_heading, status_badge, with_alpha,
+    LayoutTier, SCROLLBAR_GUTTER, TY_BODY, TY_CARD_TITLE, TY_EYEBROW, TY_HERO, TY_LABEL,
+    TY_MONO_SM, TY_PAGE_TITLE, TY_SERP_TITLE, TY_URL_HERO, ViewportLayout, action_button,
+    calm_heading, card_col, health_ring_gauge, hero_card_col, hero_pill, pane_scroll_key, rgba,
+    section_heading, status_badge, vscroll_keyed, with_alpha,
 };
 use crate::{State, UnlockIntent};
 
@@ -142,14 +145,28 @@ pub fn page_detail_view(
     let detail = &cached.inspector;
     let hops = cached.shortest_path.as_slice();
     let history = &cached.history;
-    let digest =
-        PageDigest::compute_with_content(detail, hops, &s.sounding, Some(history), cached.content.as_ref());
+    let digest = PageDigest::compute_with_content_and_schema(
+        detail,
+        hops,
+        &s.sounding,
+        Some(history),
+        cached.content.as_ref(),
+        cached.structured.as_ref(),
+    );
     let show_bot_path = hops.len() >= 2 || (s.detail_show_all_tech && !hops.is_empty());
 
     let nav_bar = detail_top_nav(s, route, detail, via_url, pane, p, vp);
     let masthead = detail_masthead(s, detail, &digest, history, pane, p, vp);
-    let section_tabs =
-        detail_section_tabs_bar(detail, history, cached.content.as_ref(), section, pane, p, vp);
+    let section_tabs = detail_section_tabs_bar(
+        detail,
+        history,
+        cached.content.as_ref(),
+        cached.structured.as_ref(),
+        section,
+        pane,
+        p,
+        vp,
+    );
 
     if vp.is_stacked() {
         let mut flow = col()
@@ -210,6 +227,16 @@ pub fn page_detail_view(
                     vp,
                 ));
             }
+            PageSection::Schema => {
+                flow = flow.child(schema_view::detail_schema_view(
+                    s,
+                    detail,
+                    cached.structured.as_ref(),
+                    pane,
+                    p,
+                    vp,
+                ));
+            }
             PageSection::Inlinks => {
                 flow = flow.child(detail_full_inlinks_view(s, detail, pane, p).min_h(360.0));
             }
@@ -223,13 +250,16 @@ pub fn page_detail_view(
             }
         }
 
-        return flow
-            .scroll(ScrollSpec::default())
+        return col()
             .key("page-detail-view")
             .w_full()
             .grow(1.0)
-            .shrink()
-            .min_h(0.0);
+            .min_h(0.0)
+            .child(vscroll_keyed(
+                flow.w_full().grow(1.0).shrink().min_h(0.0),
+                pane_scroll_key("page-detail-scroll", pane),
+                p,
+            ));
     }
 
     let main_body = match section {
@@ -254,6 +284,14 @@ pub fn page_detail_view(
             s,
             detail,
             cached.content.as_ref(),
+            pane,
+            p,
+            vp,
+        ),
+        PageSection::Schema => schema_view::detail_schema_view(
+            s,
+            detail,
+            cached.structured.as_ref(),
             pane,
             p,
             vp,
@@ -522,29 +560,75 @@ fn detail_masthead(
         .pt(3.0)
         .gap(5.0);
 
+    let passed_schema = passed.iter().copied().find(|c| c.label == "Schema");
+    let make_quiet_schema_pill = |value: &str| {
+        row()
+            .key("header-schema-pill")
+            .role("button")
+            .label("Open Schema & Rich Results tab")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(7.5)
+            .py(2.5)
+            .gap(5.0)
+            .center_y()
+            .radius(5.0)
+            .fill(rgba(p.good_soft))
+            .border(1.0, with_alpha(p.good, 0.55))
+            .hover_fill(rgba(p.sea_soft))
+            .on_press(move |s: &mut State| {
+                s.set_page_section_in_pane(pane, PageSection::Schema);
+            })
+            .child(el().size(6.0, 6.0).radius(3.0).fill(rgba(p.good)))
+            .child(
+                text(format!("Schema · {value}"))
+                    .font(TY_MONO_SM)
+                    .color(rgba(p.good)),
+            )
+    };
+
     if !flagged.is_empty() {
         let mut flagged_row = row().w_full().gap(6.0).center_y();
         for chk in &flagged {
             let (bg, border_c, fg) = check_colors(chk.status, p);
-            flagged_row = flagged_row.child(
-                row()
-                    .px(7.5)
-                    .py(2.5)
-                    .gap(5.0)
-                    .center_y()
-                    .radius(5.0)
-                    .fill(bg)
-                    .border(1.0, border_c)
-                    .child(el().size(6.0, 6.0).radius(3.0).fill(fg))
-                    .child(
-                        text(format!("{} · {}", chk.label, chk.value))
-                            .font(TY_MONO_SM)
-                            .color(fg),
-                    ),
-            );
+            let mut pill_el = row()
+                .px(7.5)
+                .py(2.5)
+                .gap(5.0)
+                .center_y()
+                .radius(5.0)
+                .fill(bg)
+                .border(1.0, border_c)
+                .child(el().size(6.0, 6.0).radius(3.0).fill(fg))
+                .child(
+                    text(format!("{} · {}", chk.label, chk.value))
+                        .font(TY_MONO_SM)
+                        .color(fg),
+                );
+            if chk.label == "Schema" {
+                pill_el = pill_el
+                    .key("header-schema-pill")
+                    .role("button")
+                    .label("Open Schema & Rich Results tab")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .hover_fill(rgba(p.sea_soft))
+                    .on_press(move |s: &mut State| {
+                        s.set_page_section_in_pane(pane, PageSection::Schema);
+                    });
+            }
+            flagged_row = flagged_row.child(pill_el);
         }
-        if !passed.is_empty() && vp.width >= 900.0 && flagged.len() <= 2 {
-            let passed_names: Vec<String> = passed
+        if let Some(sc) = passed_schema {
+            flagged_row = flagged_row.child(make_quiet_schema_pill(&sc.value));
+        }
+        let passed_other: Vec<_> = passed
+            .iter()
+            .copied()
+            .filter(|c| c.label != "Schema")
+            .collect();
+        if !passed_other.is_empty() && vp.width >= 900.0 && flagged.len() <= 2 {
+            let passed_names: Vec<String> = passed_other
                 .iter()
                 .map(|c| {
                     if c.label == "Title" || c.label == "Meta" {
@@ -573,8 +657,8 @@ fn detail_masthead(
         }
         contract_strip = contract_strip.child(flagged_row);
 
-        if !passed.is_empty() && (vp.width < 900.0 || flagged.len() > 2) {
-            let passed_names: Vec<String> = passed.iter().map(|c| c.label.clone()).collect();
+        if !passed_other.is_empty() && (vp.width < 900.0 || flagged.len() > 2) {
+            let passed_names: Vec<String> = passed_other.iter().map(|c| c.label.clone()).collect();
             contract_strip = contract_strip.child(
                 text(format!(
                     "Passed ({}): {}",
@@ -590,6 +674,7 @@ fn detail_masthead(
     } else if !passed.is_empty() {
         let passed_names: Vec<String> = passed
             .iter()
+            .filter(|c| c.label != "Schema")
             .map(|c| {
                 if c.label == "Title" || c.label == "Meta" {
                     format!("{} {}", c.label, c.value)
@@ -598,25 +683,25 @@ fn detail_masthead(
                 }
             })
             .collect();
-        contract_strip = contract_strip.child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(el().size(6.0, 6.0).radius(3.0).fill(with_alpha(p.good, 0.75)))
-                .child(
-                    text(format!(
-                        "All {} contract checks passing: {}",
-                        passed.len(),
-                        passed_names.join(" · ")
-                    ))
-                    .font(TY_MONO_SM)
-                    .color(with_alpha(p.muted, 0.76))
-                    .grow(1.0)
-                    .shrink()
-                    .truncate(),
-                ),
+        let mut clean_row = row().w_full().gap(6.0).center_y();
+        if let Some(sc) = passed_schema {
+            clean_row = clean_row.child(make_quiet_schema_pill(&sc.value));
+        } else {
+            clean_row = clean_row.child(el().size(6.0, 6.0).radius(3.0).fill(with_alpha(p.good, 0.75)));
+        }
+        clean_row = clean_row.child(
+            text(format!(
+                "All {} contract checks passing: {}",
+                passed.len(),
+                passed_names.join(" · ")
+            ))
+            .font(TY_MONO_SM)
+            .color(with_alpha(p.muted, 0.76))
+            .grow(1.0)
+            .shrink()
+            .truncate(),
         );
+        contract_strip = contract_strip.child(clean_row);
     }
 
     card_col("page-detail-hero", s.dark, p)
@@ -635,10 +720,12 @@ fn detail_masthead(
         .child(contract_strip)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn detail_section_tabs_bar(
     detail: &PageInspectorData,
     history: &PageHistoryReport,
     content: Option<&ContentAnalysis>,
+    structured: Option<&StructuredDataAnalysis>,
     section: PageSection,
     pane: PaneSlot,
     p: InkwakePalette,
@@ -656,6 +743,60 @@ fn detail_section_tabs_bar(
         Some(ca) => format!("Content ({})", ca.sections.len()),
         None => "Content".to_owned(),
     };
+    let (schema_label, schema_alert_colors) = match structured.filter(|sd| sd.has_source_html) {
+        Some(sd) => {
+            let n = sd.entities.len();
+            let base = if vp.is_compact() {
+                "Schema"
+            } else {
+                "Schema & Rich"
+            };
+            let has_syntax_err = sd.syntax_error_count > 0;
+            let has_err = has_syntax_err || sd.error_count() > 0;
+            let lbl = if has_err {
+                format!("{base} ({n} · !)")
+            } else {
+                format!("{base} ({n})")
+            };
+            let alert = if has_syntax_err {
+                Some((p.coral_soft, p.coral))
+            } else if has_err {
+                Some((p.warn_soft, p.warn))
+            } else {
+                None
+            };
+            (lbl, alert)
+        }
+        None => (
+            if vp.is_compact() {
+                "Schema".to_owned()
+            } else {
+                "Schema & Rich".to_owned()
+            },
+            None,
+        ),
+    };
+    let schema_tab = if section == PageSection::Schema {
+        tab("detail-tab-schema", schema_label, PageSection::Schema)
+    } else if let Some((soft, fg)) = schema_alert_colors {
+        el().key("detail-tab-schema")
+            .role("button")
+            .label(schema_label.clone())
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .h(28.0)
+            .px(if vp.is_compact() { 8.0 } else { 11.0 })
+            .center()
+            .radius(999.0)
+            .fill(rgba(soft))
+            .border(1.0, with_alpha(fg, 0.65))
+            .hover_fill(rgba(p.sunk))
+            .on_press(move |s: &mut State| s.set_page_section_in_pane(pane, PageSection::Schema))
+            .child(text(schema_label).font(TY_LABEL).color(rgba(fg)))
+    } else {
+        tab("detail-tab-schema", schema_label, PageSection::Schema)
+    };
+
     let mut bar = row()
         .key("detail-section-tabs")
         .w_full()
@@ -679,6 +820,7 @@ fn detail_section_tabs_bar(
                     content_label,
                     PageSection::Content,
                 ))
+                .child(schema_tab)
                 .child(tab(
                     "detail-tab-inlinks",
                     if vp.is_compact() {
@@ -725,7 +867,6 @@ fn detail_overview_left(
     p: InkwakePalette,
 ) -> El {
     let mut stack = col()
-        .key("detail-left-scroll")
         .w_full()
         .pr(6.0)
         .pb(6.0)
@@ -741,13 +882,11 @@ fn detail_overview_left(
         stack = stack.child(detail_redirect_card(s, detail, p));
     }
 
-    stack
-        .scroll(ScrollSpec::default())
-        .grow(1.55)
-        .shrink()
-        .min_w(0.0)
-        .h_full()
-        .min_h(0.0)
+    vscroll_keyed(
+        stack.grow(1.55).shrink().min_w(0.0).h_full().min_h(0.0),
+        pane_scroll_key("detail-left-scroll", pane),
+        p,
+    )
 }
 
 /// THE SINGLE FOCAL CARD OF PAGE DETAIL:
@@ -1556,7 +1695,6 @@ fn detail_right_column(
     vp: ViewportLayout,
 ) -> El {
     let mut rail = col()
-        .key("detail-right-scroll")
         .w_full()
         .pr(6.0)
         .pb(6.0)
@@ -1567,11 +1705,14 @@ fn detail_right_column(
         rail = rail.child(detail_evolution_preview_card(s, detail, history, pane, p));
     }
 
-    rail.child(detail_cloud_card(s, detail, pane, p))
-        .scroll(ScrollSpec::default())
-        .w(vp.rail_width().max(326.0))
-        .h_full()
-        .min_h(0.0)
+    vscroll_keyed(
+        rail.child(detail_cloud_card(s, detail, pane, p))
+            .w(vp.rail_width().max(326.0))
+            .h_full()
+            .min_h(0.0),
+        pane_scroll_key("detail-right-scroll", pane),
+        p,
+    )
 }
 
 /// Consolidated Right-Rail Telemetry Card:
@@ -2084,6 +2225,78 @@ fn section_diff_chip(key: String, diff: &SectionDiff, p: InkwakePalette) -> El {
         )
 }
 
+fn schema_diff_chip(key: String, diff: &SchemaDiff, p: InkwakePalette) -> El {
+    let (badge, bg, border_c, fg) = match diff.kind {
+        SchemaDiffKind::Added => (
+            "ADDED",
+            rgba(p.good_soft),
+            with_alpha(p.good, 0.55),
+            rgba(p.good),
+        ),
+        SchemaDiffKind::Fixed => (
+            "FIXED",
+            rgba(p.good_soft),
+            with_alpha(p.good, 0.55),
+            rgba(p.good),
+        ),
+        SchemaDiffKind::Regressed => (
+            "REGRESSED",
+            rgba(p.coral_soft),
+            with_alpha(p.coral, 0.65),
+            rgba(p.coral),
+        ),
+        SchemaDiffKind::Removed => (
+            "REMOVED",
+            rgba(p.warn_soft),
+            with_alpha(p.warn, 0.60),
+            rgba(p.warn),
+        ),
+        SchemaDiffKind::Changed => (
+            "CHANGED",
+            rgba(p.sea_soft),
+            with_alpha(p.sea, 0.55),
+            rgba(p.sea),
+        ),
+    };
+
+    row()
+        .key(key)
+        .px(7.5)
+        .py(3.5)
+        .gap(6.0)
+        .center_y()
+        .radius(5.0)
+        .fill(bg)
+        .border(1.0, border_c)
+        .child(
+            el().px(5.0)
+                .py(1.0)
+                .radius(3.5)
+                .fill(rgba(p.panel))
+                .border(1.0, border_c)
+                .child(text(badge).font(TY_EYEBROW).color(fg)),
+        )
+        .child(
+            text(diff.target.clone())
+                .font(TY_MONO_SM)
+                .color(rgba(p.ink))
+                .truncate(),
+        )
+        .child(
+            text("·")
+                .font(TY_MONO_SM)
+                .color(with_alpha(p.muted, 0.72)),
+        )
+        .child(
+            text(diff.summary.clone())
+                .font(TY_MONO_SM)
+                .color(fg)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        )
+}
+
 /// Compact multi-crawl evolution preview in the Right Rail (shown only when >= 2 crawls exist).
 fn detail_evolution_preview_card(
     s: &State,
@@ -2124,7 +2337,7 @@ fn detail_evolution_preview_card(
 
     let mut changes_col = col().w_full().gap(4.0);
     if let Some(tr) = active_transition {
-        if tr.changes.is_empty() && tr.section_diffs.is_empty() {
+        if tr.changes.is_empty() && tr.section_diffs.is_empty() && tr.schema_diffs.is_empty() {
             changes_col = changes_col.child(
                 text(format!(
                     "No measurable changes between Run #{} and Run #{}.",
@@ -2146,6 +2359,10 @@ fn detail_evolution_preview_card(
             for (idx, sd) in tr.section_diffs.iter().take(2).enumerate() {
                 changes_col = changes_col
                     .child(section_diff_chip(format!("evo-secdiff-{idx}"), sd, p).w_full());
+            }
+            for (idx, scd) in tr.schema_diffs.iter().take(2).enumerate() {
+                changes_col = changes_col
+                    .child(schema_diff_chip(format!("evo-schemadiff-{idx}"), scd, p).w_full());
             }
         }
     }
@@ -2654,7 +2871,7 @@ fn detail_full_history_view(
                         .color(with_alpha(p.muted, 0.72)),
                 );
             } else if let Some(tr) = history.transition_for_run(snap.run_id) {
-                if tr.changes.is_empty() && tr.section_diffs.is_empty() {
+                if tr.changes.is_empty() && tr.section_diffs.is_empty() && tr.schema_diffs.is_empty() {
                     diff_area = diff_area.child(
                         text(format!("No measurable changes vs Run #{}.", tr.from_run_id))
                             .font(TY_MONO_SM)
@@ -2698,6 +2915,39 @@ fn detail_full_history_view(
                                 r = r.child(
                                     el().key(format!(
                                         "hist-secdiff-pad-{}-{sidx}-{pad}",
+                                        snap.run_id
+                                    ))
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0),
+                                );
+                            }
+                            diff_area = diff_area.child(r);
+                        }
+                    }
+                    if !tr.schema_diffs.is_empty() {
+                        let sd_per_row = if vp.width >= 1020.0 { 2 } else { 1 };
+                        for (sidx, chunk) in tr.schema_diffs.chunks(sd_per_row).enumerate() {
+                            let mut r = row()
+                                .key(format!("hist-schemadiff-row-{}-{sidx}", snap.run_id))
+                                .w_full()
+                                .gap(6.0);
+                            for (didx, scd) in chunk.iter().enumerate() {
+                                r = r.child(
+                                    schema_diff_chip(
+                                        format!("hist-schemadiff-{}-{sidx}-{didx}", snap.run_id),
+                                        scd,
+                                        p,
+                                    )
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0),
+                                );
+                            }
+                            for pad in chunk.len()..sd_per_row {
+                                r = r.child(
+                                    el().key(format!(
+                                        "hist-schemadiff-pad-{}-{sidx}-{pad}",
                                         snap.run_id
                                     ))
                                     .grow(1.0)
@@ -2778,13 +3028,11 @@ fn detail_full_history_view(
                 ))
                 .child(header_right),
         )
-        .child(
-            content
-                .scroll(ScrollSpec::default())
-                .grow(1.0)
-                .shrink()
-                .min_h(0.0),
-        )
+        .child(vscroll_keyed(
+            content.pr(4.0).grow(1.0).shrink().min_h(0.0),
+            pane_scroll_key("detail-history-scroll", pane),
+            p,
+        ))
 }
 
 /// Full-width dedicated Incoming Links tab table.
@@ -2914,7 +3162,8 @@ fn detail_full_inlinks_view(
         .child(
             row()
                 .w_full()
-                .px(10.0)
+                .pl(10.0)
+                .pr(10.0 + SCROLLBAR_GUTTER)
                 .py(5.0)
                 .gap(12.0)
                 .radius(5.0)
@@ -2938,12 +3187,11 @@ fn detail_full_inlinks_view(
                         .w(125.0),
                 ),
         )
-        .child(
-            list.scroll(ScrollSpec::default())
-                .grow(1.0)
-                .shrink()
-                .min_h(0.0),
-        )
+        .child(vscroll_keyed(
+            list.grow(1.0).shrink().min_h(0.0),
+            pane_scroll_key("detail-inlinks-scroll", pane),
+            p,
+        ))
 }
 
 /// Full-width dedicated Outgoing Links tab table.
@@ -3084,7 +3332,8 @@ fn detail_full_outlinks_view(
         .child(
             row()
                 .w_full()
-                .px(10.0)
+                .pl(10.0)
+                .pr(10.0 + SCROLLBAR_GUTTER)
                 .py(5.0)
                 .gap(12.0)
                 .radius(5.0)
@@ -3104,12 +3353,11 @@ fn detail_full_outlinks_view(
                 .child(text("REL").font(TY_EYEBROW).color(rgba(p.muted)).w(66.0))
                 .child(text("TYPE").font(TY_EYEBROW).color(rgba(p.muted)).w(125.0)),
         )
-        .child(
-            list.scroll(ScrollSpec::default())
-                .grow(1.0)
-                .shrink()
-                .min_h(0.0),
-        )
+        .child(vscroll_keyed(
+            list.grow(1.0).shrink().min_h(0.0),
+            pane_scroll_key("detail-outlinks-scroll", pane),
+            p,
+        ))
 }
 
 /// Cloud Search Console card:

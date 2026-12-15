@@ -14,6 +14,7 @@ pub enum PageSection {
     #[default]
     Overview,
     Content,
+    Schema,
     Inlinks,
     Outlinks,
     History,
@@ -656,7 +657,7 @@ impl WorkspaceState {
         self.focused_pane = pane;
     }
 
-    /// Update the active `PageSection` (`Overview` / `Inlinks` / `Outlinks`) for a `Page` in `pane`.
+    /// Update the active `PageSection` (`Overview` / `Content` / `Schema` / `Inlinks` / `Outlinks` / `History`) for a `Page` in `pane`.
     pub fn set_page_section(&mut self, pane: PaneSlot, new_section: PageSection) {
         let Some(tab_id) = self.pane_tab_id(pane) else {
             return;

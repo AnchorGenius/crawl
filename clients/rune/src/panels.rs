@@ -8,16 +8,15 @@ use crawl_app_api::{
     short_url_path,
 };
 use rune::tok::{radius, type_};
-use rune::{
-    Color, Cursor, El, GrowthSpec, ScrollSpec, TextEdit, col, el, row, spacer, text, text_input,
-};
+use rune::{Color, Cursor, El, GrowthSpec, TextEdit, col, el, row, spacer, text, text_input};
 
 use crate::theme::{
-    LayoutTier, TY_BRAND, TY_CARD_TITLE, TY_EYEBROW, TY_HERO, TY_LABEL, TY_MONO_SM, ViewportLayout,
-    action_button, brand_emblem_tile, calm_heading, card_col, contract_meter, cta_shadow_color,
-    glint_dot, hard_shadow, health_ring_gauge, hero_card_col, icon_arrow_left, icon_arrow_right,
-    icon_arrow_up, icon_chevron_right, icon_home, ink_shadow_color, pill, rgba, screentone_shape,
-    section_heading, status_badge, verdict_tone_colors, with_alpha,
+    LayoutTier, SCROLLBAR_GUTTER, TY_BRAND, TY_CARD_TITLE, TY_EYEBROW, TY_HERO, TY_LABEL,
+    TY_MONO_SM, ViewportLayout, action_button, brand_emblem_tile, calm_heading, card_col,
+    contract_meter, cta_shadow_color, glint_dot, hard_shadow, health_ring_gauge, hero_card_col,
+    icon_arrow_left, icon_arrow_right, icon_arrow_up, icon_chevron_right, icon_home,
+    ink_shadow_color, pane_scroll_key, pill, rgba, screentone_shape, section_heading, status_badge,
+    verdict_tone_colors, vscroll, vscroll_keyed, with_alpha,
 };
 use crate::{OpticalLens, State, UnlockIntent};
 
@@ -1845,8 +1844,8 @@ fn causes_and_xray_body(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: 
 
     if vp.is_side_by_side() {
         let mut content = col()
-            .key("xray-scroll-body")
             .w_full()
+            .pr(4.0)
             .gap(10.0)
             .child(stack_col);
 
@@ -1863,13 +1862,11 @@ fn causes_and_xray_body(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: 
             .grow(1.0)
             .min_h(0.0)
             .gap(10.0)
-            .child(
-                content
-                    .scroll(ScrollSpec::default())
-                    .grow(1.0)
-                    .shrink()
-                    .min_h(0.0),
-            );
+            .child(vscroll_keyed(
+                content.grow(1.0).shrink().min_h(0.0),
+                pane_scroll_key("xray-scroll-body", pane),
+                p,
+            ));
 
         if let Some(cause) = selected {
             rail_inner = rail_inner.child(pinned_action_dock(s, cause, p));
@@ -2580,7 +2577,8 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette) -> Option<El> {
         .key("ledger-table-header")
         .w_full()
         .h(26.0)
-        .px(10.0)
+        .pl(10.0)
+        .pr(10.0 + SCROLLBAR_GUTTER)
         .gap(10.0)
         .center_y()
         .fill(rgba(p.sunk))
@@ -2624,14 +2622,16 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette) -> Option<El> {
             )
             .virtual_rows_version(s.rows_version);
 
-        col()
-            .key("url-scroll")
-            .w_full()
-            .grow(1.0)
-            .shrink()
-            .min_h(0.0)
-            .scroll(ScrollSpec::default())
-            .child(rows_list)
+        vscroll(
+            col()
+                .key("url-scroll")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .child(rows_list),
+            p,
+        )
     };
 
     Some(
@@ -3578,13 +3578,11 @@ pub fn activity_log_drawer(s: &State, p: InkwakePalette, _vp: ViewportLayout) ->
                             ),
                     ),
             )
-            .child(
-                list.scroll(ScrollSpec::default())
-                    .w_full()
-                    .grow(1.0)
-                    .shrink()
-                    .min_h(0.0),
-            ),
+            .child(vscroll_keyed(
+                list.pr(4.0).w_full().grow(1.0).shrink().min_h(0.0),
+                "activity-log-scroll",
+                p,
+            )),
     )
 }
 

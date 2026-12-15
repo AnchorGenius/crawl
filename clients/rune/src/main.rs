@@ -16,6 +16,7 @@ mod canvas;
 mod content_view;
 mod page_detail;
 mod panels;
+mod schema_view;
 mod theme;
 
 use std::collections::{HashMap, HashSet};
@@ -27,13 +28,14 @@ use crawl_app_api::{
     ActivityLevel, ActivityLog, AppEvent, AppHandle, BridgeSimulation, CloudSyncConfig, Command,
     ContentAnalysis, CrawlConfig, CrawlPreset, InkwakePalette, OpenHint, PageComparisonDelta,
     PageHistoryReport, PageInspectorData, PageQuery, PageSection, PageSlice, PaneSlot, PathHop,
-    RunRecord, RunSilhouette, SortColumn, SoundingReport, StatusFilter, TemplateContentBlueprint,
-    TemplatePageOutlier, TemplateSectionConsensus, VerifyReport, WorkspaceRoute, WorkspaceState,
-    classify_url_template, detect_chrome_binary, short_host_label,
+    RunRecord, RunSilhouette, SortColumn, SoundingReport, StatusFilter, StructuredDataAnalysis,
+    TemplateContentBlueprint, TemplatePageOutlier, TemplateSchemaBlueprint,
+    TemplateSectionConsensus, VerifyReport, WorkspaceRoute, WorkspaceState, classify_url_template,
+    detect_chrome_binary, short_host_label,
 };
-use rune::{App, AppSpec, Cx, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, spacer};
+use rune::{App, AppSpec, Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row, spacer};
 
-use crate::theme::{ViewportLayout, rgba, with_alpha};
+use crate::theme::{ViewportLayout, pane_scroll_key, rgba, vscroll_keyed, with_alpha};
 
 #[derive(Clone, Debug)]
 pub struct CachedPageDetail {
@@ -41,6 +43,17 @@ pub struct CachedPageDetail {
     pub shortest_path: Vec<PathHop>,
     pub history: PageHistoryReport,
     pub content: Option<ContentAnalysis>,
+    pub structured: Option<StructuredDataAnalysis>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SchemaEntityFilter {
+    #[default]
+    All,
+    IssuesOnly,
+    JsonLd,
+    Microdata,
+    Rdfa,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -131,6 +144,11 @@ pub struct State {
     pub expanded_content_sections: HashSet<usize>,
     pub content_links_only: bool,
     pub template_blueprints: HashMap<String, TemplateContentBlueprint>,
+    pub template_schema_blueprints: HashMap<String, TemplateSchemaBlueprint>,
+    pub schema_filter: SchemaEntityFilter,
+    pub schema_expand_all: bool,
+    pub schema_toggled_entities: HashSet<String>,
+    pub schema_toggled_blocks: HashSet<usize>,
 
     // Live 5-URL Verify state
     pub verify_in_progress: bool,
@@ -237,6 +255,11 @@ impl State {
             expanded_content_sections: HashSet::new(),
             content_links_only: false,
             template_blueprints: HashMap::new(),
+            template_schema_blueprints: HashMap::new(),
+            schema_filter: SchemaEntityFilter::All,
+            schema_expand_all: false,
+            schema_toggled_entities: HashSet::new(),
+            schema_toggled_blocks: HashSet::new(),
             verify_in_progress: false,
             last_verify: None,
             ledger_open: false,
@@ -279,6 +302,19 @@ impl State {
     }
 
     fn interactive_default() -> Self {
+        let extra = rune::extra_args();
+        if extra.iter().any(|a| a == "--demo-schema-dark") {
+            return Self::seeded_schema_demo(true);
+        }
+        if extra.iter().any(|a| a == "--demo-schema") {
+            return Self::seeded_schema_demo(false);
+        }
+        if extra.iter().any(|a| a == "--demo-content-dark") {
+            return Self::seeded_page_content(true);
+        }
+        if extra.iter().any(|a| a == "--demo-content") {
+            return Self::seeded_page_content(false);
+        }
         let app = AppHandle::open_default()
             .or_else(|_| AppHandle::open_in_memory())
             .expect("crawl app handle");
@@ -414,6 +450,31 @@ impl State {
             let url = cached.inspector.row.url.clone();
             cached.content = Some(ContentAnalysis::demo_sample(&url));
         }
+        s
+    }
+
+    fn seeded_schema_demo(dark: bool) -> Self {
+        let mut s = Self::seeded_page_detail(dark, true);
+        s.set_page_section_in_pane(PaneSlot::Primary, PageSection::Schema);
+        if let Some(pid) = s
+            .workspace
+            .pane_route(PaneSlot::Primary)
+            .and_then(WorkspaceRoute::page_id)
+            && let Some(cached) = s.page_cache.get_mut(&pid)
+            && cached
+                .structured
+                .as_ref()
+                .is_none_or(|sd| !sd.has_source_html)
+        {
+            let url = cached.inspector.row.url.clone();
+            cached.structured = Some(StructuredDataAnalysis::demo_sample(&url));
+        }
+        s
+    }
+
+    fn seeded_cutaway_schema(dark: bool) -> Self {
+        let mut s = Self::seeded_healthy_skewed(dark);
+        s.open_template_in_pane(PaneSlot::Primary, "/software/*".into(), OpenHint::Auto);
         s
     }
 
@@ -777,6 +838,8 @@ impl State {
             self.page_cache.clear();
             self.expanded_content_sections.clear();
             self.template_blueprints.clear();
+            self.template_schema_blueprints.clear();
+            self.reset_schema_ui_state();
             self.workspace.reset_to_overview();
             return;
         };
@@ -868,6 +931,7 @@ impl State {
             .page_history(&inspector.row.url, page_run_id)
             .unwrap_or_default();
         let content = self.app.page_content_analysis(page_id).ok().flatten();
+        let structured = self.app.page_structured_data(page_id).ok().flatten();
         self.page_cache.insert(
             page_id,
             CachedPageDetail {
@@ -875,6 +939,7 @@ impl State {
                 shortest_path,
                 history,
                 content,
+                structured,
             },
         );
         true
@@ -899,6 +964,7 @@ impl State {
                     .page_history(&inspector.row.url, page_run_id)
                     .unwrap_or_default();
                 let content = self.app.page_content_analysis(pid).ok().flatten();
+                let structured = self.app.page_structured_data(pid).ok().flatten();
                 self.page_cache.insert(
                     pid,
                     CachedPageDetail {
@@ -906,6 +972,7 @@ impl State {
                         shortest_path,
                         history,
                         content,
+                        structured,
                     },
                 );
             }
@@ -944,6 +1011,8 @@ impl State {
         self.page_cache.clear();
         self.expanded_content_sections.clear();
         self.template_blueprints.clear();
+        self.template_schema_blueprints.clear();
+        self.reset_schema_ui_state();
         self.ledger_template_scope = None;
         self.ledger_issue_scope = None;
         self.bridge_sim = None;
@@ -965,14 +1034,19 @@ impl State {
     }
 
     pub fn ensure_template_blueprint_loaded(&mut self, template_id: &str) {
-        if self.template_blueprints.contains_key(template_id) {
-            return;
-        }
         let Some(run_id) = self.active_run_id else {
             return;
         };
-        if let Ok(bp) = self.app.template_content_blueprint(run_id, template_id) {
+        if !self.template_blueprints.contains_key(template_id)
+            && let Ok(bp) = self.app.template_content_blueprint(run_id, template_id)
+        {
             self.template_blueprints.insert(template_id.to_owned(), bp);
+        }
+        if !self.template_schema_blueprints.contains_key(template_id)
+            && let Ok(sbp) = self.app.template_schema_blueprint(run_id, template_id)
+        {
+            self.template_schema_blueprints
+                .insert(template_id.to_owned(), sbp);
         }
     }
 
@@ -1018,16 +1092,80 @@ impl State {
         self.refresh_ledger();
     }
 
+    fn reset_schema_ui_state(&mut self) {
+        self.schema_filter = SchemaEntityFilter::All;
+        self.schema_expand_all = false;
+        self.schema_toggled_entities.clear();
+        self.schema_toggled_blocks.clear();
+    }
+
     pub fn open_page_in_pane(&mut self, source_pane: PaneSlot, page_id: i64, hint: OpenHint) {
-        let Some(route) = self.build_page_route(page_id) else {
+        self.open_page_section_in_pane(source_pane, page_id, PageSection::Overview, hint);
+    }
+
+    pub fn open_page_section_in_pane(
+        &mut self,
+        source_pane: PaneSlot,
+        page_id: i64,
+        section: PageSection,
+        hint: OpenHint,
+    ) {
+        let Some(mut route) = self.build_page_route(page_id) else {
             return;
         };
+        if let WorkspaceRoute::Page {
+            section: ref mut sec,
+            ..
+        } = route
+        {
+            *sec = section;
+        }
         self.selected_page_id = Some(page_id);
         self.ledger_open = false;
         self.detail_show_all_tech = false;
         self.expanded_content_sections.clear();
         self.content_links_only = false;
+        self.reset_schema_ui_state();
         self.workspace.open_from_pane(source_pane, route, hint);
+        let focused = self.workspace.focused_pane;
+        self.workspace.set_page_section(focused, section);
+    }
+
+    pub fn toggle_schema_entity(&mut self, entity_id: &str) {
+        if !self.schema_toggled_entities.remove(entity_id) {
+            self.schema_toggled_entities.insert(entity_id.to_owned());
+        }
+    }
+
+    pub fn focus_schema_entity(&mut self, entity_id: &str, default_expanded: bool) {
+        self.schema_filter = SchemaEntityFilter::All;
+        if default_expanded {
+            self.schema_toggled_entities.remove(entity_id);
+        } else {
+            self.schema_toggled_entities.insert(entity_id.to_owned());
+        }
+    }
+
+    pub fn toggle_schema_expand_all(
+        &mut self,
+        all_currently_expanded: bool,
+        default_expanded_ids: &[String],
+    ) {
+        self.schema_toggled_entities.clear();
+        if all_currently_expanded {
+            self.schema_expand_all = false;
+            for id in default_expanded_ids {
+                self.schema_toggled_entities.insert(id.clone());
+            }
+        } else {
+            self.schema_expand_all = true;
+        }
+    }
+
+    pub fn toggle_schema_block(&mut self, block_index: usize) {
+        if !self.schema_toggled_blocks.remove(&block_index) {
+            self.schema_toggled_blocks.insert(block_index);
+        }
     }
 
     pub fn toggle_content_section(&mut self, order: usize) {
@@ -1520,6 +1658,8 @@ impl State {
                 self.page_cache.clear();
                 self.expanded_content_sections.clear();
                 self.template_blueprints.clear();
+                self.template_schema_blueprints.clear();
+                self.reset_schema_ui_state();
                 self.bridge_sim = None;
                 self.last_verify = None;
                 self.running = true;
@@ -1690,7 +1830,6 @@ fn render_pane(
         WorkspaceRoute::Overview => {
             if pane_vp.is_stacked() {
                 let mut scroll_body = col()
-                    .key("sounding-desk-body")
                     .w_full()
                     .pr(6.0)
                     .pb(6.0)
@@ -1707,12 +1846,11 @@ fn render_pane(
                         pane,
                         panels::verdict_proof_rail(s, p, pane_vp, pane),
                     ));
-                scroll_body
-                    .scroll(ScrollSpec::default())
-                    .w_full()
-                    .grow(1.0)
-                    .shrink()
-                    .min_h(0.0)
+                vscroll_keyed(
+                    scroll_body.w_full().grow(1.0).shrink().min_h(0.0),
+                    pane_scroll_key("overview-scroll", pane),
+                    p,
+                )
             } else {
                 let mut desk = col()
                     .key("overview-desktop-body")
@@ -2008,6 +2146,11 @@ fn spec() -> AppSpec<State> {
                 *s = st;
             }),
             ("page-content-dark", |s| *s = State::seeded_page_content(true)),
+            ("page-schema", |s| *s = State::seeded_schema_demo(false)),
+            ("page-schema-dark", |s| *s = State::seeded_schema_demo(true)),
+            ("demo-schema", |s| *s = State::seeded_schema_demo(false)),
+            ("demo-schema-dark", |s| *s = State::seeded_schema_demo(true)),
+            ("cutaway-schema", |s| *s = State::seeded_cutaway_schema(false)),
             ("cutaway-blueprint", |s| {
                 *s = State::seeded_cutaway_blueprint(false)
             }),
@@ -2896,5 +3039,460 @@ mod tests {
         assert!(rt.find("hist-secdiff-5-0-0").is_some());
         assert!(rt.find("hist-secdiff-5-0-1").is_some());
         assert!(rt.find("hist-secdiff-5-1-0").is_some());
+    }
+
+    #[test]
+    fn always_visible_gutter_scrollbars_render_and_scroll_in_content_and_ledger() {
+        let find_by_suffix = |rt: &Runtime<State>, suffix: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.path.ends_with(suffix))
+                .unwrap_or_else(|| panic!("expected element ending with `{suffix}`"))
+        };
+
+        // 1. Overflowing Content Structure tab shows an always-visible gutter scrollbar cleanly beside the viewport
+        let mut content_rt = Runtime::new(
+            State::seeded_page_content(false),
+            view,
+            (1340.0, 720.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        content_rt.frame(0.0);
+        for _ in 0..4 {
+            content_rt.frame(1.0 / 60.0);
+        }
+
+        let vp_el = find_by_suffix(&content_rt, "/detail-content-scroll");
+        let track_el = find_by_suffix(&content_rt, "/detail-content-scroll-scroll-area/scroll-bar");
+        let thumb_before = find_by_suffix(
+            &content_rt,
+            "/detail-content-scroll-scroll-area/scroll-bar/thumb-slot/thumb",
+        );
+        let metrics_before = find_by_suffix(&content_rt, "/content-metrics-strip");
+
+        assert!(
+            track_el.rect[3] > 80.0,
+            "expected overflowing content scrollbar track height > 80, got {:?}",
+            track_el.rect
+        );
+        assert!(
+            (track_el.rect[2] - theme::SCROLLBAR_GUTTER).abs() < 0.5,
+            "expected gutter width {}, got {}",
+            theme::SCROLLBAR_GUTTER,
+            track_el.rect[2]
+        );
+        assert!(
+            (track_el.rect[0] - (vp_el.rect[0] + vp_el.rect[2])).abs() < 0.5,
+            "gutter scrollbar must sit beside viewport without overlap: vp={:?}, track={:?}",
+            vp_el.rect,
+            track_el.rect
+        );
+        assert!(
+            track_el.opacity > 0.99,
+            "always-visible scrollbar must rest at full opacity, got {}",
+            track_el.opacity
+        );
+        assert!(
+            thumb_before.rect[3] >= 24.0,
+            "expected visible thumb height, got {:?}",
+            thumb_before.rect
+        );
+
+        content_rt.update(|_, tx| tx.scroll_to_instant("detail-content-scroll", 0.0, 320.0));
+        for _ in 0..6 {
+            content_rt.frame(1.0 / 60.0);
+        }
+
+        let metrics_after = find_by_suffix(&content_rt, "/content-metrics-strip");
+        let thumb_after = find_by_suffix(
+            &content_rt,
+            "/detail-content-scroll-scroll-area/scroll-bar/thumb-slot/thumb",
+        );
+        assert!(
+            metrics_after.rect[1] < metrics_before.rect[1] - 100.0,
+            "expected content to scroll upward: before={}, after={}",
+            metrics_before.rect[1],
+            metrics_after.rect[1]
+        );
+        assert!(
+            thumb_after.rect[1] > thumb_before.rect[1] + 5.0,
+            "expected scrollbar thumb to move downward: before={}, after={}",
+            thumb_before.rect[1],
+            thumb_after.rect[1]
+        );
+
+        // 2. Overflowing URL Ledger preserves the exact `url-scroll` key and attaches a gutter scrollbar
+        let mut ledger_state = State::seeded_ledger(false);
+        let rows: Vec<PageRow> = (0..60)
+            .map(|i| PageRow {
+                id: (i + 1) as i64,
+                url: format!("https://scale.test/guides/article-{i:03}"),
+                final_url: format!("https://scale.test/guides/article-{i:03}"),
+                status_code: 200,
+                depth: (i % 4) as u32,
+                title: Some(format!("SEO Guide #{i}")),
+                h1: Some(format!("SEO Guide #{i}")),
+                word_count: 850,
+                internal_links_count: 10,
+                external_links_count: 2,
+                redirect_hops: 0,
+                issues_count: 0,
+                critical_count: 0,
+                response_time_ms: 42,
+                overlay: None,
+            })
+            .collect();
+        ledger_state.slice = PageSlice {
+            total_matching: rows.len(),
+            offset: 0,
+            rows,
+        };
+        ledger_state.rows_version = 77;
+
+        let mut ledger_rt = Runtime::new(
+            ledger_state,
+            view,
+            (1340.0, 840.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        ledger_rt.frame(0.0);
+        for _ in 0..4 {
+            ledger_rt.frame(1.0 / 60.0);
+        }
+
+        let url_vp = find_by_suffix(&ledger_rt, "/url-scroll");
+        let url_track = find_by_suffix(&ledger_rt, "/url-scroll-scroll-area/scroll-bar");
+        let url_thumb_before = find_by_suffix(
+            &ledger_rt,
+            "/url-scroll-scroll-area/scroll-bar/thumb-slot/thumb",
+        );
+        assert!(url_track.rect[3] > 60.0, "expected ledger scrollbar track height > 60");
+        assert!(url_track.opacity > 0.99, "expected always-visible ledger scrollbar");
+        assert!(
+            (url_track.rect[0] - (url_vp.rect[0] + url_vp.rect[2])).abs() < 0.5,
+            "ledger gutter scrollbar must sit beside viewport: vp={:?}, track={:?}",
+            url_vp.rect,
+            url_track.rect
+        );
+
+        ledger_rt.update(|_, tx| tx.scroll_to_instant("url-scroll", 0.0, 900.0));
+        for _ in 0..6 {
+            ledger_rt.frame(1.0 / 60.0);
+        }
+        let url_thumb_after = find_by_suffix(
+            &ledger_rt,
+            "/url-scroll-scroll-area/scroll-bar/thumb-slot/thumb",
+        );
+        assert!(
+            url_thumb_after.rect[1] > url_thumb_before.rect[1] + 5.0,
+            "expected ledger thumb to move downward: before={}, after={}",
+            url_thumb_before.rect[1],
+            url_thumb_after.rect[1]
+        );
+        assert!(
+            ledger_rt.find("url-row-1").is_none(),
+            "expected top virtualized row to scroll out of view"
+        );
+
+        // 3. Split compare view gives Primary and Secondary panes unique scrollbar keys
+        let mut split_rt = Runtime::new(
+            State::seeded_split_compare(false),
+            view,
+            (1560.0, 760.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        split_rt.frame(0.0);
+        for _ in 0..4 {
+            split_rt.frame(1.0 / 60.0);
+        }
+        let primary_track = find_by_suffix(&split_rt, "/page-detail-scroll-scroll-area/scroll-bar");
+        let secondary_track =
+            find_by_suffix(&split_rt, "/page-detail-scroll-secondary-scroll-area/scroll-bar");
+        assert!(primary_track.rect[3] > 80.0);
+        assert!(secondary_track.rect[3] > 80.0);
+        assert!(secondary_track.rect[0] > primary_track.rect[0] + 200.0);
+    }
+
+    #[test]
+    fn schema_tab_renders_rich_results_social_parity_entities_and_scrollbar() {
+        let find_by_suffix = |rt: &Runtime<State>, suffix: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.path.ends_with(suffix))
+                .unwrap_or_else(|| panic!("expected element ending with `{suffix}`"))
+        };
+
+        // 1. Overflowing Schema & Rich tab renders all 5 sections + always-visible gutter scrollbar
+        let mut rt = Runtime::new(
+            State::seeded_schema_demo(false),
+            view,
+            (1340.0, 720.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(rt.find("detail-tab-schema").is_some());
+        assert!(rt.find("header-schema-pill").is_some());
+        assert!(rt.find("schema-metrics-strip").is_some());
+        assert!(rt.find("schema-metric-health").is_some());
+        assert!(rt.find("schema-metric-rich").is_some());
+        assert!(rt.find("schema-metric-social").is_some());
+        assert!(rt.find("schema-metric-parity").is_some());
+        assert!(rt.find("schema-rich-results-card").is_some());
+        assert!(rt.find("schema-rich-card-0").is_some());
+        assert!(rt.find("schema-social-preview").is_some());
+        assert!(rt.find("schema-parity-matrix").is_some());
+        assert!(rt.find("schema-parity-0").is_some());
+        assert!(rt.find("schema-findings-card").is_some());
+        assert!(rt.find("schema-entities-card").is_some());
+        assert!(rt.find("schema-filter-all").is_some());
+        assert!(rt.find("schema-filter-issues").is_some());
+        assert!(rt.find("schema-filter-jsonld").is_some());
+        assert!(rt.find("schema-filter-microdata").is_some());
+        assert!(rt.find("schema-filter-rdfa").is_some());
+        assert!(rt.find("schema-expand-all-btn").is_some());
+        assert!(rt.find("schema-jsonld-blocks-card").is_some());
+        assert!(rt.find("schema-discovery-card").is_some());
+
+        let vp_el = find_by_suffix(&rt, "/detail-schema-scroll");
+        let track_el = find_by_suffix(&rt, "/detail-schema-scroll-scroll-area/scroll-bar");
+        let thumb_before = find_by_suffix(
+            &rt,
+            "/detail-schema-scroll-scroll-area/scroll-bar/thumb-slot/thumb",
+        );
+        let metrics_before = find_by_suffix(&rt, "/schema-metrics-strip");
+
+        assert!(
+            track_el.rect[3] > 80.0,
+            "expected overflowing schema scrollbar track height > 80, got {:?}",
+            track_el.rect
+        );
+        assert!(
+            (track_el.rect[2] - theme::SCROLLBAR_GUTTER).abs() < 0.5,
+            "expected gutter width {}, got {}",
+            theme::SCROLLBAR_GUTTER,
+            track_el.rect[2]
+        );
+        assert!(
+            (track_el.rect[0] - (vp_el.rect[0] + vp_el.rect[2])).abs() < 0.5,
+            "gutter scrollbar must sit beside viewport without overlap: vp={:?}, track={:?}",
+            vp_el.rect,
+            track_el.rect
+        );
+        assert!(
+            track_el.opacity > 0.99,
+            "always-visible scrollbar must rest at full opacity, got {}",
+            track_el.opacity
+        );
+
+        // Scroll downward cleanly via tx.scroll_to_instant
+        rt.update(|_, tx| tx.scroll_to_instant("detail-schema-scroll", 0.0, 340.0));
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+        let metrics_after = find_by_suffix(&rt, "/schema-metrics-strip");
+        let thumb_after = find_by_suffix(
+            &rt,
+            "/detail-schema-scroll-scroll-area/scroll-bar/thumb-slot/thumb",
+        );
+        assert!(
+            metrics_after.rect[1] < metrics_before.rect[1] - 100.0,
+            "expected schema content to scroll upward: before={}, after={}",
+            metrics_before.rect[1],
+            metrics_after.rect[1]
+        );
+        assert!(
+            thumb_after.rect[1] > thumb_before.rect[1] + 5.0,
+            "expected schema scrollbar thumb to move downward: before={}, after={}",
+            thumb_before.rect[1],
+            thumb_after.rect[1]
+        );
+
+        // 2. Interactive filters, Expand/Collapse All, and Rich Result focus on a tall viewport
+        let mut tall = Runtime::new(
+            State::seeded_schema_demo(false),
+            view,
+            (1340.0, 1600.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        tall.frame(0.0);
+
+        let first_entity_id = {
+            let pid = tall
+                .state
+                .workspace
+                .pane_route(PaneSlot::Primary)
+                .and_then(WorkspaceRoute::page_id)
+                .expect("active page id");
+            tall.state
+                .page_cache
+                .get(&pid)
+                .and_then(|c| c.structured.as_ref())
+                .and_then(|sd| sd.entities.first())
+                .map(|e| e.id.clone())
+                .expect("first schema entity")
+        };
+        let first_body_key = format!("schema-entity-body-{first_entity_id}");
+        assert!(
+            tall.find(&first_body_key).is_some(),
+            "first entity should be auto-expanded"
+        );
+
+        // Toggle Issues Only filter
+        let (fx, fy) = tall.find("schema-filter-issues").expect("issues filter");
+        tall.pointer_down(fx, fy);
+        tall.pointer_up(fx, fy);
+        tall.frame(1.0 / 60.0);
+        assert_eq!(tall.state.schema_filter, SchemaEntityFilter::IssuesOnly);
+
+        // Clicking a Rich Result card resets filter to All and expands its target entity
+        let (rx, ry) = tall.find("schema-rich-card-0").expect("first rich card");
+        tall.pointer_down(rx, ry);
+        tall.pointer_up(rx, ry);
+        tall.frame(1.0 / 60.0);
+        assert_eq!(tall.state.schema_filter, SchemaEntityFilter::All);
+        assert!(tall.find(&first_body_key).is_some());
+
+        // Toggle Expand All -> Collapse All -> Expand All
+        let (ex, ey) = tall.find("schema-expand-all-btn").expect("expand all btn");
+        tall.pointer_down(ex, ey);
+        tall.pointer_up(ex, ey);
+        tall.frame(1.0 / 60.0);
+        if tall.state.schema_expand_all {
+            // Second click collapses all visible entities
+            let (ex2, ey2) = tall.find("schema-expand-all-btn").expect("collapse all btn");
+            tall.pointer_down(ex2, ey2);
+            tall.pointer_up(ex2, ey2);
+            tall.frame(1.0 / 60.0);
+        }
+        assert!(
+            tall.find(&first_body_key).is_none(),
+            "collapsing all should hide entity property drawer"
+        );
+
+        // Expand All restores entity property drawers
+        let (ex3, ey3) = tall.find("schema-expand-all-btn").expect("re-expand all btn");
+        tall.pointer_down(ex3, ey3);
+        tall.pointer_up(ex3, ey3);
+        tall.frame(1.0 / 60.0);
+        assert!(tall.state.schema_expand_all);
+        assert!(tall.find(&first_body_key).is_some());
+
+        // Dark mode variant renders cleanly with zero missing keys
+        let mut dark_rt = Runtime::new(
+            State::seeded_schema_demo(true),
+            view,
+            (1340.0, 920.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        dark_rt.frame(0.0);
+        assert!(dark_rt.find("schema-metrics-strip").is_some());
+        assert!(dark_rt.find("schema-rich-results-card").is_some());
+        assert!(dark_rt.find("schema-social-preview").is_some());
+        assert!(dark_rt.find("schema-entities-card").is_some());
+    }
+
+    #[test]
+    fn template_cutaway_renders_schema_coverage_and_opens_outlier_on_schema_tab() {
+        // 1. Template Cutaway renders real Template Schema & Rich Coverage card on /software/*
+        let mut rt = Runtime::new(
+            State::seeded_cutaway_schema(false),
+            view,
+            (1340.0, 1400.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(rt.find("template-cutaway-pane").is_some());
+        assert!(rt.find("cutaway-schema-blueprint").is_some());
+        assert!(rt.find("sbp-syntax-err-pill").is_some());
+        assert!(rt.find("sbp-type-0").is_some());
+        assert!(rt.find("sbp-missing-fields").is_some());
+        assert!(rt.find("sbp-outlier-0").is_some());
+
+        // Scroll cutaway buckets slightly so outlier row is comfortably inside visible viewport before clicking
+        rt.update(|_, tx| tx.scroll_to_instant("cutaway-buckets-scroll", 0.0, 320.0));
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let (ox, oy) = rt.find("sbp-outlier-0").expect("first schema outlier row");
+        rt.pointer_down(ox, oy);
+        rt.pointer_up(ox, oy);
+        rt.frame(1.0 / 60.0);
+
+        assert!(matches!(
+            rt.state.workspace.focused_route(),
+            WorkspaceRoute::Page {
+                section: PageSection::Schema,
+                ..
+            }
+        ));
+        assert!(rt.find("schema-metrics-strip").is_some());
+        // First outlier (/software/app-19) has a real JSON-LD parse error -> raw block is auto-expanded!
+        assert!(rt.find("schema-jsonld-block-body-0").is_some());
+
+        // 2. History tab renders real schema_diffs across runs & header-schema-pill jumps to Schema tab
+        let mut hist_rt = Runtime::new(
+            State::seeded_page_history(false, PageSection::History),
+            view,
+            (1440.0, 1400.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        hist_rt.frame(0.0);
+        assert!(hist_rt.find("detail-full-history-card").is_some());
+        assert!(
+            hist_rt.find("hist-schemadiff-2-0-0").is_some(),
+            "expected Run #1 -> Run #2 schema diff chip in History timeline"
+        );
+        assert!(
+            hist_rt.find("hist-schemadiff-3-0-0").is_some(),
+            "expected Run #2 -> Run #3 schema diff chip in History timeline"
+        );
+
+        let (px, py) = hist_rt
+            .find("header-schema-pill")
+            .expect("clickable header Schema contract pill");
+        hist_rt.pointer_down(px, py);
+        hist_rt.pointer_up(px, py);
+        hist_rt.frame(1.0 / 60.0);
+        assert!(matches!(
+            hist_rt.state.workspace.focused_route(),
+            WorkspaceRoute::Page {
+                section: PageSection::Schema,
+                ..
+            }
+        ));
+        assert!(hist_rt.find("schema-metrics-strip").is_some());
     }
 }

@@ -1,7 +1,8 @@
-use crawl_app_api::{InkwakePalette, Rgba8, VerdictTone};
+use crawl_app_api::{InkwakePalette, PaneSlot, Rgba8, VerdictTone};
 use rune::shape::{LineCap, Shape};
 use rune::tok::{Family, TextStyle};
-use rune::{Color, Cursor, El, Icon, Shadow, canvas_with, col, el, icon, row, text};
+use rune::{Color, Cursor, El, Icon, ScrollSpec, Shadow, canvas_with, col, el, icon, row, text};
+use rune_kit_core::{ScrollBar, ScrollBarStyle};
 
 /// Official AnchorGenius sailboat + golden sun + sea wave emblem (multi-color SVG).
 pub static AG_EMBLEM: Icon = Icon::svg("ag-emblem", include_str!("../assets/emblem.svg"));
@@ -108,6 +109,59 @@ pub fn cta_shadow_color(dark: bool, p: InkwakePalette) -> Color {
         rgba(p.sea)
     } else {
         rgba(p.gold)
+    }
+}
+
+/// Width reserved beside every vertical scroll viewport (`scrollbar_style(p).strip()`).
+pub const SCROLLBAR_GUTTER: f32 = 10.0;
+
+/// Always-visible native GPU vertical scrollbar matched to Nautical Parchment (light)
+/// and Midnight Hull (dark). Automatically hides when content fits without overflowing.
+pub fn scrollbar_style(p: InkwakePalette) -> ScrollBarStyle {
+    let dark = is_dark_palette(p);
+    let thumb = with_alpha(p.muted, if dark { 0.48 } else { 0.50 });
+    let thumb_hover = with_alpha(p.ink2, if dark { 0.80 } else { 0.82 });
+    let track_fill = with_alpha(p.sunk, if dark { 0.72 } else { 0.62 });
+    let track_hover = if dark {
+        with_alpha(p.line, 0.14)
+    } else {
+        with_alpha(p.sunk, 0.94)
+    };
+    let track_border = with_alpha(p.line, if dark { 0.24 } else { 0.16 });
+
+    ScrollBarStyle::native(thumb, thumb_hover)
+        .always_visible()
+        .webkit_parts(SCROLLBAR_GUTTER, 2.0, 4.0)
+        .min_thumb(36.0)
+        .thumb_press(rgba(p.ink))
+        .track(track_fill)
+        .track_hover(track_hover)
+        .track_border(1.0, track_border)
+}
+
+/// Wraps a keyed, sized element in a vertical scroll viewport with an always-visible
+/// themed gutter scrollbar. Reserves `style.strip()` on the outer wrapper so the
+/// scrollbar sits beside the viewport and never overlaps cards, borders, or badges.
+#[track_caller]
+pub fn vscroll(viewport: El, p: InkwakePalette) -> El {
+    let style = scrollbar_style(p);
+    viewport
+        .scroll(ScrollSpec::default())
+        .scroll_bar_styled(style)
+        .pr(style.strip())
+}
+
+/// Convenience variant of [`vscroll`] that attaches an explicit unique viewport key.
+#[track_caller]
+pub fn vscroll_keyed(viewport: El, key: impl Into<String>, p: InkwakePalette) -> El {
+    vscroll(viewport.key(key.into()), p)
+}
+
+/// Builds a pane-unique key so split panes never collide on scroll viewport keys.
+pub fn pane_scroll_key(base: &str, pane: PaneSlot) -> String {
+    match pane {
+        PaneSlot::Primary => base.to_owned(),
+        PaneSlot::Secondary => format!("{base}-secondary"),
     }
 }
 

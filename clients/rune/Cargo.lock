@@ -62,6 +62,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -819,6 +820,7 @@ dependencies = [
  "crawl-app-api",
  "rfd",
  "rune",
+ "rune-kit-core",
 ]
 
 [[package]]
@@ -3671,6 +3673,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-headless"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=e5292d86df53754b1d1a909c151d3be1082d3605#e5292d86df53754b1d1a909c151d3be1082d3605"
+dependencies = [
+ "rune",
+]
+
+[[package]]
 name = "rune-image"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=e5292d86df53754b1d1a909c151d3be1082d3605#e5292d86df53754b1d1a909c151d3be1082d3605"
@@ -3695,6 +3705,19 @@ dependencies = [
 name = "rune-justify"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=e5292d86df53754b1d1a909c151d3be1082d3605#e5292d86df53754b1d1a909c151d3be1082d3605"
+
+[[package]]
+name = "rune-kit-core"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=e5292d86df53754b1d1a909c151d3be1082d3605#e5292d86df53754b1d1a909c151d3be1082d3605"
+dependencies = [
+ "icu_normalizer",
+ "procwatch",
+ "rune",
+ "rune-headless",
+ "rune-motion",
+ "unicode-segmentation",
+]
 
 [[package]]
 name = "rune-media"
@@ -4468,7 +4491,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",

@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ContentAnalysis, ContentLint, ContentLintSeverity, IssueSeverity, PageHistoryReport,
-    PageInspectorData, PathHop, SoundingReport, VerdictTone, human_issue_label,
+    PageInspectorData, PathHop, SchemaFinding, SchemaSeverity, SoundingReport,
+    StructuredDataAnalysis, VerdictTone, human_issue_label,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,139 +52,39 @@ impl PageDigest {
         history: Option<&PageHistoryReport>,
         content: Option<&ContentAnalysis>,
     ) -> Self {
+        Self::compute_with_content_and_schema(detail, hops, site, history, content, None)
+    }
+
+    /// Compute digest including deterministic content lints and structured data validation when available.
+    pub fn compute_with_content_and_schema(
+        detail: &PageInspectorData,
+        hops: &[PathHop],
+        site: &SoundingReport,
+        history: Option<&PageHistoryReport>,
+        content: Option<&ContentAnalysis>,
+        structured: Option<&StructuredDataAnalysis>,
+    ) -> Self {
         let mut digest = Self::compute(detail, hops, site, history);
-        let Some(ca) = content.filter(|c| c.has_source_html) else {
-            return digest;
-        };
+        let mut modified = false;
 
-        let has_images_alt = detail.images_missing_alt > 0
-            || detail
-                .issues
-                .iter()
-                .any(|i| matches!(i.code.as_str(), "images_missing_alt" | "missing_alt_text"))
-            || digest.callouts.iter().any(|c| c.tag == "MEDIA");
-        let has_missing_h1 = detail.issues.iter().any(|i| i.code == "missing_h1")
-            || digest
-                .callouts
-                .iter()
-                .any(|c| c.message.to_ascii_lowercase().contains("missing h1"));
+        if let Some(ca) = content.filter(|c| c.has_source_html) {
+            apply_content_analysis(&mut digest, detail, ca);
+            modified = true;
+        }
 
-        let preexisting_tags: HashSet<String> =
-            digest.callouts.iter().map(|c| c.tag.clone()).collect();
-        let mut seen_messages: HashSet<String> = digest
-            .callouts
-            .iter()
-            .map(|c| c.message.trim().to_ascii_lowercase())
-            .collect();
-        let mut seen_codes: HashSet<String> = HashSet::new();
+        if let Some(sd) = structured.filter(|s| s.has_source_html) {
+            apply_structured_data(&mut digest, sd);
+            modified = true;
+        }
 
-        let mut try_push_lint = |lint: &ContentLint, callouts: &mut Vec<PageCallout>| {
-            let code = lint.code.as_str();
-            if matches!(code, "images_missing_alt" | "missing_alt_text") && has_images_alt {
-                return;
-            }
-            if code == "missing_h1" && has_missing_h1 {
-                return;
-            }
-            if code == "thin_content" && preexisting_tags.contains("THIN") {
-                return;
-            }
-            if !seen_codes.insert(code.to_owned()) {
-                return;
-            }
-            let tag = content_lint_tag(code);
-            if preexisting_tags.contains(tag) {
-                return;
-            }
-            let msg_key = lint.headline.trim().to_ascii_lowercase();
-            if msg_key.is_empty() || !seen_messages.insert(msg_key) {
-                return;
-            }
-            let status = match lint.severity {
-                ContentLintSeverity::Critical => CheckStatus::Fail,
-                ContentLintSeverity::Warning | ContentLintSeverity::Info => CheckStatus::Warn,
-            };
-            callouts.push(PageCallout {
-                tag: tag.to_owned(),
-                message: lint.headline.clone(),
-                detail: lint.detail.clone(),
-                status,
+        if modified {
+            digest.callouts.sort_by_key(|c| match c.status {
+                CheckStatus::Fail => 0u8,
+                CheckStatus::Warn => 1u8,
+                CheckStatus::Pass => 2u8,
             });
-        };
-
-        // 1. Critical content lints first so they outrank warnings/notices.
-        for lint in ca
-            .lints
-            .iter()
-            .filter(|l| l.severity == ContentLintSeverity::Critical)
-        {
-            try_push_lint(lint, &mut digest.callouts);
+            digest.callouts.truncate(6);
         }
-
-        // 2. Warning content lints (defer link_starved_section until space check).
-        for lint in ca.lints.iter().filter(|l| {
-            l.severity == ContentLintSeverity::Warning && l.code != "link_starved_section"
-        }) {
-            try_push_lint(lint, &mut digest.callouts);
-        }
-
-        // 3. link_starved_section if space allows.
-        for lint in ca
-            .lints
-            .iter()
-            .filter(|l| l.code == "link_starved_section")
-        {
-            if digest.callouts.len() < 6 {
-                try_push_lint(lint, &mut digest.callouts);
-            }
-        }
-
-        // Gentle score adjustment for high-signal structural/pacing faults (-4 each, max -12).
-        let mut penalty: i32 = 0;
-        let mut penalized_codes: HashSet<&str> = HashSet::new();
-        for lint in &ca.lints {
-            if matches!(
-                lint.severity,
-                ContentLintSeverity::Critical | ContentLintSeverity::Warning
-            ) && matches!(
-                lint.code.as_str(),
-                "multiple_h1" | "skipped_heading_level" | "boilerplate_bloat" | "wall_of_text"
-            ) && penalized_codes.insert(lint.code.as_str())
-            {
-                penalty = (penalty + 4).min(12);
-            }
-        }
-        if penalty > 0 {
-            digest.score = (i32::from(digest.score) - penalty).clamp(5, 100) as u8;
-            if digest.tone == VerdictTone::Healthy && digest.score < 88 {
-                digest.tone = VerdictTone::Caution;
-                if digest.executive_summary.starts_with("Healthy") {
-                    let fault_names: Vec<&str> = ca
-                        .lints
-                        .iter()
-                        .filter(|l| {
-                            matches!(
-                                l.severity,
-                                ContentLintSeverity::Critical | ContentLintSeverity::Warning
-                            )
-                        })
-                        .map(|l| l.headline.as_str())
-                        .take(2)
-                        .collect();
-                    if !fault_names.is_empty() {
-                        digest.executive_summary =
-                            format!("Needs attention: {}.", fault_names.join(" · "));
-                    }
-                }
-            }
-        }
-
-        digest.callouts.sort_by_key(|c| match c.status {
-            CheckStatus::Fail => 0u8,
-            CheckStatus::Warn => 1u8,
-            CheckStatus::Pass => 2u8,
-        });
-        digest.callouts.truncate(6);
         digest
     }
 
@@ -697,6 +598,264 @@ impl PageDigest {
     }
 }
 
+fn apply_content_analysis(
+    digest: &mut PageDigest,
+    detail: &PageInspectorData,
+    ca: &ContentAnalysis,
+) {
+    let has_images_alt = detail.images_missing_alt > 0
+        || detail
+            .issues
+            .iter()
+            .any(|i| matches!(i.code.as_str(), "images_missing_alt" | "missing_alt_text"))
+        || digest.callouts.iter().any(|c| c.tag == "MEDIA");
+    let has_missing_h1 = detail.issues.iter().any(|i| i.code == "missing_h1")
+        || digest
+            .callouts
+            .iter()
+            .any(|c| c.message.to_ascii_lowercase().contains("missing h1"));
+
+    let preexisting_tags: HashSet<String> =
+        digest.callouts.iter().map(|c| c.tag.clone()).collect();
+    let mut seen_messages: HashSet<String> = digest
+        .callouts
+        .iter()
+        .map(|c| c.message.trim().to_ascii_lowercase())
+        .collect();
+    let mut seen_codes: HashSet<String> = HashSet::new();
+
+    let mut try_push_lint = |lint: &ContentLint, callouts: &mut Vec<PageCallout>| {
+        let code = lint.code.as_str();
+        if matches!(code, "images_missing_alt" | "missing_alt_text") && has_images_alt {
+            return;
+        }
+        if code == "missing_h1" && has_missing_h1 {
+            return;
+        }
+        if code == "thin_content" && preexisting_tags.contains("THIN") {
+            return;
+        }
+        if !seen_codes.insert(code.to_owned()) {
+            return;
+        }
+        let tag = content_lint_tag(code);
+        if preexisting_tags.contains(tag) {
+            return;
+        }
+        let msg_key = lint.headline.trim().to_ascii_lowercase();
+        if msg_key.is_empty() || !seen_messages.insert(msg_key) {
+            return;
+        }
+        let status = match lint.severity {
+            ContentLintSeverity::Critical => CheckStatus::Fail,
+            ContentLintSeverity::Warning | ContentLintSeverity::Info => CheckStatus::Warn,
+        };
+        callouts.push(PageCallout {
+            tag: tag.to_owned(),
+            message: lint.headline.clone(),
+            detail: lint.detail.clone(),
+            status,
+        });
+    };
+
+    // 1. Critical content lints first so they outrank warnings/notices.
+    for lint in ca
+        .lints
+        .iter()
+        .filter(|l| l.severity == ContentLintSeverity::Critical)
+    {
+        try_push_lint(lint, &mut digest.callouts);
+    }
+
+    // 2. Warning content lints (defer link_starved_section until space check).
+    for lint in ca.lints.iter().filter(|l| {
+        l.severity == ContentLintSeverity::Warning && l.code != "link_starved_section"
+    }) {
+        try_push_lint(lint, &mut digest.callouts);
+    }
+
+    // 3. link_starved_section if space allows.
+    for lint in ca
+        .lints
+        .iter()
+        .filter(|l| l.code == "link_starved_section")
+    {
+        if digest.callouts.len() < 6 {
+            try_push_lint(lint, &mut digest.callouts);
+        }
+    }
+
+    // Gentle score adjustment for high-signal structural/pacing faults (-4 each, max -12).
+    let mut penalty: i32 = 0;
+    let mut penalized_codes: HashSet<&str> = HashSet::new();
+    for lint in &ca.lints {
+        if matches!(
+            lint.severity,
+            ContentLintSeverity::Critical | ContentLintSeverity::Warning
+        ) && matches!(
+            lint.code.as_str(),
+            "multiple_h1" | "skipped_heading_level" | "boilerplate_bloat" | "wall_of_text"
+        ) && penalized_codes.insert(lint.code.as_str())
+        {
+            penalty = (penalty + 4).min(12);
+        }
+    }
+    if penalty > 0 {
+        digest.score = (i32::from(digest.score) - penalty).clamp(5, 100) as u8;
+        if digest.tone == VerdictTone::Healthy && digest.score < 88 {
+            digest.tone = VerdictTone::Caution;
+            if digest.executive_summary.starts_with("Healthy") {
+                let fault_names: Vec<&str> = ca
+                    .lints
+                    .iter()
+                    .filter(|l| {
+                        matches!(
+                            l.severity,
+                            ContentLintSeverity::Critical | ContentLintSeverity::Warning
+                        )
+                    })
+                    .map(|l| l.headline.as_str())
+                    .take(2)
+                    .collect();
+                if !fault_names.is_empty() {
+                    digest.executive_summary =
+                        format!("Needs attention: {}.", fault_names.join(" · "));
+                }
+            }
+        }
+    }
+}
+
+fn apply_structured_data(digest: &mut PageDigest, sd: &StructuredDataAnalysis) {
+    if let Some(check) = digest.checklist.iter_mut().find(|c| c.label == "Schema") {
+        if sd.syntax_error_count > 0 {
+            check.status = CheckStatus::Fail;
+            check.value = format!("{} syntax err", sd.syntax_error_count);
+        } else if sd.error_count() > 0 {
+            check.status = CheckStatus::Warn;
+            check.value = format!("{} err · {} types", sd.error_count(), sd.entities.len());
+        } else if !sd.entities.is_empty() {
+            check.status = CheckStatus::Pass;
+            let eligible = sd.eligible_rich_count();
+            check.value = if eligible > 0 {
+                format!("{eligible} eligible")
+            } else {
+                format!("{} types · {}/100", sd.entities.len(), sd.health_score)
+            };
+        } else {
+            check.status = CheckStatus::Warn;
+            check.value = "None".into();
+        }
+    }
+
+    let mut seen_messages: HashSet<String> = digest
+        .callouts
+        .iter()
+        .map(|c| c.message.trim().to_ascii_lowercase())
+        .collect();
+    let mut seen_finding_keys: HashSet<(String, Option<String>)> = HashSet::new();
+    let mut summary_reasons: Vec<String> = Vec::new();
+
+    let mut push_schema_finding = |finding: &SchemaFinding, callouts: &mut Vec<PageCallout>| {
+        let key = (finding.code.clone(), finding.entity_type.clone());
+        if !seen_finding_keys.insert(key) {
+            return;
+        }
+        let headline = schema_finding_headline(finding);
+        let msg_key = headline.trim().to_ascii_lowercase();
+        if msg_key.is_empty() || !seen_messages.insert(msg_key) {
+            return;
+        }
+        let tag = if finding.category == "Parity" {
+            "PARITY"
+        } else {
+            "SCHEMA"
+        };
+        let status = match finding.severity {
+            SchemaSeverity::Error => CheckStatus::Fail,
+            SchemaSeverity::Warning | SchemaSeverity::Info => CheckStatus::Warn,
+        };
+        if summary_reasons.len() < 2 {
+            summary_reasons.push(headline.clone());
+        }
+        callouts.push(PageCallout {
+            tag: tag.to_owned(),
+            message: headline,
+            detail: finding.message.clone(),
+            status,
+        });
+    };
+
+    // 1. Error-level schema findings first (broken JSON-LD syntax, ineligible rich results).
+    for finding in sd
+        .findings
+        .iter()
+        .filter(|f| f.severity == SchemaSeverity::Error)
+    {
+        push_schema_finding(finding, &mut digest.callouts);
+    }
+
+    // 2. High-signal schema warnings (HTML parity mismatches, syntax & rich-result warnings).
+    for finding in sd.findings.iter().filter(|f| {
+        f.severity == SchemaSeverity::Warning
+            && matches!(f.category.as_str(), "Parity" | "Syntax" | "Rich Result")
+    }) {
+        push_schema_finding(finding, &mut digest.callouts);
+    }
+
+    // Gentle score adjustment for broken JSON-LD syntax, ineligible rich results, and parity faults.
+    let mut penalty: i32 = 0;
+    if sd.syntax_error_count > 0 {
+        penalty += 8;
+    }
+    if sd.rich_results.iter().any(|r| !r.eligible) {
+        penalty += 4;
+    }
+    if sd
+        .findings
+        .iter()
+        .any(|f| f.severity == SchemaSeverity::Warning && f.category == "Parity")
+    {
+        penalty += 4;
+    }
+    penalty = penalty.min(12);
+
+    if penalty > 0 {
+        digest.score = (i32::from(digest.score) - penalty).clamp(5, 100) as u8;
+        if digest.tone == VerdictTone::Healthy
+            && (digest.score < 88 || sd.syntax_error_count > 0)
+        {
+            digest.tone = VerdictTone::Caution;
+            if digest.executive_summary.starts_with("Healthy") && !summary_reasons.is_empty() {
+                digest.executive_summary =
+                    format!("Needs attention: {}.", summary_reasons.join(" · "));
+            }
+        }
+    }
+}
+
+fn schema_finding_headline(finding: &SchemaFinding) -> String {
+    match finding.code.as_str() {
+        "schema_json_ld_syntax_error" => "Broken JSON-LD syntax".to_owned(),
+        "schema_rich_result_invalid" => match finding.entity_type.as_deref() {
+            Some(ty) => format!("{ty} rich result ineligible"),
+            None => "Rich result ineligible".to_owned(),
+        },
+        "schema_parity_headline_mismatch" => "Schema headline disagrees with H1/title".to_owned(),
+        "schema_parity_url_mismatch" => "Schema URL disagrees with canonical".to_owned(),
+        "schema_parity_faq_hidden" => "FAQPage questions hidden from HTML".to_owned(),
+        "schema_parity_breadcrumb_mismatch" => "BreadcrumbList final item mismatch".to_owned(),
+        "schema_relative_media_url" => "Relative media URL in structured data".to_owned(),
+        "schema_invalid_context" => "Missing or invalid schema @context".to_owned(),
+        "schema_dangling_id_ref" => "Dangling @id reference in JSON-LD".to_owned(),
+        "schema_breadcrumb_positions" => "Non-sequential BreadcrumbList positions".to_owned(),
+        "schema_breadcrumb_missing_item" => "BreadcrumbList item missing URL".to_owned(),
+        "schema_article_headline_long" => "Article schema headline too long".to_owned(),
+        "schema_invalid_duration" => "Invalid ISO-8601 duration in schema".to_owned(),
+        _ => finding.message.clone(),
+    }
+}
+
 fn content_lint_tag(code: &str) -> &'static str {
     match code {
         "multiple_h1"
@@ -1075,5 +1234,160 @@ mod tests {
             .expect("link_starved_section surfaced");
         assert_eq!(links_callout.status, CheckStatus::Warn);
         assert!(links_callout.message.contains("Training Plan"));
+    }
+
+    #[test]
+    fn compute_with_content_and_schema_handles_syntax_errors_valid_rich_results_and_none() {
+        let detail = PageInspectorData {
+            run_id: 1,
+            fetched_at_unix_ms: 1_765_000_000_000,
+            row: PageRow {
+                id: 55,
+                url: "https://example.test/tools/crawl".into(),
+                final_url: "https://example.test/tools/crawl".into(),
+                status_code: 200,
+                depth: 1,
+                title: Some("AnchorGenius Crawl Engine".into()),
+                h1: Some("AnchorGenius Crawl Engine".into()),
+                word_count: 920,
+                internal_links_count: 8,
+                external_links_count: 1,
+                redirect_hops: 0,
+                issues_count: 0,
+                critical_count: 0,
+                response_time_ms: 120,
+                overlay: None,
+            },
+            content_type: Some("text/html".into()),
+            meta_description: Some("Deterministic SEO crawler with structured data checks.".into()),
+            canonical_url: Some("https://example.test/tools/crawl".into()),
+            robots_meta: None,
+            heading_count: 4,
+            images_count: 2,
+            images_missing_alt: 0,
+            json_ld_types: vec!["SoftwareApplication".into()],
+            redirect_chain: Vec::new(),
+            issues: Vec::new(),
+            outlinks: Vec::new(),
+            inlinks: Vec::new(),
+            raw_html_sha256: Some("abc".into()),
+            has_raw_snapshot: true,
+            overlay: None,
+        };
+        let mut site = SoundingReport::default();
+        site.latency_histogram.p50_ms = 160;
+        site.word_breakdown.median_words = 800;
+
+        // 1. None structured data matches compute_with_content exactly.
+        let base = PageDigest::compute_with_content(&detail, &[], &site, None, None);
+        let with_none =
+            PageDigest::compute_with_content_and_schema(&detail, &[], &site, None, None, None);
+        assert_eq!(with_none, base);
+
+        // 2. Valid rich results upgrade Schema check to Pass with eligible count.
+        let valid_sd = StructuredDataAnalysis::demo_sample(&detail.row.url);
+        let valid_digest = PageDigest::compute_with_content_and_schema(
+            &detail,
+            &[],
+            &site,
+            None,
+            None,
+            Some(&valid_sd),
+        );
+        let schema_ok = valid_digest
+            .checklist
+            .iter()
+            .find(|c| c.label == "Schema")
+            .expect("Schema check");
+        assert_eq!(schema_ok.status, CheckStatus::Pass);
+        assert_eq!(schema_ok.value, "2 eligible");
+        assert_eq!(valid_digest.tone, VerdictTone::Healthy);
+        assert_eq!(valid_digest.score, base.score);
+
+        // 3. Broken JSON-LD syntax upgrades Schema check to Fail, adds SCHEMA callout, and drops tone.
+        let broken_sd = StructuredDataAnalysis {
+            url: detail.row.url.clone(),
+            has_source_html: true,
+            health_score: 15,
+            syntax_error_count: 1,
+            findings: vec![SchemaFinding {
+                code: "schema_json_ld_syntax_error".into(),
+                severity: SchemaSeverity::Error,
+                category: "Syntax".into(),
+                entity_type: None,
+                message: "JSON-LD block #1 failed to parse: Line 4, col 2: trailing comma".into(),
+                remediation: "Fix JSON syntax.".into(),
+            }],
+            ..StructuredDataAnalysis::default()
+        };
+        let broken_digest = PageDigest::compute_with_content_and_schema(
+            &detail,
+            &[],
+            &site,
+            None,
+            None,
+            Some(&broken_sd),
+        );
+        let schema_fail = broken_digest
+            .checklist
+            .iter()
+            .find(|c| c.label == "Schema")
+            .expect("Schema check");
+        assert_eq!(schema_fail.status, CheckStatus::Fail);
+        assert_eq!(schema_fail.value, "1 syntax err");
+        assert_eq!(broken_digest.tone, VerdictTone::Caution);
+        assert!(!broken_digest.executive_summary.starts_with("Healthy"));
+        assert_eq!(broken_digest.callouts[0].tag, "SCHEMA");
+        assert_eq!(broken_digest.callouts[0].status, CheckStatus::Fail);
+        assert_eq!(broken_digest.callouts[0].message, "Broken JSON-LD syntax");
+
+        // 4. Ineligible rich result + parity mismatch surface both SCHEMA (Fail) and PARITY (Warn).
+        let mut mismatch_sd = StructuredDataAnalysis::demo_sample(&detail.row.url);
+        mismatch_sd.rich_results[0].eligible = false;
+        mismatch_sd.findings = vec![
+            SchemaFinding {
+                code: "schema_rich_result_invalid".into(),
+                severity: SchemaSeverity::Error,
+                category: "Rich Result".into(),
+                entity_type: Some("SoftwareApplication".into()),
+                message: "SoftwareApplication is missing offers or aggregateRating.".into(),
+                remediation: "Add offers.".into(),
+            },
+            SchemaFinding {
+                code: "schema_parity_headline_mismatch".into(),
+                severity: SchemaSeverity::Warning,
+                category: "Parity".into(),
+                entity_type: Some("SoftwareApplication".into()),
+                message: "SoftwareApplication name disagrees with page H1.".into(),
+                remediation: "Align name with H1.".into(),
+            },
+        ];
+        let mismatch_digest = PageDigest::compute_with_content_and_schema(
+            &detail,
+            &[],
+            &site,
+            None,
+            None,
+            Some(&mismatch_sd),
+        );
+        let schema_warn = mismatch_digest
+            .checklist
+            .iter()
+            .find(|c| c.label == "Schema")
+            .expect("Schema check");
+        assert_eq!(schema_warn.status, CheckStatus::Warn);
+        assert_eq!(schema_warn.value, "1 err · 3 types");
+        assert!(
+            mismatch_digest
+                .callouts
+                .iter()
+                .any(|c| c.tag == "SCHEMA" && c.status == CheckStatus::Fail)
+        );
+        assert!(
+            mismatch_digest
+                .callouts
+                .iter()
+                .any(|c| c.tag == "PARITY" && c.status == CheckStatus::Warn)
+        );
     }
 }

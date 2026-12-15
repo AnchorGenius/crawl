@@ -19,11 +19,15 @@ use tokio::sync::{broadcast, mpsc, watch};
 // and CLI depend exclusively on `crawl-app-api`.
 pub use crawl_engine::{
     ChromeHeading, ChunkFitness, ContentAnalysis, ContentBoundaryKind, ContentLint,
-    ContentLintSeverity, ContentSection, CrawlConfig, CrawlPreset, DuplicateLinkTarget,
-    HeadingCountBreakdown, IssueSeverity, PageIssue, PassageReadiness, ReadabilityStats,
-    SectionDiff, SectionDiffKind, SectionElements, SectionLink, TemplateContentBlueprint,
-    TemplatePageOutlier, TemplateSectionConsensus, TermAlignment, TermSignal,
-    analyze_content_html, detect_chrome_binary,
+    ContentLintSeverity, ContentSection, CrawlConfig, CrawlPreset, DiscoveryMeta,
+    DuplicateLinkTarget, FeedLink, HeadingCountBreakdown, HreflangLink, IssueSeverity,
+    JsonLdBlock, PageIssue, PassageReadiness, ReadabilityStats, RichResultEligibility, SchemaDiff,
+    SchemaDiffKind, SchemaEntity, SchemaEntityStatus, SchemaFinding, SchemaParityCheck,
+    SchemaPropStatus, SchemaProperty, SchemaSeverity, SchemaSyntax, SchemaValueKind, SectionDiff,
+    SectionDiffKind, SectionElements, SectionLink, SocialCardMeta, StructuredDataAnalysis,
+    TemplateContentBlueprint, TemplatePageOutlier, TemplateSchemaBlueprint, TemplateSchemaOutlier,
+    TemplateSchemaTypeCoverage, TemplateSectionConsensus, TermAlignment, TermSignal,
+    analyze_content_html, analyze_structured_data_html, detect_chrome_binary, diff_structured_data,
 };
 pub use crawl_store::{
     AnomalyBucket, BridgeSimulation, CannibalizationArc, ChangeDirection, CrawlDiff, DEPTH_LABELS,
@@ -805,6 +809,27 @@ impl AppHandle {
     ) -> Result<TemplateContentBlueprint, AppError> {
         let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
         Ok(store.template_content_blueprint(run_id, template_id)?)
+    }
+
+    /// Deterministic Schema.org, Rich Results, Social Card, and Discovery analysis
+    /// parsed from a stored page's raw HTML snapshot.
+    pub fn page_structured_data(
+        &self,
+        page_id: i64,
+    ) -> Result<Option<StructuredDataAnalysis>, AppError> {
+        let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+        Ok(store.page_structured_data(page_id)?)
+    }
+
+    /// Cross-page deterministic structured data blueprint (type coverage, missing fields, outliers)
+    /// for a URL template.
+    pub fn template_schema_blueprint(
+        &self,
+        run_id: i64,
+        template_id: &str,
+    ) -> Result<TemplateSchemaBlueprint, AppError> {
+        let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+        Ok(store.template_schema_blueprint(run_id, template_id)?)
     }
 
     pub fn find_page_id_by_url(&self, run_id: i64, url: &str) -> Result<Option<i64>, AppError> {
@@ -1826,8 +1851,39 @@ fn demo_shop_footer() -> &'static str {
     </footer>"
 }
 
+fn escape_json_str(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn demo_shop_head_meta(path: &str, title: &str, og_type: &str, json_ld: &str) -> String {
+    let url = format!("https://example-shop.test{path}");
+    let json_ld_block = if json_ld.is_empty() {
+        String::new()
+    } else {
+        format!("<script type=\"application/ld+json\">{json_ld}</script>")
+    };
+    format!(
+        "<title>{title}</title>\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <link rel=\"canonical\" href=\"{url}\">\
+         <link rel=\"alternate\" hreflang=\"en-US\" href=\"{url}\">\
+         <link rel=\"alternate\" hreflang=\"de-DE\" href=\"https://example-shop.test/de{path}\">\
+         <link rel=\"alternate\" hreflang=\"x-default\" href=\"{url}\">\
+         <link rel=\"alternate\" type=\"application/rss+xml\" title=\"Example Shop Feed\" href=\"https://example-shop.test/rss.xml\">\
+         <meta property=\"og:title\" content=\"{title}\">\
+         <meta property=\"og:description\" content=\"Lab-tested running gear, sizing notes, and trail durability reviews.\">\
+         <meta property=\"og:image\" content=\"https://example-shop.test/og/card.png\">\
+         <meta property=\"og:url\" content=\"{url}\">\
+         <meta property=\"og:type\" content=\"{og_type}\">\
+         <meta name=\"twitter:card\" content=\"summary_large_image\">\
+         {json_ld_block}"
+    )
+}
+
 fn demo_shop_html(path: &str, status_code: u16, title: Option<&str>, has_h1: bool) -> String {
     let page_title = title.unwrap_or("Example Shop Page");
+    let json_title = escape_json_str(page_title);
+    let url = format!("https://example-shop.test{path}");
     let nav = demo_shop_nav();
     let footer = demo_shop_footer();
     if status_code >= 400 {
@@ -1848,6 +1904,35 @@ fn demo_shop_html(path: &str, status_code: u16, title: Option<&str>, has_h1: boo
     if path.starts_with("/products/") {
         let include_sizing = path != "/products/recovery-slide";
         let include_warranty = path != "/products/merino-ankle-sock";
+        let product_ld = if path == "/products/recovery-slide" {
+            // Intentionally omit offers on one product so template schema blueprints report an outlier.
+            format!(
+                "{{\"@context\":\"https://schema.org\",\"@graph\":[\
+                  {{\"@type\":\"Product\",\"name\":\"{json_title}\",\"url\":\"{url}\",\"image\":\"https://example-shop.test/img/recovery-slide.jpg\"}},\
+                  {{\"@type\":\"BreadcrumbList\",\"itemListElement\":[\
+                    {{\"@type\":\"ListItem\",\"position\":1,\"name\":\"Home\",\"item\":\"https://example-shop.test/\"}},\
+                    {{\"@type\":\"ListItem\",\"position\":2,\"name\":\"Products\",\"item\":\"https://example-shop.test/products\"}},\
+                    {{\"@type\":\"ListItem\",\"position\":3,\"name\":\"{json_title}\",\"item\":\"{url}\"}}\
+                  ]}}\
+                ]}}"
+            )
+        } else {
+            format!(
+                "{{\"@context\":\"https://schema.org\",\"@graph\":[\
+                  {{\"@type\":\"Product\",\"name\":\"{json_title}\",\"url\":\"{url}\",\
+                    \"image\":\"https://example-shop.test/img/product.jpg\",\
+                    \"description\":\"Lab-tested running gear built for high-mileage terrain.\",\
+                    \"brand\":{{\"@type\":\"Brand\",\"name\":\"Example Shop\"}},\
+                    \"offers\":{{\"@type\":\"Offer\",\"price\":\"149.00\",\"priceCurrency\":\"USD\",\"availability\":\"https://schema.org/InStock\"}}}},\
+                  {{\"@type\":\"BreadcrumbList\",\"itemListElement\":[\
+                    {{\"@type\":\"ListItem\",\"position\":1,\"name\":\"Home\",\"item\":\"https://example-shop.test/\"}},\
+                    {{\"@type\":\"ListItem\",\"position\":2,\"name\":\"Products\",\"item\":\"https://example-shop.test/products\"}},\
+                    {{\"@type\":\"ListItem\",\"position\":3,\"name\":\"{json_title}\",\"item\":\"{url}\"}}\
+                  ]}}\
+                ]}}"
+            )
+        };
+        let head = demo_shop_head_meta(path, page_title, "product", &product_ld);
         let sizing_section = if include_sizing {
             "<h2>Sizing &amp; Outsole Fit</h2>\
              <p>Measured true to size across standard D and E lasts with consistent heel lockdown on steep climbs. \
@@ -1869,7 +1954,7 @@ fn demo_shop_html(path: &str, status_code: u16, title: Option<&str>, has_h1: boo
             ""
         };
         return format!(
-            "<!doctype html><html lang=\"en\"><head><title>{page_title}</title></head><body>{nav}<main>\
+            "<!doctype html><html lang=\"en\"><head>{head}</head><body>{nav}<main>\
              {h1_tag}\
              <h2>Overview</h2>\
              <p>{page_title} is engineered for high-mileage runners who need dependable traction and breathable \
@@ -1902,8 +1987,56 @@ fn demo_shop_html(path: &str, status_code: u16, title: Option<&str>, has_h1: boo
         );
     }
 
+    let page_ld = if path.starts_with("/guides/") || path.starts_with("/blog/") {
+        let section_name = if path.starts_with("/guides/") {
+            "Guides"
+        } else {
+            "Blog"
+        };
+        let section_url = if path.starts_with("/guides/") {
+            "https://example-shop.test/guides"
+        } else {
+            "https://example-shop.test/blog"
+        };
+        format!(
+            "{{\"@context\":\"https://schema.org\",\"@graph\":[\
+              {{\"@type\":\"Article\",\"headline\":\"{json_title}\",\"url\":\"{url}\",\
+                \"author\":{{\"@type\":\"Person\",\"name\":\"Maya Lin\"}},\
+                \"datePublished\":\"2026-03-14\",\"image\":\"https://example-shop.test/og/guide.png\"}},\
+              {{\"@type\":\"BreadcrumbList\",\"itemListElement\":[\
+                {{\"@type\":\"ListItem\",\"position\":1,\"name\":\"Home\",\"item\":\"https://example-shop.test/\"}},\
+                {{\"@type\":\"ListItem\",\"position\":2,\"name\":\"{section_name}\",\"item\":\"{section_url}\"}},\
+                {{\"@type\":\"ListItem\",\"position\":3,\"name\":\"{json_title}\",\"item\":\"{url}\"}}\
+              ]}}\
+            ]}}"
+        )
+    } else if path == "/pricing" {
+        format!(
+            "{{\"@context\":\"https://schema.org\",\"@graph\":[\
+              {{\"@type\":\"SoftwareApplication\",\"name\":\"{json_title}\",\"url\":\"{url}\",\
+                \"applicationCategory\":\"SportsApplication\",\"operatingSystem\":\"Web, iOS, Android\",\
+                \"offers\":{{\"@type\":\"Offer\",\"price\":\"19.00\",\"priceCurrency\":\"USD\"}}}},\
+              {{\"@type\":\"BreadcrumbList\",\"itemListElement\":[\
+                {{\"@type\":\"ListItem\",\"position\":1,\"name\":\"Home\",\"item\":\"https://example-shop.test/\"}},\
+                {{\"@type\":\"ListItem\",\"position\":2,\"name\":\"{json_title}\",\"item\":\"{url}\"}}\
+              ]}}\
+            ]}}"
+        )
+    } else {
+        "{\"@context\":\"https://schema.org\",\"@graph\":[\
+          {\"@type\":\"Organization\",\"name\":\"Example Shop\",\"url\":\"https://example-shop.test/\",\"logo\":\"https://example-shop.test/logo.png\"},\
+          {\"@type\":\"WebSite\",\"name\":\"Example Shop\",\"url\":\"https://example-shop.test/\"}\
+        ]}".to_owned()
+    };
+    let og_type = if path.starts_with("/guides/") || path.starts_with("/blog/") {
+        "article"
+    } else {
+        "website"
+    };
+    let head = demo_shop_head_meta(path, page_title, og_type, &page_ld);
+
     format!(
-        "<!doctype html><html lang=\"en\"><head><title>{page_title}</title></head><body>{nav}<main>\
+        "<!doctype html><html lang=\"en\"><head>{head}</head><body>{nav}<main>\
          {h1_tag}\
          <h2>Overview</h2>\
          <p>{page_title} brings together field-tested measurements, biomechanics notes, and practical gear advice \
@@ -1927,6 +2060,8 @@ fn demo_shop_html(path: &str, status_code: u16, title: Option<&str>, has_h1: boo
 
 fn trail_runner_history_html(run_idx: usize, title: &str) -> String {
     let nav = demo_shop_nav();
+    let json_title = escape_json_str(title);
+    let page_url = "https://example-shop.test/products/trail-runner-v4";
     let heavy_footer = "<footer>\
         <h3>Newsletter &amp; Store Directory</h3>\
         <p>Sign up for weekly running sales, promo codes, store events, gift cards, student discounts, \
@@ -1990,36 +2125,155 @@ fn trail_runner_history_html(run_idx: usize, title: &str) -> String {
         <tbody><tr><td>Trail Runner v4</td><td>9.4 / 10</td><td>Yes</td></tr>\
         <tr><td>Trail Runner v3</td><td>8.6 / 10</td><td>Yes</td></tr></tbody></table>";
 
+    // Structured data & social metadata evolve realistically across Runs #1..#5:
+    // Run #1: incomplete Product (missing offers) + missing og:image and twitter:card.
+    // Run #2: adds Offer (fixes Product rich result) + adds og:image, og:url, twitter:card.
+    // Run #3: adds BreadcrumbList + canonical + hreflang (en-US, de-DE, x-default).
+    // Run #4: adds AggregateRating + brand + sku.
+    // Run #5: full graph + RSS discovery feed.
+    let head = match run_idx {
+        0 => format!(
+            "<title>{title}</title>\
+             <meta property=\"og:title\" content=\"{title}\">\
+             <meta property=\"og:description\" content=\"Waterproof trail running shoe for wet singletrack.\">\
+             <script type=\"application/ld+json\">\
+             {{\"@context\":\"https://schema.org\",\"@type\":\"Product\",\"name\":\"{json_title}\",\"url\":\"{page_url}\"}}\
+             </script>"
+        ),
+        1 => format!(
+            "<title>{title}</title>\
+             <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+             <meta property=\"og:title\" content=\"{title}\">\
+             <meta property=\"og:description\" content=\"Waterproof trail running shoe built for damp singletrack.\">\
+             <meta property=\"og:image\" content=\"https://example-shop.test/og/trail-runner-v4.png\">\
+             <meta property=\"og:url\" content=\"{page_url}\">\
+             <meta property=\"og:type\" content=\"product\">\
+             <meta name=\"twitter:card\" content=\"summary_large_image\">\
+             <script type=\"application/ld+json\">\
+             {{\"@context\":\"https://schema.org\",\"@type\":\"Product\",\"name\":\"{json_title}\",\"url\":\"{page_url}\",\
+               \"image\":\"https://example-shop.test/img/trail-runner-v4.jpg\",\
+               \"offers\":{{\"@type\":\"Offer\",\"price\":\"165.00\",\"priceCurrency\":\"USD\",\"availability\":\"https://schema.org/InStock\"}}}}\
+             </script>"
+        ),
+        2 => format!(
+            "<title>{title}</title>\
+             <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+             <link rel=\"canonical\" href=\"{page_url}\">\
+             <link rel=\"alternate\" hreflang=\"en-US\" href=\"{page_url}\">\
+             <link rel=\"alternate\" hreflang=\"de-DE\" href=\"https://example-shop.test/de/products/trail-runner-v4\">\
+             <link rel=\"alternate\" hreflang=\"x-default\" href=\"{page_url}\">\
+             <meta property=\"og:title\" content=\"{title}\">\
+             <meta property=\"og:description\" content=\"Waterproof trail running shoe with 4.5mm Vibram lugs.\">\
+             <meta property=\"og:image\" content=\"https://example-shop.test/og/trail-runner-v4.png\">\
+             <meta property=\"og:url\" content=\"{page_url}\">\
+             <meta property=\"og:type\" content=\"product\">\
+             <meta name=\"twitter:card\" content=\"summary_large_image\">\
+             <script type=\"application/ld+json\">\
+             {{\"@context\":\"https://schema.org\",\"@graph\":[\
+               {{\"@type\":\"Product\",\"name\":\"{json_title}\",\"url\":\"{page_url}\",\
+                 \"image\":\"https://example-shop.test/img/trail-runner-v4.jpg\",\
+                 \"offers\":{{\"@type\":\"Offer\",\"price\":\"165.00\",\"priceCurrency\":\"USD\",\"availability\":\"https://schema.org/InStock\"}}}},\
+               {{\"@type\":\"BreadcrumbList\",\"itemListElement\":[\
+                 {{\"@type\":\"ListItem\",\"position\":1,\"name\":\"Home\",\"item\":\"https://example-shop.test/\"}},\
+                 {{\"@type\":\"ListItem\",\"position\":2,\"name\":\"Products\",\"item\":\"https://example-shop.test/products\"}},\
+                 {{\"@type\":\"ListItem\",\"position\":3,\"name\":\"{json_title}\",\"item\":\"{page_url}\"}}\
+               ]}}\
+             ]}}\
+             </script>"
+        ),
+        3 => format!(
+            "<title>{title}</title>\
+             <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+             <link rel=\"canonical\" href=\"{page_url}\">\
+             <link rel=\"alternate\" hreflang=\"en-US\" href=\"{page_url}\">\
+             <link rel=\"alternate\" hreflang=\"de-DE\" href=\"https://example-shop.test/de/products/trail-runner-v4\">\
+             <link rel=\"alternate\" hreflang=\"x-default\" href=\"{page_url}\">\
+             <meta property=\"og:title\" content=\"{title}\">\
+             <meta property=\"og:description\" content=\"Waterproof trail running shoe with 4.5mm Vibram lugs and wide-fit option.\">\
+             <meta property=\"og:image\" content=\"https://example-shop.test/og/trail-runner-v4.png\">\
+             <meta property=\"og:url\" content=\"{page_url}\">\
+             <meta property=\"og:type\" content=\"product\">\
+             <meta name=\"twitter:card\" content=\"summary_large_image\">\
+             <script type=\"application/ld+json\">\
+             {{\"@context\":\"https://schema.org\",\"@graph\":[\
+               {{\"@type\":\"Product\",\"name\":\"{json_title}\",\"url\":\"{page_url}\",\
+                 \"sku\":\"TRV4-WP-09\",\"brand\":{{\"@type\":\"Brand\",\"name\":\"Example Shop\"}},\
+                 \"description\":\"Waterproof trail running shoe tested across 350km of wet granite.\",\
+                 \"image\":\"https://example-shop.test/img/trail-runner-v4.jpg\",\
+                 \"offers\":{{\"@type\":\"Offer\",\"price\":\"165.00\",\"priceCurrency\":\"USD\",\"availability\":\"https://schema.org/InStock\"}},\
+                 \"aggregateRating\":{{\"@type\":\"AggregateRating\",\"ratingValue\":\"4.8\",\"ratingCount\":142}}}},\
+               {{\"@type\":\"BreadcrumbList\",\"itemListElement\":[\
+                 {{\"@type\":\"ListItem\",\"position\":1,\"name\":\"Home\",\"item\":\"https://example-shop.test/\"}},\
+                 {{\"@type\":\"ListItem\",\"position\":2,\"name\":\"Products\",\"item\":\"https://example-shop.test/products\"}},\
+                 {{\"@type\":\"ListItem\",\"position\":3,\"name\":\"{json_title}\",\"item\":\"{page_url}\"}}\
+               ]}}\
+             ]}}\
+             </script>"
+        ),
+        _ => format!(
+            "<title>{title}</title>\
+             <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+             <link rel=\"canonical\" href=\"{page_url}\">\
+             <link rel=\"alternate\" hreflang=\"en-US\" href=\"{page_url}\">\
+             <link rel=\"alternate\" hreflang=\"de-DE\" href=\"https://example-shop.test/de/products/trail-runner-v4\">\
+             <link rel=\"alternate\" hreflang=\"x-default\" href=\"{page_url}\">\
+             <link rel=\"alternate\" type=\"application/rss+xml\" title=\"Example Shop Updates\" href=\"https://example-shop.test/rss.xml\">\
+             <meta property=\"og:title\" content=\"{title}\">\
+             <meta property=\"og:description\" content=\"Waterproof trail running shoe with 4.5mm Vibram Megagrip lugs and 550km durability.\">\
+             <meta property=\"og:image\" content=\"https://example-shop.test/og/trail-runner-v4.png\">\
+             <meta property=\"og:url\" content=\"{page_url}\">\
+             <meta property=\"og:type\" content=\"product\">\
+             <meta name=\"twitter:card\" content=\"summary_large_image\">\
+             <script type=\"application/ld+json\">\
+             {{\"@context\":\"https://schema.org\",\"@graph\":[\
+               {{\"@type\":\"Product\",\"name\":\"{json_title}\",\"url\":\"{page_url}\",\
+                 \"sku\":\"TRV4-WP-09\",\"brand\":{{\"@type\":\"Brand\",\"name\":\"Example Shop\"}},\
+                 \"description\":\"Waterproof trail running shoe tested across 350km of wet granite.\",\
+                 \"image\":\"https://example-shop.test/img/trail-runner-v4.jpg\",\
+                 \"offers\":{{\"@type\":\"Offer\",\"price\":\"165.00\",\"priceCurrency\":\"USD\",\"availability\":\"https://schema.org/InStock\"}},\
+                 \"aggregateRating\":{{\"@type\":\"AggregateRating\",\"ratingValue\":\"4.8\",\"ratingCount\":148}}}},\
+               {{\"@type\":\"BreadcrumbList\",\"itemListElement\":[\
+                 {{\"@type\":\"ListItem\",\"position\":1,\"name\":\"Home\",\"item\":\"https://example-shop.test/\"}},\
+                 {{\"@type\":\"ListItem\",\"position\":2,\"name\":\"Products\",\"item\":\"https://example-shop.test/products\"}},\
+                 {{\"@type\":\"ListItem\",\"position\":3,\"name\":\"{json_title}\",\"item\":\"{page_url}\"}}\
+               ]}}\
+             ]}}\
+             </script>"
+        ),
+    };
+
     match run_idx {
         // Run #1: missing H1, only 1 H2 ("Overview"), thin copy, heavy footer boilerplate.
         0 => format!(
-            "<!doctype html><html lang=\"en\"><head><title>{title}</title></head><body>{nav}\
+            "<!doctype html><html lang=\"en\"><head>{head}</head><body>{nav}\
              <main>{overview_v1}</main>{heavy_footer}</body></html>"
         ),
         // Run #2: still missing H1, keeps "Overview", adds H2 "Waterproof Membrane Specs" with <ul>.
         1 => format!(
-            "<!doctype html><html lang=\"en\"><head><title>{title}</title></head><body>{nav}\
+            "<!doctype html><html lang=\"en\"><head>{head}</head><body>{nav}\
              <main>{overview_v1}{membrane_v2}</main>{clean_footer}</body></html>"
         ),
         // Run #3: adds H1, keeps "Overview" and "Waterproof Membrane Specs", adds H2 "Sizing & Outsole Fit" with <table>.
         2 => format!(
-            "<!doctype html><html lang=\"en\"><head><title>{title}</title></head><body>{nav}\
+            "<!doctype html><html lang=\"en\"><head>{head}</head><body>{nav}\
              <main><h1>{title}</h1>{overview_v1}{membrane_v2}{sizing_v3}</main>{clean_footer}</body></html>"
         ),
         // Run #4: removes "Overview", edits "Waterproof Membrane Specs" (more copy + internal link), adds H3 "Wide Foot Fit Notes".
         3 => format!(
-            "<!doctype html><html lang=\"en\"><head><title>{title}</title></head><body>{nav}\
+            "<!doctype html><html lang=\"en\"><head>{head}</head><body>{nav}\
              <main><h1>{title}</h1>{membrane_v4}{sizing_v3}{wide_fit_h3}</main>{clean_footer}</body></html>"
         ),
         // Run #5: edits "Sizing & Outsole Fit", adds question H2 "How Does It Compare on Wet Trails?" with table + internal links.
         _ => format!(
-            "<!doctype html><html lang=\"en\"><head><title>{title}</title></head><body>{nav}\
+            "<!doctype html><html lang=\"en\"><head>{head}</head><body>{nav}\
              <main><h1>{title}</h1>{membrane_v4}{sizing_v5}{wide_fit_h3}{wet_compare_v5}</main>{clean_footer}</body></html>"
         ),
     }
 }
 
 fn demo_catalog_html(path: &str, title: &str, links: &[ExtractedLink]) -> String {
+    let url = format!("https://example-catalog.test{path}");
+    let json_title = escape_json_str(title);
     let nav = "<nav aria-label=\"Primary\">\
         <a href=\"https://example-catalog.test/\">Directory</a>\
         <a href=\"https://example-catalog.test/ai/directory\">AI Tools</a>\
@@ -2050,6 +2304,58 @@ fn demo_catalog_html(path: &str, title: &str, links: &[ExtractedLink]) -> String
         let include_install = app_num != 7 && app_num != 19;
         let include_pricing = app_num != 12 && app_num != 19;
 
+        // Intentionally introduce realistic structured data outliers on apps #7, #12, and #19
+        // so Template Schema Blueprint surfaces missing fields, missing markup, and syntax errors.
+        let schema_script = if app_num == 7 {
+            format!(
+                "<script type=\"application/ld+json\">\
+                 {{\"@context\":\"https://schema.org\",\"@type\":\"SoftwareApplication\",\
+                   \"name\":\"{json_title}\",\"url\":\"{url}\",\
+                   \"applicationCategory\":\"DeveloperApplication\",\"operatingSystem\":\"Linux, macOS\"}}\
+                 </script>"
+            )
+        } else if app_num == 12 {
+            String::new()
+        } else if app_num == 19 {
+            format!(
+                "<script type=\"application/ld+json\">\
+                 {{\"@context\":\"https://schema.org\",\"@type\":\"SoftwareApplication\",\"name\":\"{json_title}\",}}\
+                 </script>"
+            )
+        } else {
+            format!(
+                "<script type=\"application/ld+json\">\
+                 {{\"@context\":\"https://schema.org\",\"@graph\":[\
+                   {{\"@type\":\"SoftwareApplication\",\"name\":\"{json_title}\",\"url\":\"{url}\",\
+                     \"applicationCategory\":\"DeveloperApplication\",\"operatingSystem\":\"Linux, macOS\",\
+                     \"offers\":{{\"@type\":\"Offer\",\"price\":\"0\",\"priceCurrency\":\"USD\"}}}},\
+                   {{\"@type\":\"BreadcrumbList\",\"itemListElement\":[\
+                     {{\"@type\":\"ListItem\",\"position\":1,\"name\":\"Directory\",\"item\":\"https://example-catalog.test/\"}},\
+                     {{\"@type\":\"ListItem\",\"position\":2,\"name\":\"Software\",\"item\":\"https://example-catalog.test/software\"}},\
+                     {{\"@type\":\"ListItem\",\"position\":3,\"name\":\"{json_title}\",\"item\":\"{url}\"}}\
+                   ]}}\
+                 ]}}\
+                 </script>"
+            )
+        };
+
+        let head = format!(
+            "<title>{title}</title>\
+             <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+             <link rel=\"canonical\" href=\"{url}\">\
+             <link rel=\"alternate\" hreflang=\"en-US\" href=\"{url}\">\
+             <link rel=\"alternate\" hreflang=\"de-DE\" href=\"https://example-catalog.test/de{path}\">\
+             <link rel=\"alternate\" hreflang=\"x-default\" href=\"{url}\">\
+             <link rel=\"alternate\" type=\"application/rss+xml\" title=\"Catalog Releases\" href=\"https://example-catalog.test/rss.xml\">\
+             <meta property=\"og:title\" content=\"{title}\">\
+             <meta property=\"og:description\" content=\"Self-hosted software catalog entry with deployment specs and license details.\">\
+             <meta property=\"og:image\" content=\"https://example-catalog.test/og/software.png\">\
+             <meta property=\"og:url\" content=\"{url}\">\
+             <meta property=\"og:type\" content=\"website\">\
+             <meta name=\"twitter:card\" content=\"summary_large_image\">\
+             {schema_script}"
+        );
+
         let install_section = if include_install {
             let docker_h3 = if !app_num.is_multiple_of(5) {
                 "<h3>Docker Compose Setup</h3>\
@@ -2079,7 +2385,7 @@ fn demo_catalog_html(path: &str, title: &str, links: &[ExtractedLink]) -> String
         };
 
         return format!(
-            "<!doctype html><html lang=\"en\"><head><title>{title}</title></head><body>{nav}<main>\
+            "<!doctype html><html lang=\"en\"><head>{head}</head><body>{nav}<main>\
              <h1>Heading {path}</h1>\
              <h2>Overview</h2>\
              <p>Self-hosted application #{app_num} provides fast local-first workflows with full data ownership \
@@ -2098,8 +2404,38 @@ fn demo_catalog_html(path: &str, title: &str, links: &[ExtractedLink]) -> String
         );
     }
 
+    let generic_ld = if path == "/" {
+        "{\"@context\":\"https://schema.org\",\"@graph\":[\
+          {\"@type\":\"Organization\",\"name\":\"Self-Hosted Software Catalog\",\"url\":\"https://example-catalog.test/\"},\
+          {\"@type\":\"WebSite\",\"name\":\"Self-Hosted Software Catalog\",\"url\":\"https://example-catalog.test/\"}\
+        ]}".to_owned()
+    } else {
+        format!(
+            "{{\"@context\":\"https://schema.org\",\"@graph\":[\
+              {{\"@type\":\"BreadcrumbList\",\"itemListElement\":[\
+                {{\"@type\":\"ListItem\",\"position\":1,\"name\":\"Directory\",\"item\":\"https://example-catalog.test/\"}},\
+                {{\"@type\":\"ListItem\",\"position\":2,\"name\":\"{json_title}\",\"item\":\"{url}\"}}\
+              ]}}\
+            ]}}"
+        )
+    };
+    let head = format!(
+        "<title>{title}</title>\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <link rel=\"canonical\" href=\"{url}\">\
+         <link rel=\"alternate\" hreflang=\"en-US\" href=\"{url}\">\
+         <link rel=\"alternate\" hreflang=\"x-default\" href=\"{url}\">\
+         <meta property=\"og:title\" content=\"{title}\">\
+         <meta property=\"og:description\" content=\"Curated self-hosted software catalog and comparisons.\">\
+         <meta property=\"og:image\" content=\"https://example-catalog.test/og/catalog.png\">\
+         <meta property=\"og:url\" content=\"{url}\">\
+         <meta property=\"og:type\" content=\"website\">\
+         <meta name=\"twitter:card\" content=\"summary_large_image\">\
+         <script type=\"application/ld+json\">{generic_ld}</script>"
+    );
+
     format!(
-        "<!doctype html><html lang=\"en\"><head><title>{title}</title></head><body>{nav}<main>\
+        "<!doctype html><html lang=\"en\"><head>{head}</head><body>{nav}<main>\
          <h1>Heading {path}</h1>\
          <h2>Overview</h2>\
          <p>Curated overview for {path} covering deployment footprint, maintenance cadence, and community activity.</p>\
@@ -2843,5 +3179,89 @@ mod tests {
             .template_content_blueprint(cat_run, "/software/*")
             .expect("software blueprint");
         assert_eq!(cat_bp.analyzed_pages, 90);
+    }
+
+    #[test]
+    fn demo_seeders_expose_structured_data_schema_diffs_and_template_schema_blueprints() {
+        // 1. Multi-run history demo tracks real schema evolution from Run #1 -> Run #5.
+        let app = AppHandle::open_in_memory().expect("app");
+        let latest_run = app.seed_multi_run_history_demo().expect("history demo");
+        let history = app
+            .page_history(
+                "https://example-shop.test/products/trail-runner-v4",
+                latest_run,
+            )
+            .expect("history");
+        assert_eq!(history.transitions.len(), 4);
+
+        let r1_sd = app
+            .page_structured_data(history.snapshots[0].page_id)
+            .expect("r1 sd")
+            .expect("r1 exists");
+        assert!(r1_sd.has_source_html);
+        assert_eq!(r1_sd.eligible_rich_count(), 0);
+        assert!(r1_sd.social.og_image.is_none());
+
+        let r5_sd = app
+            .page_structured_data(history.snapshots[4].page_id)
+            .expect("r5 sd")
+            .expect("r5 exists");
+        assert!(r5_sd.has_source_html);
+        assert_eq!(r5_sd.syntax_error_count, 0);
+        assert!(r5_sd.eligible_rich_count() >= 3);
+        assert_eq!(r5_sd.social.card_completeness_pct, 100);
+        assert!(r5_sd.discovery.has_x_default);
+
+        // Run #1 -> Run #2 fixes Product rich result and adds Offer + og:image.
+        let tr12 = &history.transitions[0];
+        assert!(
+            tr12.schema_diffs
+                .iter()
+                .any(|d| d.kind == SchemaDiffKind::Fixed && d.target.contains("Product")),
+            "expected Product fix in Run #1 -> #2: {:?}",
+            tr12.schema_diffs
+        );
+        assert!(
+            tr12.schema_diffs
+                .iter()
+                .any(|d| d.kind == SchemaDiffKind::Fixed && d.target == "Social Cards"),
+            "expected Social Cards fix in Run #1 -> #2: {:?}",
+            tr12.schema_diffs
+        );
+
+        // Run #2 -> Run #3 adds BreadcrumbList.
+        let tr23 = &history.transitions[1];
+        assert!(
+            tr23.schema_diffs
+                .iter()
+                .any(|d| d.kind == SchemaDiffKind::Added && d.target == "BreadcrumbList"),
+            "expected BreadcrumbList addition in Run #2 -> #3: {:?}",
+            tr23.schema_diffs
+        );
+
+        // 2. Healthy skewed catalog demo: /software/* template schema blueprint detects all 3 outlier kinds.
+        let cat_app = AppHandle::open_in_memory().expect("cat app");
+        let cat_run = cat_app.seed_healthy_skewed_demo_run().expect("catalog demo");
+        let schema_bp = cat_app
+            .template_schema_blueprint(cat_run, "/software/*")
+            .expect("software schema blueprint");
+        assert_eq!(schema_bp.pages_analyzed, 90);
+        assert_eq!(schema_bp.pages_with_schema, 88);
+        assert_eq!(schema_bp.pages_with_syntax_errors, 1);
+        assert_eq!(schema_bp.pages_with_og_card, 90);
+        assert!(
+            schema_bp
+                .type_coverage
+                .iter()
+                .any(|t| t.schema_type == "SoftwareApplication" && t.pages_present == 88)
+        );
+        assert!(
+            schema_bp
+                .common_missing_fields
+                .iter()
+                .any(|(f, c)| f.starts_with("SoftwareApplication.offers") && *c == 1)
+        );
+        assert_eq!(schema_bp.outliers.len(), 3);
+        assert_eq!(schema_bp.outliers[0].reason, "1 JSON-LD syntax error");
     }
 }

@@ -1,5 +1,6 @@
 pub mod content_store;
 pub mod history;
+pub mod schema_store;
 pub mod sounding;
 
 use std::collections::HashMap;
@@ -15,9 +16,10 @@ use thiserror::Error;
 pub use crawl_engine::{
     ChromeHeading, ChunkFitness, ContentAnalysis, ContentBoundaryKind, ContentLint,
     ContentLintSeverity, ContentSection, DuplicateLinkTarget, HeadingCountBreakdown,
-    PassageReadiness, ReadabilityStats, SectionDiff, SectionDiffKind, SectionElements, SectionLink,
-    TemplateContentBlueprint, TemplatePageOutlier, TemplateSectionConsensus, TermAlignment,
-    TermSignal,
+    PassageReadiness, ReadabilityStats, SchemaDiff, SchemaDiffKind, SectionDiff, SectionDiffKind,
+    SectionElements, SectionLink, StructuredDataAnalysis, TemplateContentBlueprint,
+    TemplatePageOutlier, TemplateSchemaBlueprint, TemplateSchemaOutlier,
+    TemplateSchemaTypeCoverage, TemplateSectionConsensus, TermAlignment, TermSignal,
 };
 pub use history::{
     ChangeDirection, PageChangeItem, PageHistoryReport, PageRunDelta, PageRunSnapshot,
@@ -1108,6 +1110,23 @@ impl CrawlStore {
         template_id: &str,
     ) -> Result<TemplateContentBlueprint, StoreError> {
         content_store::build_template_content_blueprint(&self.conn, run_id, template_id)
+    }
+
+    /// Run deterministic structured data analysis on a page's stored gzipped HTML snapshot.
+    pub fn page_structured_data(
+        &self,
+        page_id: i64,
+    ) -> Result<Option<StructuredDataAnalysis>, StoreError> {
+        schema_store::load_page_structured_data(&self.conn, page_id)
+    }
+
+    /// Build cross-page deterministic structured data blueprint for a template in `run_id`.
+    pub fn template_schema_blueprint(
+        &self,
+        run_id: i64,
+        template_id: &str,
+    ) -> Result<TemplateSchemaBlueprint, StoreError> {
+        schema_store::build_template_schema_blueprint(&self.conn, run_id, template_id)
     }
 
     pub fn set_run_timestamps(
