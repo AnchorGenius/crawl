@@ -1,44 +1,85 @@
 # AnchorGenius Crawl
 
-Open-source (MIT), local-first SEO crawler with a replaceable native UI client architecture.
+Open-source (MIT), local-first SEO crawler with a native GPU desktop app (`ag-crawl-rune`) and a headless Rust CLI (`ag-crawl`).
 
-## Workspace layout
+Run unlimited technical crawls from your own IP and hardware with no paywall URL cap, then optionally connect [AnchorGenius Cloud](https://anchorgenius.com/docs/crawl/cloud-sync) for 28-day Search Console overlays, cloud audits, Claude and ChatGPT access, and team crawl workers at zero fetch credits.
 
-- `crates/crawl-engine`: async HTTP/2 crawler, polite host pacer, `robots.txt` and sitemap XML discovery, manual redirect chain tracer, HTML/meta/link/schema extractor, gzipped raw HTML capture with SHA-256, and lazy Chrome/Chromium JS rendering (`PageRenderer`).
-- `crates/crawl-store`: local SQLite WAL persistence, indexed virtual-table row queries, page inspector views, cloud overlay joins (`url_overlays`), CSV export, and run-to-run diffs.
-- `crates/crawl-sync`: AnchorGenius Cloud ADR-0033 raw-page upload client, reverse-sync overlay client, and org crawl-slice worker protocol (`HttpSyncClient`).
-- `crates/crawl-app-api`: UI-framework-agnostic client boundary (`AppHandle`, `Command`, `AppEvent`, `PageQuery`, `PageSlice`, `CloudSyncConfig`, Inkwake theme tokens).
-- `crates/crawl-cli`: headless CLI (`ag-crawl run`, `runs`, `inspect`, `export`, `diff`, `sync`, `worker`).
-- `clients/rune`: native GPU-rendered desktop client built on `anomalyco/rune` with virtualized 10k+ row scrolling, sortable columns, run diff view, CSV export, JS rendering toggle, and contextual AnchorGenius Cloud unlock actions. Isolated in its own Cargo workspace so Rune's `[patch.crates-io]` overrides stay out of the core workspace.
+## Full documentation
+
+Read the complete user documentation on [anchorgenius.com/docs/crawl](https://anchorgenius.com/docs/crawl):
+
+- [Overview & local vs cloud comparison](https://anchorgenius.com/docs/crawl)
+- [Install and build](https://anchorgenius.com/docs/crawl/install)
+- [Desktop app guide (Sounding Desk)](https://anchorgenius.com/docs/crawl/desktop)
+- [Command-line reference (`ag-crawl`)](https://anchorgenius.com/docs/crawl/cli)
+- [Cloud sync and team workers](https://anchorgenius.com/docs/crawl/cloud-sync)
+
+## What is included
+
+### Core Rust workspace
+
+- `crates/crawl-engine`: async HTTP/2 crawler, global request pacer honoring `Crawl-delay`, `robots.txt` and gzipped/namespaced XML sitemap discovery (deferred seeding to preserve click depth), manual redirect chain tracer (up to 10 hops), 11 page issue detectors, gzipped raw HTML snapshots with SHA-256, headless Chrome/Chromium JS rendering (`PageRenderer`), deterministic DOM content and section analysis (boilerplate stripping, signal ratio, 11 content lints, AI Passage Readiness, Flesch readability, term alignment, missing-alt image evidence, section diffs), structured data validation (JSON-LD, Microdata, RDFa, 14 Schema.org Rich Result families, 5 1:1 HTML parity checks, OpenGraph/Twitter Cards, `hreflang` and feed discovery), redirect-aware `HEAD`/`GET` link probing, crawl presets (`Conservative`, `Balanced`, `Fast`, `Unlimited`), and Live Weirs.
+- `crates/crawl-store`: local SQLite WAL store (`crawl_runs`, `pages`, `links`, `url_overlays`, `link_probes`), Sounding Desk analytical engine (BFS depth strata, URL templates, root-cause folding, link corridors, What-If Bridge simulator, latency histogram), longitudinal single-URL page history with field/section/schema diffs, template content and schema blueprints, 3-tier link status resolution, run-to-run diffs, and 12-column CSV export.
+- `crates/crawl-sync`: AnchorGenius Cloud raw HTML upload client (zero fetch credits), 28-day Search Console reverse-sync overlay client, and org crawl-slice worker protocol (`HttpSyncClient`).
+- `crates/crawl-app-api`: UI-framework-agnostic client boundary (`AppHandle`, `Command`, `AppEvent`, `PageDigest`, `WorkspaceState`, `ActivityLog`, Inkwake light/dark palettes, default XDG SQLite path).
+- `crates/crawl-cli`: headless CLI binary `ag-crawl` (`run`, `runs`, `inspect`, `export`, `diff`, `sync`, `worker`).
+
+### Native desktop client (`clients/rune`)
+
+Isolated in its own Cargo workspace so Rune's `[patch.crates-io]` overrides never leak into core crates, CLI, or headless workers:
+
+- **Crawls Hub & Speed Presets:** site silhouette cards with run deltas, Safe/Balanced/Fast/Unlimited presets, Live Weir mid-crawl exclusions, robots/sitemap/Chrome JS toggles.
+- **Sounding Desk & 5 Optical Lenses:** Site Health gauge, Structure depth strata, Hydration raw-vs-JS curtain wipe, Flow Sankey river + live What-If Bridge depth simulator, plus Demand (GSC clicks) and Bridges (competing pages & semantic links) when connected to AnchorGenius Cloud.
+- **Template Cutaway & Blueprints:** inbound link corridors, anomaly buckets, Template Content Blueprint (consensus H2/H3 skeleton + missing-section outliers), and Template Schema & Rich Coverage.
+- **Six-tab Page Detail Inspector:** Digest & Audit (expandable Needs Attention drawers, missing-alt image evidence, 8 follow-up actions), Content Structure (Document Flow minimap, lints, highlighted heading tree), Schema & Rich Data (Rich Result cards, social preview, 1:1 HTML parity, Entity Graph, raw JSON-LD blocks, hreflang/feeds), Incoming Links, Outgoing Links (6 filters + live on-demand `HEAD` probing), and History (4 sparklines + field/section/schema diffs).
+- **Split View, Ledger & Chrome:** side-by-side page and run comparison with signed deltas, 10k+ row virtualized Scoped Ledger, native CSV picker, Activity Log drawer, Inkwake Light and Midnight Ocean Dark themes, and `Alt+Left`/`Alt+Right` navigation.
 
 ## Replaceable client rule
 
-Every UI client under `clients/` depends only on `crates/crawl-app-api`. Clients never import `crawl-engine`, `crawl-store`, `crawl-sync`, SQLite, or HTTP libraries directly. Swapping Rune for GPUI (or adding another client) touches zero core code.
+Every UI client under `clients/` depends only on `crates/crawl-app-api`. Clients never import `crawl-engine`, `crawl-store`, `crawl-sync`, SQLite, or HTTP libraries directly.
 
-## Commands (inside `nix develop`)
+## Quick start (inside `nix develop` or Cargo)
 
 ```bash
-# Core workspace + CLI
-cargo test --workspace
-cargo build --release --workspace
-cargo run -p crawl-cli -- run https://example.com --max-pages 50 --db ./crawl.db
+# Core workspace tests and CLI build
+cargo test --workspace --locked
+cargo build --release --workspace --locked
+
+# Polite local crawl (default: 250 pages, depth 5, 2 workers, 1.5 req/s, ./crawl.db)
+cargo run -p crawl-cli -- run https://example.com --max-pages 500 --concurrency 4 --rps 5 --db ./crawl.db
 cargo run -p crawl-cli -- run https://example.com --render-js --db ./crawl.db
+
+# Query, export CSV, and compare local runs
+cargo run -p crawl-cli -- runs --db ./crawl.db
+cargo run -p crawl-cli -- inspect --filter issues --limit 40 --db ./crawl.db
+cargo run -p crawl-cli -- export --out ./crawl.csv --db ./crawl.db
+cargo run -p crawl-cli -- diff 1 2 --db ./crawl.db
+
+# Sync to AnchorGenius Cloud (0 fetch credits; token needs archive:write and archive:read)
 cargo run -p crawl-cli -- sync --website 1 --api-url https://anchorgenius.com --token "$AG_TOKEN" --db ./crawl.db
+
+# Run a headless org crawl-slice worker (register node_key first via /api/v1/organizations/{org}/crawl-nodes)
 cargo run -p crawl-cli -- worker --org my-org --node laptop-1 --api-url https://anchorgenius.com --token "$AG_TOKEN"
 
-# Rune desktop client (isolated workspace)
-cargo test --manifest-path clients/rune/Cargo.toml
-cargo build --release --manifest-path clients/rune/Cargo.toml
+# Native Rune desktop client (opens $XDG_DATA_HOME/anchorgenius-crawl/crawl.db by default)
+cargo test --manifest-path clients/rune/Cargo.toml --locked
+cargo build --release --manifest-path clients/rune/Cargo.toml --locked
 cargo run --manifest-path clients/rune/Cargo.toml
 cargo run --manifest-path clients/rune/Cargo.toml -- --scene seeded --snap ./preview.png
 ```
 
-## Packaging and Docker worker
+Note: `ag-crawl` does not read `AG_TOKEN` automatically; pass `--token` explicitly. For `--render-js`, set `ANCHORGENIUS_CHROME_BIN` if Chrome/Chromium is not on `PATH` (required on Windows today).
+
+## Packaging, dev ship, and container worker
 
 - **Nix:** `flake.nix` exposes `packages.<system>.ag-crawl-rune` (default), `packages.<system>.ag-crawl`, and `devShells.<system>.default`.
-- **Fast NixOS dev ship:** `./scripts/ship-dev.sh <ssh-host> [--no-build] [--with-db] [--launch]` wraps the incremental release binary with Wayland/Vulkan/xkbcommon runtime libs and updates `nix profile` on another Linux NixOS machine in seconds.
-- **Docker worker:** `Dockerfile` builds a slim Debian image shipping `/usr/local/bin/ag-crawl` for headless org slice workers.
-- **Desktop bundles:** GitHub Actions workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml`) and templates under `packaging/` cover macOS DMG, Homebrew Cask, Linux tarball + `.desktop` entry, and Windows Winget.
+- **Linux dev host sync:** `./scripts/ship-dev.sh <ssh-host> [--no-build] [--with-db] [--launch]` updates NixOS hosts via `nix profile` and supports non-NixOS Linux hosts via remote native `cargo build` and `~/.local` install.
+- **Container worker:** `Dockerfile` builds a slim Debian image shipping `/usr/local/bin/ag-crawl` as non-root user `crawler` (uid 10001). Mount a uid-10001-writable volume at `/data` (or pass `--db /tmp/crawl.db`). Chromium is not bundled in the container image.
+- **Desktop release bundles:** `.github/workflows/release.yml` and templates under `packaging/` prepare macOS Apple Silicon DMG, Homebrew Cask, Linux x86_64 tarball, and Windows Winget manifests for tagged releases (`v*`). Homebrew and Winget manifests remain placeholder templates until the first release tag is cut.
+
+## Connect to AnchorGenius Cloud
+
+Want 28-day Search Console clicks on every crawl row, competing-page alerts, and Claude or ChatGPT access? [Create an AnchorGenius account](https://anchorgenius.com/register) and follow the [Cloud sync guide](https://anchorgenius.com/docs/crawl/cloud-sync). Uploading local crawls spends zero fetch credits.
 
 ## License
 
