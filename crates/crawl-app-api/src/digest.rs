@@ -893,6 +893,7 @@ mod tests {
                 source_url: format!("https://example.test/p/{i}"),
                 anchor_text: "Software".into(),
                 in_boilerplate_landmark: i >= 2,
+                status: Default::default(),
             });
         }
         let detail = PageInspectorData {
@@ -930,6 +931,7 @@ mod tests {
                 message: "7 image(s) missing alt text.".into(),
             }],
             outlinks: Vec::new(),
+            outlink_statuses: Default::default(),
             inlinks,
             raw_html_sha256: Some("abc123".into()),
             has_raw_snapshot: true,
@@ -985,16 +987,19 @@ mod tests {
                 message: "10 image(s) missing alt text.".into(),
             }],
             outlinks: Vec::new(),
+            outlink_statuses: Default::default(),
             inlinks: vec![
                 InlinkRef {
                     source_url: "https://example.test/software/rustfs".into(),
                     anchor_text: "RustFS".into(),
                     in_boilerplate_landmark: true,
+                    status: Default::default(),
                 },
                 InlinkRef {
                     source_url: "https://example.test/software/seaweedfs".into(),
                     anchor_text: "Details".into(),
                     in_boilerplate_landmark: false,
+                    status: Default::default(),
                 },
             ],
             raw_html_sha256: Some("08f5e1fddf4c5af7".into()),
@@ -1035,6 +1040,7 @@ mod tests {
                 source_url: format!("https://example.test/p/{i}"),
                 anchor_text: "Guide".into(),
                 in_boilerplate_landmark: i >= 2,
+                status: Default::default(),
             });
         }
         let detail = PageInspectorData {
@@ -1072,6 +1078,7 @@ mod tests {
                 message: "1 image(s) missing alt text.".into(),
             }],
             outlinks: Vec::new(),
+            outlink_statuses: Default::default(),
             inlinks,
             raw_html_sha256: Some("abc".into()),
             has_raw_snapshot: true,
@@ -1183,6 +1190,7 @@ mod tests {
             redirect_chain: Vec::new(),
             issues: Vec::new(),
             outlinks: Vec::new(),
+            outlink_statuses: Default::default(),
             inlinks: Vec::new(),
             raw_html_sha256: Some("def".into()),
             has_raw_snapshot: true,
@@ -1269,6 +1277,7 @@ mod tests {
             redirect_chain: Vec::new(),
             issues: Vec::new(),
             outlinks: Vec::new(),
+            outlink_statuses: Default::default(),
             inlinks: Vec::new(),
             raw_html_sha256: Some("abc".into()),
             has_raw_snapshot: true,

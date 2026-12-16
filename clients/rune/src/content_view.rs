@@ -10,7 +10,7 @@ use rune::{Color, Cursor, El, canvas_with, col, el, row, spacer, text};
 
 use crate::theme::{
     TY_BODY, TY_EYEBROW, TY_HERO, TY_LABEL, TY_MONO_SM, ViewportLayout, calm_heading, card_col,
-    icon_link, pane_scroll_key, rgba, vscroll_keyed, with_alpha,
+    icon_link, link_status_badge, pane_scroll_key, rgba, vscroll_keyed, with_alpha,
 };
 use crate::State;
 
@@ -52,7 +52,7 @@ pub fn detail_content_structure_view(
                         .min_w(0.0),
                 )
                 .child(
-                    content_linked_targets_card(s, ca, pane, p, vp)
+                    content_linked_targets_card(s, detail, ca, pane, p, vp)
                         .grow(1.15)
                         .shrink()
                         .min_w(0.0),
@@ -61,7 +61,7 @@ pub fn detail_content_structure_view(
     } else {
         stack = stack
             .child(content_flow_minimap_card(s, ca, p, vp))
-            .child(content_linked_targets_card(s, ca, pane, p, vp));
+            .child(content_linked_targets_card(s, detail, ca, pane, p, vp));
     }
 
     if !ca.lints.is_empty() {
@@ -717,6 +717,7 @@ fn aggregate_editorial_links(ca: &ContentAnalysis) -> Vec<AggregatedLinkTarget> 
 /// internal/external tag, duplicate count, and which heading section owns each link.
 fn content_linked_targets_card(
     s: &State,
+    detail: &PageInspectorData,
     ca: &ContentAnalysis,
     pane: PaneSlot,
     p: InkwakePalette,
@@ -818,6 +819,7 @@ fn content_linked_targets_card(
                                 }),
                         ),
                 )
+                .child(link_status_badge(detail.status_for_url(&t.target_url), p))
                 .child(
                     text(anchor_display)
                         .font(TY_LABEL)
@@ -896,7 +898,7 @@ fn content_linked_targets_card(
         if targets.len() > 5 {
             list = list.child(
                 text(format!(
-                    "+{} more unique targets (see Outgoing tab)",
+                    "+{} more unique targets (see Outgoing Links tab)",
                     targets.len() - 5
                 ))
                 .font(TY_MONO_SM)

@@ -2352,14 +2352,14 @@ pub fn template_cutaway_pane(
     {
         right_actions = right_actions.child(
             action_button("cutaway-open-split", "|| Master-Detail", false, p)
-                .h(26.0)
+                .h(24.0)
                 .px(9.0)
                 .on_press(move |s: &mut State| s.open_page_in_pane(pane, spid, OpenHint::InSplit)),
         );
     }
     right_actions = right_actions.child(
         action_button("cutaway-weir", "Exclude (Weir)", false, p)
-            .h(26.0)
+            .h(24.0)
             .px(9.0)
             .on_press(move |s: &mut State| s.drop_weir(weir_pat.clone())),
     );

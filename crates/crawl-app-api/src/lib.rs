@@ -21,23 +21,25 @@ pub use crawl_engine::{
     ChromeHeading, ChunkFitness, ContentAnalysis, ContentBoundaryKind, ContentLint,
     ContentLintSeverity, ContentSection, CrawlConfig, CrawlPreset, DiscoveryMeta,
     DuplicateLinkTarget, FeedLink, HeadingCountBreakdown, HreflangLink, IssueSeverity,
-    JsonLdBlock, PageIssue, PassageReadiness, ReadabilityStats, RichResultEligibility, SchemaDiff,
-    SchemaDiffKind, SchemaEntity, SchemaEntityStatus, SchemaFinding, SchemaParityCheck,
-    SchemaPropStatus, SchemaProperty, SchemaSeverity, SchemaSyntax, SchemaValueKind, SectionDiff,
-    SectionDiffKind, SectionElements, SectionLink, SocialCardMeta, StructuredDataAnalysis,
-    TemplateContentBlueprint, TemplatePageOutlier, TemplateSchemaBlueprint, TemplateSchemaOutlier,
-    TemplateSchemaTypeCoverage, TemplateSectionConsensus, TermAlignment, TermSignal,
-    analyze_content_html, analyze_structured_data_html, detect_chrome_binary, diff_structured_data,
+    JsonLdBlock, LinkProbeResult, PageIssue, PassageReadiness, ReadabilityStats,
+    RichResultEligibility, SchemaDiff, SchemaDiffKind, SchemaEntity, SchemaEntityStatus,
+    SchemaFinding, SchemaParityCheck, SchemaPropStatus, SchemaProperty, SchemaSeverity,
+    SchemaSyntax, SchemaValueKind, SectionDiff, SectionDiffKind, SectionElements, SectionLink,
+    SocialCardMeta, StructuredDataAnalysis, TemplateContentBlueprint, TemplatePageOutlier,
+    TemplateSchemaBlueprint, TemplateSchemaOutlier, TemplateSchemaTypeCoverage,
+    TemplateSectionConsensus, TermAlignment, TermSignal, analyze_content_html,
+    analyze_structured_data_html, detect_chrome_binary, diff_structured_data,
 };
 pub use crawl_store::{
     AnomalyBucket, BridgeSimulation, CannibalizationArc, ChangeDirection, CrawlDiff, DEPTH_LABELS,
-    DepthCell, DepthFlowEdge, InlinkRef, LatencyHistogram, LinkCorridor, PageChangeItem,
-    PageHistoryReport, PageInspectorData, PageQuery, PageRow, PageRunDelta, PageRunSnapshot,
-    PageSlice, PageTransitionEvent, PathHop, ProofKind, RootCause, RunRecord, RunSilhouette,
-    RunSummary, SamplePageSummary, SemanticBridge, SortColumn, SoundingReport, StatusChange,
-    StatusFilter, TemplateColumn, TemplateContract, TitleChange, UrlOverlayRecord, VerdictSummary,
-    VerdictTone, VerifyReport, VerifyUrlOutcome, WordDepthBreakdown, classify_url_template,
-    format_relative_unix_ms, format_unix_ms_short, human_issue_label,
+    DepthCell, DepthFlowEdge, InlinkRef, LatencyHistogram, LinkCorridor, LinkStatusInfo,
+    LinkStatusSource, PageChangeItem, PageHistoryReport, PageInspectorData, PageQuery, PageRow,
+    PageRunDelta, PageRunSnapshot, PageSlice, PageTransitionEvent, PathHop, ProofKind, RootCause,
+    RunRecord, RunSilhouette, RunSummary, SamplePageSummary, SemanticBridge, SortColumn,
+    SoundingReport, StatusChange, StatusFilter, TemplateColumn, TemplateContract, TitleChange,
+    UrlOverlayRecord, VerdictSummary, VerdictTone, VerifyReport, VerifyUrlOutcome,
+    WordDepthBreakdown, classify_url_template, format_relative_unix_ms, format_unix_ms_short,
+    human_issue_label,
 };
 pub use crawl_sync::{
     CloudConnectionState, CompleteSliceRequest, CrawlSliceLease, HttpSyncClient,
@@ -54,6 +56,8 @@ pub use workspace::{
 };
 
 const SYNC_BATCH_MAX_PAGES: usize = 50;
+const DEFAULT_PROBE_CONCURRENCY: usize = 6;
+const POST_CRAWL_PROBE_LIMIT: usize = 60;
 const APP_DATA_DIR_NAME: &str = "anchorgenius-crawl";
 const DEFAULT_DB_FILE_NAME: &str = "crawl.db";
 
@@ -376,6 +380,9 @@ impl AppHandle {
 
         let inner = Arc::clone(&self.inner);
         let (tx, mut rx) = mpsc::channel(128);
+        let mut probe_cancel_rx = cancel_rx.clone();
+        let start_url_for_probe = config.start_url.clone();
+        let user_agent_for_probe = config.user_agent.clone();
 
         self.inner.runtime.spawn(async move {
             let crawl_task =
@@ -434,6 +441,53 @@ impl AppHandle {
                 let _ = inner.events.send(AppEvent::Error {
                     message: err.to_string(),
                 });
+            }
+
+            // Polite bounded post-crawl HEAD probe pass for uncrawled internal and external links.
+            if final_status == "completed" && !*probe_cancel_rx.borrow() {
+                let candidate_urls = inner
+                    .store
+                    .lock()
+                    .ok()
+                    .and_then(|store| store.list_unprobed_outlinks(run_id, POST_CRAWL_PROBE_LIMIT).ok())
+                    .unwrap_or_default();
+
+                let is_local_crawl = crawl_engine::is_loopback_url(&start_url_for_probe);
+                let urls_to_probe: Vec<String> = if is_local_crawl {
+                    candidate_urls
+                        .into_iter()
+                        .filter(|u| crawl_engine::is_loopback_url(u))
+                        .collect()
+                } else {
+                    candidate_urls
+                };
+
+                if !urls_to_probe.is_empty() {
+                    let probe_fut = crawl_engine::probe_urls_batch(
+                        urls_to_probe,
+                        DEFAULT_PROBE_CONCURRENCY,
+                        &user_agent_for_probe,
+                    );
+                    let cancel_fut = async {
+                        while !*probe_cancel_rx.borrow() {
+                            if probe_cancel_rx.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    };
+                    tokio::select! {
+                        results = probe_fut => {
+                            if !results.is_empty()
+                                && let Ok(mut store) = inner.store.lock()
+                            {
+                                let _ = store.upsert_link_probes(run_id, &results);
+                            }
+                        }
+                        () = cancel_fut => {
+                            final_status = "cancelled".to_owned();
+                        }
+                    }
+                }
             }
 
             if let Ok(store) = inner.store.lock() {
@@ -837,6 +891,63 @@ impl AppHandle {
         Ok(store.find_page_id_by_url(run_id, url)?)
     }
 
+    /// List up to `limit` distinct target URLs in `run_id` that have not been crawled or probed yet.
+    pub fn list_unprobed_outlinks(
+        &self,
+        run_id: i64,
+        limit: usize,
+    ) -> Result<Vec<String>, AppError> {
+        let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+        Ok(store.list_unprobed_outlinks(run_id, limit)?)
+    }
+
+    /// Probe a list of URLs via polite redirect-aware `HEAD` (with `GET` fallback), persist the
+    /// results into `link_probes` for `run_id`, and return the probe results.
+    pub fn probe_urls_for_run(
+        &self,
+        run_id: i64,
+        urls: Vec<String>,
+    ) -> Result<Vec<LinkProbeResult>, AppError> {
+        self.inner
+            .runtime
+            .block_on(self.probe_urls_for_run_async(run_id, urls))
+    }
+
+    /// Async implementation of `probe_urls_for_run` for callers already inside a Tokio runtime.
+    pub async fn probe_urls_for_run_async(
+        &self,
+        run_id: i64,
+        urls: Vec<String>,
+    ) -> Result<Vec<LinkProbeResult>, AppError> {
+        if urls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let results = crawl_engine::probe_urls_batch(
+            urls,
+            DEFAULT_PROBE_CONCURRENCY,
+            crawl_engine::DEFAULT_PROBE_USER_AGENT,
+        )
+        .await;
+        if !results.is_empty() {
+            let mut store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+            store.upsert_link_probes(run_id, &results)?;
+        }
+        Ok(results)
+    }
+
+    /// Spawn a non-blocking `HEAD` probe pass on the internal Tokio runtime and invoke `on_done`
+    /// with the persisted results when finished.
+    pub fn spawn_probe_urls_for_run<F>(&self, run_id: i64, urls: Vec<String>, on_done: F)
+    where
+        F: FnOnce(Result<Vec<LinkProbeResult>, AppError>) + Send + 'static,
+    {
+        let app = self.clone();
+        self.inner.runtime.spawn(async move {
+            let outcome = app.probe_urls_for_run_async(run_id, urls).await;
+            on_done(outcome);
+        });
+    }
+
     pub fn diff_runs(&self, base_run_id: i64, compare_run_id: i64) -> Result<CrawlDiff, AppError> {
         let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
         Ok(store.diff_runs(base_run_id, compare_run_id)?)
@@ -992,6 +1103,13 @@ impl AppHandle {
             is_internal: true,
             in_boilerplate_landmark: false,
         };
+        let ext_link = |url: &str, anchor: &str| ExtractedLink {
+            target_url: url.into(),
+            anchor_text: anchor.into(),
+            rel: "noopener".into(),
+            is_internal: false,
+            in_boilerplate_landmark: false,
+        };
 
         let mut pages = vec![
             demo_page("/", 200, 0, Some("Example Shop | Running Gear & Guides"), 980, 14, 2, 0, vec![], vec![]),
@@ -1048,6 +1166,10 @@ impl AppHandle {
             link("/promo/winter-clearance", "Winter clearance"),
             link("/blog/arch-support-myths", "Running blog"),
             link("/shop?sort=price&page=1", "Browse catalog"),
+            ext_link(
+                "https://docs.runnerslab.example/wet-traction-report",
+                "RunnersLab wet traction report",
+            ),
         ];
         pages[2].links = vec![
             link("/products/trail-runner-v4", "Best waterproof pick"),
@@ -1060,6 +1182,16 @@ impl AppHandle {
         pages[4].links = vec![
             link("/products/carbon-racer-pro", "Carbon race option"),
             link("/products/recovery-slide", "Post-run recovery"),
+        ];
+        pages[6].links = vec![
+            link("/guides/running-shoes-flat-feet", "Running shoes for flat feet"),
+            link("/guides/wet-grip-outsoles", "Wet-grip outsole review"),
+            link("/promo/winter-clearance", "Seasonal running deals"),
+            link("/blog/legacy-marathon-checklist", "Legacy marathon checklist"),
+            ext_link(
+                "https://docs.runnerslab.example/wet-traction-report",
+                "RunnersLab wet traction report",
+            ),
         ];
         pages[10].links = vec![
             link("/guides/running-shoes-flat-feet", "Flat feet guide"),
@@ -1078,6 +1210,20 @@ impl AppHandle {
         for page in &pages {
             store.record_page(run_id, page)?;
         }
+        store.upsert_link_probes(
+            run_id,
+            &[LinkProbeResult {
+                url: "https://docs.runnerslab.example/wet-traction-report".into(),
+                status_code: 200,
+                initial_status_code: Some(301),
+                redirect_hops: 1,
+                final_url: Some(
+                    "https://runnerslab.example/research/wet-traction-2026".into(),
+                ),
+                error_message: None,
+                checked_at_unix_ms: 1_765_618_000_000,
+            }],
+        )?;
         store.finish_run(run_id, "completed")?;
         drop(store);
 
@@ -1300,7 +1446,7 @@ impl AppHandle {
         let mut store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
         let run_id = store.create_run("https://example-shop.test/")?;
 
-        let demo_pages = vec![
+        let mut demo_pages = vec![
             demo_page("/", 200, 0, Some("Example Shop | Running Gear & Guides"), 980, 14, 2, 0, vec![], vec![]),
             demo_page("/guides/running-shoes-flat-feet", 200, 1, Some("Best Running Shoes for Flat Feet (2026)"), 2140, 11, 3, 0, vec![], vec![]),
             demo_page("/guides/stability-shoes-2025", 200, 1, Some("Stability Running Shoes Review"), 1890, 9, 1, 0, vec![], vec![
@@ -1331,9 +1477,56 @@ impl AppHandle {
             demo_page("/compare/v3-vs-v4", 200, 2, Some("Trail Runner v3 vs v4: Full Comparison"), 1760, 12, 1, 0, vec![], vec![]),
         ];
 
+        let featured_links = vec![
+            ExtractedLink {
+                target_url: "https://example-shop.test/guides/running-shoes-flat-feet".into(),
+                anchor_text: "Running shoes for flat feet".into(),
+                rel: String::new(),
+                is_internal: true,
+                in_boilerplate_landmark: false,
+            },
+            ExtractedLink {
+                target_url: "https://example-shop.test/promo/winter-clearance".into(),
+                anchor_text: "Winter clearance deals".into(),
+                rel: String::new(),
+                is_internal: true,
+                in_boilerplate_landmark: false,
+            },
+            ExtractedLink {
+                target_url: "https://example-shop.test/legacy/marathon-checklist".into(),
+                anchor_text: "Legacy marathon checklist".into(),
+                rel: String::new(),
+                is_internal: true,
+                in_boilerplate_landmark: false,
+            },
+            ExtractedLink {
+                target_url: "https://docs.runnerslab.example/wet-traction-report".into(),
+                anchor_text: "RunnersLab wet traction report".into(),
+                rel: "noopener".into(),
+                is_internal: false,
+                in_boilerplate_landmark: false,
+            },
+        ];
+        demo_pages[0].links = featured_links.clone();
+        demo_pages[3].links = featured_links;
+
         for page in &demo_pages {
             store.record_page(run_id, page)?;
         }
+        store.upsert_link_probes(
+            run_id,
+            &[LinkProbeResult {
+                url: "https://docs.runnerslab.example/wet-traction-report".into(),
+                status_code: 200,
+                initial_status_code: Some(301),
+                redirect_hops: 1,
+                final_url: Some(
+                    "https://runnerslab.example/research/wet-traction-2026".into(),
+                ),
+                error_message: None,
+                checked_at_unix_ms: 1_765_618_000_000,
+            }],
+        )?;
         store.finish_run(run_id, "completed")?;
         Ok(run_id)
     }
@@ -1651,6 +1844,36 @@ impl AppHandle {
                 "https://example-shop.test/products/trail-runner-v4".into()
             });
             target_page.fetched_at_unix_ms = ts;
+            target_page.links = vec![
+                ExtractedLink {
+                    target_url: "https://example-shop.test/guides/trail-guide-1".into(),
+                    anchor_text: "Wet trail testing guide".into(),
+                    rel: String::new(),
+                    is_internal: true,
+                    in_boilerplate_landmark: false,
+                },
+                ExtractedLink {
+                    target_url: "https://example-shop.test/promo/winter-clearance".into(),
+                    anchor_text: "Seasonal running deals".into(),
+                    rel: String::new(),
+                    is_internal: true,
+                    in_boilerplate_landmark: false,
+                },
+                ExtractedLink {
+                    target_url: "https://example-shop.test/blog/old-broken-promo".into(),
+                    anchor_text: "Archive promo notes".into(),
+                    rel: String::new(),
+                    is_internal: true,
+                    in_boilerplate_landmark: false,
+                },
+                ExtractedLink {
+                    target_url: "https://docs.runnerslab.example/wet-traction-report".into(),
+                    anchor_text: "RunnersLab wet traction report".into(),
+                    rel: "noopener".into(),
+                    is_internal: false,
+                    in_boilerplate_landmark: false,
+                },
+            ];
 
             let mut home = demo_page(
                 "/",
@@ -1728,6 +1951,31 @@ impl AppHandle {
             for p in &pages {
                 store.record_page(run_id, p)?;
             }
+            store.upsert_link_probes(
+                run_id,
+                &[
+                    LinkProbeResult {
+                        url: "https://example-shop.test/promo/winter-clearance".into(),
+                        status_code: 200,
+                        initial_status_code: Some(301),
+                        redirect_hops: 2,
+                        final_url: Some("https://example-shop.test/deals".into()),
+                        error_message: None,
+                        checked_at_unix_ms: ts,
+                    },
+                    LinkProbeResult {
+                        url: "https://docs.runnerslab.example/wet-traction-report".into(),
+                        status_code: 200,
+                        initial_status_code: Some(301),
+                        redirect_hops: 1,
+                        final_url: Some(
+                            "https://runnerslab.example/research/wet-traction-2026".into(),
+                        ),
+                        error_message: None,
+                        checked_at_unix_ms: ts,
+                    },
+                ],
+            )?;
             store.finish_run(run_id, "completed")?;
             store.set_run_timestamps(run_id, ts, Some(ts + 18_000))?;
             latest_run_id = run_id;
@@ -3263,5 +3511,191 @@ mod tests {
         );
         assert_eq!(schema_bp.outliers.len(), 3);
         assert_eq!(schema_bp.outliers[0].reason, "1 JSON-LD syntax error");
+    }
+
+    fn spawn_local_probe_fixture_site() -> String {
+        let (addr_tx, addr_rx) = std_mpsc::channel();
+        thread::spawn(move || {
+            let rt = Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("probe fixture rt");
+            rt.block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+                let addr = listener.local_addr().expect("addr");
+                let _ = addr_tx.send(format!("http://{addr}"));
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first = req.lines().next().unwrap_or("");
+                        let mut parts = first.split_whitespace();
+                        let method = parts.next().unwrap_or("GET");
+                        let path = parts.next().unwrap_or("/");
+                        let body = match (method, path) {
+                            (_, "/robots.txt") => {
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nUser-agent: *\nAllow: /\n"
+                            }
+                            (_, "/") => {
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n\
+                                 <html><head><title>Probe Fixture</title></head><body><h1>Home</h1>\
+                                 <a href=\"/redirect-out\">Old Route</a>\
+                                 <a href=\"/missing-out\">Missing Route</a>\
+                                 <a href=\"/head-blocked\">Head Blocked</a>\
+                                 <a href=\"https://never-contacted.invalid/ext\">External Ignored In Local Fixture</a>\
+                                 </body></html>"
+                            }
+                            (_, "/redirect-out") => {
+                                "HTTP/1.1 301 Moved Permanently\r\nLocation: /final-ok\r\nConnection: close\r\n\r\n"
+                            }
+                            (_, "/final-ok") => {
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html><body>OK</body></html>"
+                            }
+                            ("HEAD", "/head-blocked") => {
+                                "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nConnection: close\r\n\r\n"
+                            }
+                            ("GET", "/head-blocked") => {
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html><body>GET OK</body></html>"
+                            }
+                            _ => "HTTP/1.1 404 Not Found\r\nContent-Type: text/html\r\nConnection: close\r\n\r\nMissing",
+                        };
+                        let _ = sock.write_all(body.as_bytes()).await;
+                    });
+                }
+            });
+        });
+        addr_rx.recv().expect("probe fixture addr")
+    }
+
+    #[test]
+    fn post_crawl_probing_and_manual_probe_urls_populate_inspector_statuses() {
+        let origin = spawn_local_probe_fixture_site();
+        let home_url = format!("{origin}/");
+        let redirect_url = format!("{origin}/redirect-out");
+        let missing_url = format!("{origin}/missing-out");
+        let blocked_head_url = format!("{origin}/head-blocked");
+
+        let app = AppHandle::open_in_memory().expect("app");
+        let mut cfg = CrawlConfig::new(&home_url);
+        cfg.requests_per_second = 100.0;
+        cfg.max_pages = 1; // Only crawl /; leave outlinks for the post-crawl HEAD probe pass.
+        cfg.discover_sitemaps = false;
+
+        let run_id = app.run_crawl_blocking(cfg).expect("crawl");
+        assert_eq!(app.summary(run_id).expect("summary").total_pages, 1);
+
+        let home_id = app
+            .find_page_id_by_url(run_id, &home_url)
+            .expect("find")
+            .expect("home exists");
+        let detail = app.inspect_page(home_id).expect("inspect").expect("exists");
+
+        let redir_st = detail
+            .status_for_url(&redirect_url)
+            .expect("redirect outlink probed automatically");
+        assert_eq!(redir_st.source, Some(LinkStatusSource::HeadProbe));
+        assert_eq!(redir_st.initial_status_code, Some(301));
+        assert_eq!(redir_st.status_code, Some(200));
+        assert_eq!(redir_st.redirect_hops, 1);
+        assert_eq!(redir_st.short_label(), "301 -> 200");
+
+        let missing_st = detail
+            .status_for_url(&missing_url)
+            .expect("missing outlink probed automatically");
+        assert_eq!(missing_st.source, Some(LinkStatusSource::HeadProbe));
+        assert_eq!(missing_st.status_code, Some(404));
+        assert!(missing_st.is_broken());
+        assert_eq!(missing_st.short_label(), "404");
+
+        let blocked_st = detail
+            .status_for_url(&blocked_head_url)
+            .expect("405 fallback to GET probed automatically");
+        assert_eq!(blocked_st.source, Some(LinkStatusSource::HeadProbe));
+        assert_eq!(blocked_st.status_code, Some(200));
+        assert_eq!(blocked_st.short_label(), "200");
+
+        // External link on a loopback fixture crawl is skipped by automatic probing.
+        assert!(
+            detail
+                .status_for_url("https://never-contacted.invalid/ext")
+                .is_none()
+        );
+
+        // Explicit probe_urls_for_run works on demand and updates link_probes cleanly.
+        let manual = app
+            .probe_urls_for_run(run_id, vec![redirect_url.clone(), missing_url.clone()])
+            .expect("manual probe");
+        assert_eq!(manual.len(), 2);
+        assert_eq!(manual[0].initial_status_code, Some(301));
+        assert_eq!(manual[0].status_code, 200);
+        assert_eq!(manual[1].status_code, 404);
+    }
+
+    #[test]
+    fn demo_seeders_surface_redirect_broken_and_probed_link_statuses() {
+        // 1. Sounding demo: /products/trail-runner-v4 exposes crawled 301->200, crawled 404, and probed external 301->200.
+        let shop_app = AppHandle::open_in_memory().expect("shop app");
+        let shop_run = shop_app.seed_sounding_demo_run(false).expect("sounding");
+        let prod_id = shop_app
+            .find_page_id_by_url(shop_run, "https://example-shop.test/products/trail-runner-v4")
+            .expect("find")
+            .expect("prod exists");
+        let prod_detail = shop_app
+            .inspect_page(prod_id)
+            .expect("inspect")
+            .expect("exists");
+
+        let promo = prod_detail
+            .status_for_url("https://example-shop.test/promo/winter-clearance")
+            .expect("promo redirect");
+        assert_eq!(promo.source, Some(LinkStatusSource::CrawledRun));
+        assert_eq!(promo.short_label(), "301 -> 200");
+        assert!(promo.is_redirect());
+
+        let broken = prod_detail
+            .status_for_url("https://example-shop.test/blog/legacy-marathon-checklist")
+            .expect("broken link");
+        assert_eq!(broken.source, Some(LinkStatusSource::CrawledRun));
+        assert_eq!(broken.short_label(), "404");
+        assert!(broken.is_broken());
+
+        let ext = prod_detail
+            .status_for_url("https://docs.runnerslab.example/wet-traction-report")
+            .expect("external probed link");
+        assert_eq!(ext.source, Some(LinkStatusSource::HeadProbe));
+        assert_eq!(ext.short_label(), "301 -> 200");
+        assert!(ext.is_redirect());
+
+        // 2. Multi-run history demo: Run #5 resolves /blog/old-broken-promo via PreviousRun (404)
+        // plus probed external 301 -> 200.
+        let hist_app = AppHandle::open_in_memory().expect("hist app");
+        let latest_run = hist_app.seed_multi_run_history_demo().expect("history");
+        let hist_prod_id = hist_app
+            .find_page_id_by_url(
+                latest_run,
+                "https://example-shop.test/products/trail-runner-v4",
+            )
+            .expect("find")
+            .expect("exists");
+        let hist_detail = hist_app
+            .inspect_page(hist_prod_id)
+            .expect("inspect")
+            .expect("exists");
+        let prev_404 = hist_detail
+            .status_for_url("https://example-shop.test/blog/old-broken-promo")
+            .expect("previous run 404");
+        assert_eq!(prev_404.source, Some(LinkStatusSource::PreviousRun));
+        assert_eq!(prev_404.short_label(), "404");
+        assert!(prev_404.is_broken());
+
+        let hist_ext = hist_detail
+            .status_for_url("https://docs.runnerslab.example/wet-traction-report")
+            .expect("probed external");
+        assert_eq!(hist_ext.source, Some(LinkStatusSource::HeadProbe));
+        assert_eq!(hist_ext.short_label(), "301 -> 200");
     }
 }

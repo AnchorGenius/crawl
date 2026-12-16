@@ -31,7 +31,6 @@ pub fn detail_schema_view(
     let mut stack = col()
         .key("detail-schema-stack")
         .w_full()
-        .max_w(1200.0)
         .pr(if vp.is_stacked() { 0.0 } else { 6.0 })
         .pb(10.0)
         .gap(vp.gap())
@@ -121,7 +120,6 @@ fn empty_schema_state(
 
     let card = card_col("detail-schema-empty", s.dark, p)
         .w_full()
-        .max_w(1200.0)
         .padding(20.0)
         .gap(10.0)
         .child(

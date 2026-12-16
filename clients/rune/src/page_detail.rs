@@ -2,11 +2,12 @@ use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crawl_app_api::{
-    ChangeDirection, CheckStatus, CloudConnectionState, ContentAnalysis, InkwakePalette, OpenHint,
-    PageChangeItem, PageDigest, PageHistoryReport, PageInspectorData, PageRunDelta,
-    PageRunSnapshot, PageSection, PaneSlot, PathHop, Rgba8, SchemaDiff, SchemaDiffKind,
-    SectionDiff, SectionDiffKind, StructuredDataAnalysis, VerdictTone, WorkspaceRoute,
-    format_relative_unix_ms, format_unix_ms_short, short_url_path,
+    ChangeDirection, CheckStatus, CloudConnectionState, ContentAnalysis, InkwakePalette,
+    LinkStatusInfo, OpenHint, PageChangeItem, PageDigest, PageHistoryReport, PageInspectorData,
+    PageRunDelta, PageRunSnapshot, PageSection, PaneSlot, PathHop, Rgba8, SchemaDiff,
+    SchemaDiffKind, SectionDiff, SectionDiffKind, StructuredDataAnalysis, VerdictTone,
+    WorkspaceRoute, format_relative_unix_ms, format_unix_ms_short, short_host_label,
+    short_url_path,
 };
 use rune::shape::{LineCap, Shape};
 use rune::{Color, Cursor, El, canvas_with, col, el, row, spacer, text};
@@ -17,10 +18,40 @@ use crate::schema_view;
 use crate::theme::{
     LayoutTier, SCROLLBAR_GUTTER, TY_BODY, TY_CARD_TITLE, TY_EYEBROW, TY_HERO, TY_LABEL,
     TY_MONO_SM, TY_PAGE_TITLE, TY_SERP_TITLE, TY_URL_HERO, ViewportLayout, action_button,
-    calm_heading, card_col, health_ring_gauge, hero_card_col, hero_pill, pane_scroll_key, rgba,
-    section_heading, status_badge, vscroll_keyed, with_alpha,
+    calm_heading, card_col, health_ring_gauge, hero_card_col, hero_pill, link_status_badge,
+    pane_scroll_key, pill, rgba, section_heading, status_badge, vscroll_keyed, with_alpha,
 };
-use crate::{State, UnlockIntent};
+use crate::{OutlinkFilter, State, UnlockIntent};
+
+#[derive(Clone, Copy, Debug, Default)]
+struct OutlinkPulseCounts {
+    ok: usize,
+    redirects: usize,
+    broken: usize,
+    unchecked: usize,
+}
+
+fn outlink_pulse_counts(detail: &PageInspectorData) -> OutlinkPulseCounts {
+    let mut c = OutlinkPulseCounts::default();
+    for l in &detail.outlinks {
+        match detail.status_for_url(&l.target_url) {
+            Some(st) if st.is_broken() => c.broken += 1,
+            Some(st) if st.is_redirect() => c.redirects += 1,
+            Some(st) if st.is_known() => c.ok += 1,
+            _ => c.unchecked += 1,
+        }
+    }
+    c
+}
+
+fn outlink_sort_priority(status: Option<&LinkStatusInfo>) -> u8 {
+    match status {
+        Some(st) if st.is_broken() => 0,
+        Some(st) if st.is_redirect() => 1,
+        Some(st) if st.is_known() => 2,
+        _ => 3,
+    }
+}
 
 fn now_unix_ms() -> i64 {
     SystemTime::now()
@@ -156,7 +187,7 @@ pub fn page_detail_view(
     let show_bot_path = hops.len() >= 2 || (s.detail_show_all_tech && !hops.is_empty());
 
     let nav_bar = detail_top_nav(s, route, detail, via_url, pane, p, vp);
-    let masthead = detail_masthead(s, detail, &digest, history, pane, p, vp);
+    let masthead = detail_masthead(s, detail, &digest, history, section, pane, p, vp);
     let section_tabs = detail_section_tabs_bar(
         detail,
         history,
@@ -183,7 +214,8 @@ pub fn page_detail_view(
             PageSection::Overview => {
                 flow = flow
                     .child(detail_attention_card(s, detail, &digest, history, pane, p))
-                    .child(detail_snippet_and_directives_card(s, detail, p));
+                    .child(detail_snippet_and_directives_card(s, detail, p))
+                    .child(detail_links_preview_card(s, detail, pane, p, vp));
                 if history.snapshots.len() >= 2 {
                     flow = flow.child(detail_evolution_preview_card(s, detail, history, pane, p));
                 }
@@ -199,15 +231,31 @@ pub fn page_detail_view(
                                     .min_w(0.0),
                             )
                             .child(
-                                detail_cloud_card(s, detail, pane, p)
-                                    .grow(0.9)
-                                    .shrink()
-                                    .min_w(0.0),
+                                detail_pulse_card(
+                                    s,
+                                    detail,
+                                    cached.content.as_ref(),
+                                    cached.structured.as_ref(),
+                                    pane,
+                                    p,
+                                )
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
                             ),
                     );
+                    flow = flow.child(detail_cloud_card(s, detail, pane, p));
                 } else {
                     flow = flow
                         .child(detail_telemetry_card(s, detail, hops, history, pane, p))
+                        .child(detail_pulse_card(
+                            s,
+                            detail,
+                            cached.content.as_ref(),
+                            cached.structured.as_ref(),
+                            pane,
+                            p,
+                        ))
                         .child(detail_cloud_card(s, detail, pane, p));
                 }
                 if show_bot_path {
@@ -278,8 +326,19 @@ pub fn page_detail_view(
                 show_bot_path,
                 pane,
                 p,
+                vp,
             ))
-            .child(detail_right_column(s, detail, hops, history, pane, p, vp)),
+            .child(detail_right_column(
+                s,
+                detail,
+                hops,
+                history,
+                cached.content.as_ref(),
+                cached.structured.as_ref(),
+                pane,
+                p,
+                vp,
+            )),
         PageSection::Content => content_view::detail_content_structure_view(
             s,
             detail,
@@ -329,13 +388,13 @@ fn detail_top_nav(
         .center_y()
         .child(
             action_button("detail-prev-page", "< Prev", false, p)
-                .h(26.0)
+                .h(24.0)
                 .px(8.0)
                 .on_press(move |s: &mut State| s.step_page_in_pane(pane, -1)),
         )
         .child(
             action_button("detail-next-page", "Next >", false, p)
-                .h(26.0)
+                .h(24.0)
                 .px(8.0)
                 .on_press(move |s: &mut State| s.step_page_in_pane(pane, 1)),
         );
@@ -343,7 +402,7 @@ fn detail_top_nav(
     if !s.workspace.is_split() && vp.width >= 820.0 {
         right = right.child(
             action_button("detail-compare-split", "|| Compare", false, p)
-                .h(26.0)
+                .h(24.0)
                 .px(9.0)
                 .on_press(move |s: &mut State| s.compare_page_in_split(pane)),
         );
@@ -362,7 +421,7 @@ fn detail_top_nav(
             !s.workspace.is_split(),
             p,
         )
-        .h(26.0)
+        .h(24.0)
         .px(10.0)
         .on_press(move |s: &mut State| {
             s.reverify_single_page(url_verify.clone());
@@ -381,6 +440,7 @@ fn detail_masthead(
     detail: &PageInspectorData,
     digest: &PageDigest,
     history: &PageHistoryReport,
+    section: PageSection,
     pane: PaneSlot,
     p: InkwakePalette,
     vp: ViewportLayout,
@@ -432,19 +492,39 @@ fn detail_masthead(
         .border(1.0, role_border)
         .child(text(digest.role_label.clone()).font(TY_MONO_SM).color(role_fg));
 
+    let mut title_btn = row()
+        .key("detail-hero-title-btn")
+        .role("button")
+        .label("Return to Digest & Audit overview")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .shrink()
+        .min_w(0.0)
+        .px(4.0)
+        .py(1.0)
+        .radius(5.0)
+        .hover_fill(rgba(p.sunk))
+        .on_press(move |s: &mut State| {
+            s.set_page_section_in_pane(pane, PageSection::Overview);
+        })
+        .child(
+            text(page_title.to_owned())
+                .font(TY_PAGE_TITLE)
+                .color(rgba(p.ink))
+                .shrink()
+                .truncate(),
+        );
+    if section != PageSection::Overview {
+        title_btn = title_btn.border_sides([0.0, 0.0, 1.0, 0.0], with_alpha(p.sea, 0.42));
+    }
+
     let mut headline_row = row()
         .w_full()
         .gap(8.0)
         .center_y()
         .child(status_badge(row_d.status_code, row_d.redirect_hops, p))
-        .child(
-            text(page_title.to_owned())
-                .font(TY_PAGE_TITLE)
-                .color(rgba(p.ink))
-                .grow(1.0)
-                .shrink()
-                .truncate(),
-        )
+        .child(title_btn)
+        .child(spacer())
         .child(role_pill);
 
     if history.snapshots.len() >= 2 && vp.width >= 720.0 {
@@ -797,6 +877,51 @@ fn detail_section_tabs_bar(
         tab("detail-tab-schema", schema_label, PageSection::Schema)
     };
 
+    let compact_tabs = vp.width < 720.0;
+    let inlinks_label = if compact_tabs {
+        format!("Inlinks ({})", detail.inlinks.len())
+    } else {
+        format!("Incoming Links ({})", detail.inlinks.len())
+    };
+    let out_pulse = outlink_pulse_counts(detail);
+    let out_base = if compact_tabs {
+        "Outlinks"
+    } else {
+        "Outgoing Links"
+    };
+    let outlinks_label = if out_pulse.broken > 0 {
+        format!("{out_base} ({} · !)", detail.outlinks.len())
+    } else {
+        format!("{out_base} ({})", detail.outlinks.len())
+    };
+    let outlinks_tab = if section == PageSection::Outlinks {
+        tab("detail-tab-outlinks", outlinks_label, PageSection::Outlinks)
+    } else if out_pulse.broken > 0 || out_pulse.redirects > 0 {
+        let (soft, fg) = if out_pulse.broken > 0 {
+            (p.coral_soft, p.coral)
+        } else {
+            (p.warn_soft, p.warn)
+        };
+        el().key("detail-tab-outlinks")
+            .role("button")
+            .label(outlinks_label.clone())
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .h(28.0)
+            .px(if vp.is_compact() { 8.0 } else { 11.0 })
+            .center()
+            .radius(999.0)
+            .fill(rgba(soft))
+            .border(1.0, with_alpha(fg, 0.65))
+            .hover_fill(rgba(p.sunk))
+            .on_press(move |s: &mut State| {
+                s.set_page_section_in_pane(pane, PageSection::Outlinks);
+            })
+            .child(text(outlinks_label).font(TY_LABEL).color(rgba(fg)))
+    } else {
+        tab("detail-tab-outlinks", outlinks_label, PageSection::Outlinks)
+    };
+
     let mut bar = row()
         .key("detail-section-tabs")
         .w_full()
@@ -823,22 +948,10 @@ fn detail_section_tabs_bar(
                 .child(schema_tab)
                 .child(tab(
                     "detail-tab-inlinks",
-                    if vp.is_compact() {
-                        format!("In ({})", detail.inlinks.len())
-                    } else {
-                        format!("Incoming ({})", detail.inlinks.len())
-                    },
+                    inlinks_label,
                     PageSection::Inlinks,
                 ))
-                .child(tab(
-                    "detail-tab-outlinks",
-                    if vp.is_compact() {
-                        format!("Out ({})", detail.outlinks.len())
-                    } else {
-                        format!("Outgoing ({})", detail.outlinks.len())
-                    },
-                    PageSection::Outlinks,
-                ))
+                .child(outlinks_tab)
                 .child(tab(
                     "detail-tab-history",
                     format!("History ({run_count})"),
@@ -865,6 +978,7 @@ fn detail_overview_left(
     show_bot_path: bool,
     pane: PaneSlot,
     p: InkwakePalette,
+    vp: ViewportLayout,
 ) -> El {
     let mut stack = col()
         .w_full()
@@ -872,7 +986,8 @@ fn detail_overview_left(
         .pb(6.0)
         .gap(14.0)
         .child(detail_attention_card(s, detail, digest, history, pane, p))
-        .child(detail_snippet_and_directives_card(s, detail, p));
+        .child(detail_snippet_and_directives_card(s, detail, p))
+        .child(detail_links_preview_card(s, detail, pane, p, vp));
 
     if show_bot_path {
         stack = stack.child(detail_bot_path_card(s, hops, pane, p));
@@ -887,6 +1002,262 @@ fn detail_overview_left(
         pane_scroll_key("detail-left-scroll", pane),
         p,
     )
+}
+
+/// Dense, calm 2-column Link Health Preview card sitting below Search Snippet on Digest & Audit.
+/// Surfaces up to 6 incoming links on the left and up to 6 priority-sorted outgoing links
+/// (4xx/5xx broken first, then 3xx redirects, then 2xx/unchecked) on the right.
+fn detail_links_preview_card(
+    s: &State,
+    detail: &PageInspectorData,
+    pane: PaneSlot,
+    p: InkwakePalette,
+    vp: ViewportLayout,
+) -> El {
+    let divider = with_alpha(p.line_soft, 0.42);
+
+    // Left column: Incoming Links (up to 6)
+    let mut in_list = col().w_full().gap(4.0);
+    if detail.inlinks.is_empty() {
+        in_list = in_list.child(
+            el().w_full()
+                .px(10.0)
+                .py(8.0)
+                .radius(6.0)
+                .fill(rgba(p.sunk))
+                .child(
+                    text("Zero crawled internal pages link here.")
+                        .font(TY_MONO_SM)
+                        .color(with_alpha(p.muted, 0.80)),
+                ),
+        );
+    } else {
+        for (idx, inl) in detail.inlinks.iter().take(6).enumerate() {
+            let src_url = inl.source_url.clone();
+            let short_src = short_url_path(&inl.source_url);
+            let anchor = if inl.anchor_text.trim().is_empty() {
+                "(no anchor)".to_owned()
+            } else {
+                format!("\"{}\"", inl.anchor_text.trim())
+            };
+            in_list = in_list.child(
+                row()
+                    .key(format!("preview-inlink-{idx}"))
+                    .role("button")
+                    .label(format!("Inspect source {}", inl.source_url))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .px(7.0)
+                    .py(5.0)
+                    .gap(7.0)
+                    .center_y()
+                    .radius(6.0)
+                    .hover_fill(rgba(p.sunk))
+                    .on_press(move |s: &mut State| {
+                        s.open_page_by_url_in_pane(pane, &src_url, OpenHint::Auto);
+                    })
+                    .child(link_status_badge(Some(&inl.status), p))
+                    .child(
+                        text(short_src)
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.ink))
+                            .grow(1.1)
+                            .shrink()
+                            .truncate(),
+                    )
+                    .child(
+                        text(anchor)
+                            .font(TY_MONO_SM)
+                            .color(with_alpha(p.muted, 0.82))
+                            .grow(0.9)
+                            .shrink()
+                            .truncate(),
+                    ),
+            );
+        }
+    }
+
+    let inlinks_col = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(7.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(6.0)
+                .child(calm_heading(
+                    format!("Incoming Links ({})", detail.inlinks.len()),
+                    p,
+                ))
+                .child(
+                    el().key("preview-view-all-inlinks")
+                        .role("button")
+                        .label("View all incoming links")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .hover_fill(rgba(p.sea_soft))
+                        .on_press(move |s: &mut State| {
+                            s.set_page_section_in_pane(pane, PageSection::Inlinks);
+                        })
+                        .child(text("View all ->").font(TY_MONO_SM).color(rgba(p.sea))),
+                ),
+        )
+        .child(in_list);
+
+    // Right column: Outgoing Links (up to 6, priority-sorted: 4xx/5xx -> 3xx -> 2xx -> unchecked)
+    let mut sorted_out: Vec<_> = detail.outlinks.iter().enumerate().collect();
+    sorted_out.sort_by_key(|(orig_idx, l)| {
+        (
+            outlink_sort_priority(detail.status_for_url(&l.target_url)),
+            *orig_idx,
+        )
+    });
+
+    let mut out_list = col().w_full().gap(4.0);
+    if sorted_out.is_empty() {
+        out_list = out_list.child(
+            el().w_full()
+                .px(10.0)
+                .py(8.0)
+                .radius(6.0)
+                .fill(rgba(p.sunk))
+                .child(
+                    text("No outgoing links extracted from this page.")
+                        .font(TY_MONO_SM)
+                        .color(with_alpha(p.muted, 0.80)),
+                ),
+        );
+    } else {
+        for (idx, (_orig, outl)) in sorted_out.into_iter().take(6).enumerate() {
+            let st = detail.status_for_url(&outl.target_url);
+            let display_target = if outl.is_internal {
+                short_url_path(&outl.target_url)
+            } else {
+                format!(
+                    "{}{}",
+                    short_host_label(&outl.target_url),
+                    short_url_path(&outl.target_url)
+                )
+            };
+            let mut row_el = row()
+                .key(format!("preview-outlink-{idx}"))
+                .w_full()
+                .px(7.0)
+                .py(5.0)
+                .gap(7.0)
+                .center_y()
+                .radius(6.0);
+            if outl.is_internal {
+                let tgt_url = outl.target_url.clone();
+                row_el = row_el
+                    .role("button")
+                    .label(format!("Inspect target {}", outl.target_url))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .hover_fill(rgba(p.sunk))
+                    .on_press(move |s: &mut State| {
+                        s.open_page_by_url_in_pane(pane, &tgt_url, OpenHint::Auto);
+                    });
+            }
+            out_list = out_list.child(
+                row_el
+                    .child(link_status_badge(st, p))
+                    .child(
+                        text(display_target)
+                            .font(TY_MONO_SM)
+                            .color(if outl.is_internal {
+                                rgba(p.ink)
+                            } else {
+                                rgba(p.ink2)
+                            })
+                            .grow(1.0)
+                            .shrink()
+                            .truncate(),
+                    )
+                    .child(
+                        el().px(5.5)
+                            .py(1.5)
+                            .radius(4.0)
+                            .fill(if outl.is_internal {
+                                rgba(p.sea_soft)
+                            } else {
+                                rgba(p.sunk)
+                            })
+                            .child(
+                                text(if outl.is_internal { "INT" } else { "EXT" })
+                                    .font(TY_EYEBROW)
+                                    .color(if outl.is_internal {
+                                        rgba(p.sea)
+                                    } else {
+                                        with_alpha(p.muted, 0.78)
+                                    }),
+                            ),
+                    ),
+            );
+        }
+    }
+
+    let outlinks_col = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(7.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(6.0)
+                .child(calm_heading(
+                    format!("Outgoing Links ({})", detail.outlinks.len()),
+                    p,
+                ))
+                .child(
+                    el().key("preview-view-all-outlinks")
+                        .role("button")
+                        .label("View all outgoing links")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .hover_fill(rgba(p.sea_soft))
+                        .on_press(move |s: &mut State| {
+                            s.set_page_section_in_pane(pane, PageSection::Outlinks);
+                        })
+                        .child(text("View all ->").font(TY_MONO_SM).color(rgba(p.sea))),
+                ),
+        )
+        .child(out_list);
+
+    let body = if vp.width >= 880.0 {
+        row()
+            .w_full()
+            .gap(14.0)
+            .child(inlinks_col)
+            .child(el().w(1.0).h_full().fill(divider))
+            .child(outlinks_col)
+    } else {
+        col()
+            .w_full()
+            .gap(12.0)
+            .child(inlinks_col)
+            .child(el().w_full().h(1.0).fill(divider))
+            .child(outlinks_col)
+    };
+
+    card_col("detail-links-preview-card", s.dark, p)
+        .w_full()
+        .padding(14.0)
+        .gap(8.0)
+        .child(body)
 }
 
 /// THE SINGLE FOCAL CARD OF PAGE DETAIL:
@@ -1684,22 +2055,34 @@ fn detail_redirect_card(s: &State, detail: &PageInspectorData, p: InkwakePalette
         .child(hops_col)
 }
 
-/// Right Rail: Calm supporting telemetry + optional multi-crawl evolution + whisper-quiet cloud sync.
+/// Right Rail: Calm supporting telemetry + content/schema/links pulse + optional evolution + cloud sync.
+#[allow(clippy::too_many_arguments)]
 fn detail_right_column(
     s: &State,
     detail: &PageInspectorData,
     hops: &[PathHop],
     history: &PageHistoryReport,
+    content: Option<&ContentAnalysis>,
+    structured: Option<&StructuredDataAnalysis>,
     pane: PaneSlot,
     p: InkwakePalette,
     vp: ViewportLayout,
 ) -> El {
+    let rail_w = if vp.width >= 1340.0 {
+        360.0
+    } else if vp.width >= 1120.0 {
+        310.0
+    } else {
+        280.0
+    };
+
     let mut rail = col()
         .w_full()
         .pr(6.0)
         .pb(6.0)
         .gap(12.0)
-        .child(detail_telemetry_card(s, detail, hops, history, pane, p));
+        .child(detail_telemetry_card(s, detail, hops, history, pane, p))
+        .child(detail_pulse_card(s, detail, content, structured, pane, p));
 
     if history.snapshots.len() >= 2 {
         rail = rail.child(detail_evolution_preview_card(s, detail, history, pane, p));
@@ -1707,12 +2090,223 @@ fn detail_right_column(
 
     vscroll_keyed(
         rail.child(detail_cloud_card(s, detail, pane, p))
-            .w(vp.rail_width().max(326.0))
+            .w(rail_w)
             .h_full()
             .min_h(0.0),
         pane_scroll_key("detail-right-scroll", pane),
         p,
     )
+}
+
+/// Compact Right-Rail summary card linking directly to Content, Schema & Rich, and Outgoing Links.
+fn detail_pulse_card(
+    s: &State,
+    detail: &PageInspectorData,
+    content: Option<&ContentAnalysis>,
+    structured: Option<&StructuredDataAnalysis>,
+    pane: PaneSlot,
+    p: InkwakePalette,
+) -> El {
+    let divider = with_alpha(p.line_soft, 0.38);
+
+    // 1. Content summary
+    let (content_txt, content_c) = match content.filter(|c| c.has_source_html) {
+        Some(ca) => (
+            format!(
+                "{}% signal · {} sections · {}w",
+                ca.signal_ratio_pct,
+                ca.sections.len(),
+                ca.body_words
+            ),
+            if ca.signal_ratio_pct < 50 {
+                rgba(p.warn)
+            } else {
+                rgba(p.ink2)
+            },
+        ),
+        None => (
+            format!("{}w · {} headings", detail.row.word_count, detail.heading_count),
+            with_alpha(p.muted, 0.84),
+        ),
+    };
+
+    // 2. Schema & Rich summary
+    let (schema_txt, schema_c) = match structured.filter(|sd| sd.has_source_html) {
+        Some(sd) if sd.syntax_error_count > 0 => (
+            format!(
+                "{}/100 · {} syntax error{}",
+                sd.health_score,
+                sd.syntax_error_count,
+                if sd.syntax_error_count == 1 { "" } else { "s" }
+            ),
+            rgba(p.coral),
+        ),
+        Some(sd) => {
+            let rich_n = sd.eligible_rich_count();
+            let c = if sd.error_count() > 0 {
+                rgba(p.coral)
+            } else if sd.warning_count() > 0 {
+                rgba(p.warn)
+            } else {
+                rgba(p.good)
+            };
+            (
+                format!(
+                    "{}/100 · {} entities · {} rich",
+                    sd.health_score,
+                    sd.entities.len(),
+                    rich_n
+                ),
+                c,
+            )
+        }
+        None => {
+            if !detail.json_ld_types.is_empty() {
+                (
+                    format!("{} JSON-LD type(s)", detail.json_ld_types.len()),
+                    rgba(p.ink2),
+                )
+            } else {
+                ("No structured data parsed".to_owned(), with_alpha(p.muted, 0.80))
+            }
+        }
+    };
+
+    // 3. Link Health summary (highlights 3xx in amber and 4xx in coral)
+    let pulse = outlink_pulse_counts(detail);
+    let mut link_spans = row().w_full().gap(5.0).center_y();
+    if detail.outlinks.is_empty() {
+        link_spans = link_spans.child(
+            text("0 outgoing links")
+                .font(TY_MONO_SM)
+                .color(with_alpha(p.muted, 0.80)),
+        );
+    } else {
+        let mut need_sep = false;
+        let push_sep = |r: El| {
+            r.child(
+                text("·")
+                    .font(TY_MONO_SM)
+                    .color(with_alpha(p.muted, 0.60)),
+            )
+        };
+        if pulse.ok > 0 || (pulse.redirects == 0 && pulse.broken == 0 && pulse.unchecked == 0) {
+            link_spans = link_spans.child(
+                text(format!("{} ok", pulse.ok))
+                    .font(TY_MONO_SM)
+                    .color(if pulse.ok > 0 {
+                        rgba(p.good)
+                    } else {
+                        with_alpha(p.muted, 0.78)
+                    }),
+            );
+            need_sep = true;
+        }
+        if pulse.redirects > 0 {
+            if need_sep {
+                link_spans = push_sep(link_spans);
+            }
+            link_spans = link_spans.child(
+                text(format!("{} 3xx", pulse.redirects))
+                    .font(TY_MONO_SM)
+                    .color(rgba(p.warn)),
+            );
+            need_sep = true;
+        }
+        if pulse.broken > 0 {
+            if need_sep {
+                link_spans = push_sep(link_spans);
+            }
+            link_spans = link_spans.child(
+                text(format!("{} 4xx", pulse.broken))
+                    .font(TY_MONO_SM)
+                    .color(rgba(p.coral)),
+            );
+            need_sep = true;
+        }
+        if pulse.unchecked > 0 {
+            if need_sep {
+                link_spans = push_sep(link_spans);
+            }
+            link_spans = link_spans.child(
+                text(format!("{} unchecked", pulse.unchecked))
+                    .font(TY_MONO_SM)
+                    .color(with_alpha(p.muted, 0.78)),
+            );
+        }
+    }
+
+    let pulse_row = |key: &'static str,
+                     eyebrow: &'static str,
+                     a11y: &'static str,
+                     target: PageSection,
+                     body: El| {
+        col()
+            .key(key)
+            .role("button")
+            .label(a11y)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .w_full()
+            .px(8.0)
+            .py(6.0)
+            .gap(3.0)
+            .radius(6.0)
+            .hover_fill(rgba(p.sunk))
+            .on_press(move |s: &mut State| {
+                s.set_page_section_in_pane(pane, target);
+            })
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .child(
+                        text(eyebrow)
+                            .font(TY_EYEBROW)
+                            .color(with_alpha(p.muted, 0.82)),
+                    )
+                    .child(text("->").font(TY_MONO_SM).color(rgba(p.sea))),
+            )
+            .child(body)
+    };
+
+    card_col("detail-pulse-card", s.dark, p)
+        .w_full()
+        .padding(14.0)
+        .gap(6.0)
+        .child(calm_heading("Content, Schema & Links Pulse", p))
+        .child(pulse_row(
+            "pulse-jump-content",
+            "CONTENT",
+            "Open Content Structure tab",
+            PageSection::Content,
+            text(content_txt)
+                .font(TY_MONO_SM)
+                .color(content_c)
+                .w_full()
+                .truncate(),
+        ))
+        .child(el().w_full().h(1.0).fill(divider))
+        .child(pulse_row(
+            "pulse-jump-schema",
+            "SCHEMA & RICH",
+            "Open Schema & Rich Results tab",
+            PageSection::Schema,
+            text(schema_txt)
+                .font(TY_MONO_SM)
+                .color(schema_c)
+                .w_full()
+                .truncate(),
+        ))
+        .child(el().w_full().h(1.0).fill(divider))
+        .child(pulse_row(
+            "pulse-jump-links",
+            "LINK HEALTH",
+            "Open Outgoing Links tab",
+            PageSection::Outlinks,
+            link_spans,
+        ))
 }
 
 /// Consolidated Right-Rail Telemetry Card:
@@ -3100,6 +3694,12 @@ fn detail_full_inlinks_view(
                             .truncate(),
                     )
                     .child(
+                        row()
+                            .w(98.0)
+                            .center_y()
+                            .child(link_status_badge(Some(&inl.status), p)),
+                    )
+                    .child(
                         text(format!("\"{anchor}\""))
                             .font(TY_BODY)
                             .color(rgba(p.ink2))
@@ -3175,6 +3775,12 @@ fn detail_full_inlinks_view(
                         .grow(1.4),
                 )
                 .child(
+                    text("STATUS")
+                        .font(TY_EYEBROW)
+                        .color(rgba(p.muted))
+                        .w(98.0),
+                )
+                .child(
                     text("ANCHOR TEXT")
                         .font(TY_EYEBROW)
                         .color(rgba(p.muted))
@@ -3194,7 +3800,7 @@ fn detail_full_inlinks_view(
         ))
 }
 
-/// Full-width dedicated Outgoing Links tab table.
+/// Full-width dedicated Outgoing Links tab table with HTTP status column, filters, and live HEAD probing.
 fn detail_full_outlinks_view(
     s: &State,
     detail: &PageInspectorData,
@@ -3202,8 +3808,53 @@ fn detail_full_outlinks_view(
     p: InkwakePalette,
 ) -> El {
     let divider = with_alpha(p.line_soft, 0.42);
+    let total_count = detail.outlinks.len();
     let internal_count = detail.outlinks.iter().filter(|l| l.is_internal).count();
-    let external_count = detail.outlinks.len().saturating_sub(internal_count);
+    let external_count = total_count.saturating_sub(internal_count);
+    let redirect_count = detail
+        .outlinks
+        .iter()
+        .filter(|l| {
+            detail
+                .status_for_url(&l.target_url)
+                .is_some_and(LinkStatusInfo::is_redirect)
+        })
+        .count();
+    let broken_count = detail
+        .outlinks
+        .iter()
+        .filter(|l| {
+            detail
+                .status_for_url(&l.target_url)
+                .is_some_and(LinkStatusInfo::is_broken)
+        })
+        .count();
+    let unchecked_count = detail
+        .outlinks
+        .iter()
+        .filter(|l| {
+            !detail
+                .status_for_url(&l.target_url)
+                .is_some_and(LinkStatusInfo::is_known)
+        })
+        .count();
+
+    let active_filter = s.outlink_filter;
+    let filtered: Vec<_> = detail
+        .outlinks
+        .iter()
+        .filter(|l| {
+            let st = detail.status_for_url(&l.target_url);
+            match active_filter {
+                OutlinkFilter::All => true,
+                OutlinkFilter::Redirects => st.is_some_and(LinkStatusInfo::is_redirect),
+                OutlinkFilter::Broken => st.is_some_and(LinkStatusInfo::is_broken),
+                OutlinkFilter::Internal => l.is_internal,
+                OutlinkFilter::External => !l.is_internal,
+                OutlinkFilter::Unchecked => !st.is_some_and(LinkStatusInfo::is_known),
+            }
+        })
+        .collect();
 
     let mut list = col().w_full().gap(1.0);
     if detail.outlinks.is_empty() {
@@ -3218,11 +3869,24 @@ fn detail_full_outlinks_view(
                         .color(rgba(p.muted)),
                 ),
         );
+    } else if filtered.is_empty() {
+        list = list.child(
+            el().w_full()
+                .padding(18.0)
+                .radius(8.0)
+                .fill(rgba(p.sunk))
+                .child(
+                    text("No outgoing links match this filter.")
+                        .font(TY_LABEL)
+                        .color(rgba(p.muted)),
+                ),
+        );
     } else {
-        for (idx, outl) in detail.outlinks.iter().take(120).enumerate() {
+        for (idx, outl) in filtered.into_iter().take(120).enumerate() {
             if idx > 0 {
                 list = list.child(el().w_full().h(1.0).fill(divider));
             }
+            let st = detail.status_for_url(&outl.target_url);
             let tgt_url = outl.target_url.clone();
             let is_int = outl.is_internal;
             let anchor = if outl.anchor_text.trim().is_empty() {
@@ -3235,6 +3899,40 @@ fn detail_full_outlinks_view(
             } else {
                 outl.rel.trim().to_owned()
             };
+            let redirect_final = st
+                .filter(|x| x.is_redirect())
+                .and_then(|x| x.final_url.as_deref())
+                .filter(|fu| !fu.is_empty() && *fu != outl.target_url.as_str());
+
+            let target_cell = if let Some(fin) = redirect_final {
+                col()
+                    .grow(1.4)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        text(outl.target_url.clone())
+                            .font(TY_MONO_SM)
+                            .color(if is_int { rgba(p.ink) } else { rgba(p.muted) })
+                            .w_full()
+                            .truncate(),
+                    )
+                    .child(
+                        text(format!("-> {fin}"))
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.warn))
+                            .w_full()
+                            .truncate(),
+                    )
+            } else {
+                text(outl.target_url.clone())
+                    .font(TY_MONO_SM)
+                    .color(if is_int { rgba(p.ink) } else { rgba(p.muted) })
+                    .grow(1.4)
+                    .shrink()
+                    .truncate()
+            };
+
             let mut row_el = row()
                 .key(format!("full-outlink-{idx}"))
                 .w_full()
@@ -3256,13 +3954,12 @@ fn detail_full_outlinks_view(
             }
             list = list.child(
                 row_el
+                    .child(target_cell)
                     .child(
-                        text(outl.target_url.clone())
-                            .font(TY_MONO_SM)
-                            .color(if is_int { rgba(p.ink) } else { rgba(p.muted) })
-                            .grow(1.4)
-                            .shrink()
-                            .truncate(),
+                        row()
+                            .w(104.0)
+                            .center_y()
+                            .child(link_status_badge(st, p)),
                     )
                     .child(
                         text(format!("\"{anchor}\""))
@@ -3306,6 +4003,113 @@ fn detail_full_outlinks_view(
         }
     }
 
+    let filter_pill = |key: &'static str,
+                       lbl: String,
+                       target: OutlinkFilter,
+                       accent: Rgba8,
+                       accent_soft: Rgba8,
+                       emphasize: bool| {
+        let is_active = active_filter == target;
+        if emphasize && !is_active {
+            el().key(key)
+                .role("button")
+                .label(lbl.clone())
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .h(24.0)
+                .px(9.0)
+                .center()
+                .radius(999.0)
+                .fill(rgba(accent_soft))
+                .border(1.0, with_alpha(accent, 0.55))
+                .hover_fill(rgba(p.sunk))
+                .on_press(move |s: &mut State| s.set_outlink_filter(target))
+                .child(text(lbl).font(TY_LABEL).color(rgba(accent)))
+        } else {
+            pill(key, &lbl, is_active, accent, accent_soft, p)
+                .h(24.0)
+                .px(9.0)
+                .on_press(move |s: &mut State| s.set_outlink_filter(target))
+        }
+    };
+
+    let filter_bar = row()
+        .key("outlinks-filter-bar")
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(filter_pill(
+            "outlink-filter-all",
+            format!("All ({total_count})"),
+            OutlinkFilter::All,
+            p.sea,
+            p.sea_soft,
+            false,
+        ))
+        .child(filter_pill(
+            "outlink-filter-redirects",
+            format!("3xx Redirects ({redirect_count})"),
+            OutlinkFilter::Redirects,
+            p.warn,
+            p.warn_soft,
+            redirect_count > 0,
+        ))
+        .child(filter_pill(
+            "outlink-filter-broken",
+            format!("4xx/5xx Broken ({broken_count})"),
+            OutlinkFilter::Broken,
+            p.coral,
+            p.coral_soft,
+            broken_count > 0,
+        ))
+        .child(filter_pill(
+            "outlink-filter-internal",
+            format!("Internal ({internal_count})"),
+            OutlinkFilter::Internal,
+            p.sea,
+            p.sea_soft,
+            false,
+        ))
+        .child(filter_pill(
+            "outlink-filter-external",
+            format!("External ({external_count})"),
+            OutlinkFilter::External,
+            p.sea,
+            p.sea_soft,
+            false,
+        ))
+        .child(filter_pill(
+            "outlink-filter-unchecked",
+            format!("Unchecked ({unchecked_count})"),
+            OutlinkFilter::Unchecked,
+            p.muted,
+            p.sunk,
+            false,
+        ));
+
+    let can_probe = !s.link_probe_in_progress && unchecked_count > 0;
+    let probe_lbl = if s.link_probe_in_progress {
+        "Checking...".to_owned()
+    } else if unchecked_count > 0 {
+        format!("Check Unchecked ({unchecked_count})")
+    } else {
+        "All Checked".to_owned()
+    };
+    let mut probe_btn = action_button("outlinks-probe-btn", &probe_lbl, false, p)
+        .h(26.0)
+        .px(10.0)
+        .focusable(can_probe)
+        .cursor(if can_probe {
+            Cursor::Pointer
+        } else {
+            Cursor::Default
+        });
+    if can_probe {
+        probe_btn = probe_btn.on_press(move |s: &mut State| {
+            s.probe_unchecked_outlinks_for_pane(pane);
+        });
+    }
+
     card_col("detail-full-outlinks-card", s.dark, p)
         .w_full()
         .grow(1.0)
@@ -3317,18 +4121,26 @@ fn detail_full_outlinks_view(
                 .w_full()
                 .center_y()
                 .justify_between()
+                .gap(10.0)
                 .child(calm_heading(
-                    format!("Outgoing Links ({})", detail.outlinks.len()),
+                    format!("Outgoing Links ({total_count})"),
                     p,
                 ))
                 .child(
-                    text(format!(
-                        "{internal_count} internal · {external_count} external"
-                    ))
-                    .font(TY_MONO_SM)
-                    .color(rgba(p.sea)),
+                    row()
+                        .gap(10.0)
+                        .center_y()
+                        .child(
+                            text(format!(
+                                "{internal_count} internal · {external_count} external"
+                            ))
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.sea)),
+                        )
+                        .child(probe_btn),
                 ),
         )
+        .child(filter_bar)
         .child(
             row()
                 .w_full()
@@ -3343,6 +4155,12 @@ fn detail_full_outlinks_view(
                         .font(TY_EYEBROW)
                         .color(rgba(p.muted))
                         .grow(1.4),
+                )
+                .child(
+                    text("STATUS")
+                        .font(TY_EYEBROW)
+                        .color(rgba(p.muted))
+                        .w(104.0),
                 )
                 .child(
                     text("ANCHOR TEXT")

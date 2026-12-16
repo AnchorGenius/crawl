@@ -1114,6 +1114,7 @@ mod tests {
             issues: Vec::new(),
             redirect_chain: Vec::new(),
             outlinks: Vec::new(),
+            outlink_statuses: Default::default(),
             inlinks: Vec::new(),
             overlay: None,
         };

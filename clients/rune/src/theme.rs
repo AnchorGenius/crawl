@@ -1,4 +1,4 @@
-use crawl_app_api::{InkwakePalette, PaneSlot, Rgba8, VerdictTone};
+use crawl_app_api::{InkwakePalette, LinkStatusInfo, LinkStatusSource, PaneSlot, Rgba8, VerdictTone};
 use rune::shape::{LineCap, Shape};
 use rune::tok::{Family, TextStyle};
 use rune::{Color, Cursor, El, Icon, ScrollSpec, Shadow, canvas_with, col, el, icon, row, text};
@@ -114,6 +114,12 @@ pub fn cta_shadow_color(dark: bool, p: InkwakePalette) -> Color {
 
 /// Width reserved beside every vertical scroll viewport (`scrollbar_style(p).strip()`).
 pub const SCROLLBAR_GUTTER: f32 = 10.0;
+
+/// Uniform maximum canvas width across all single-pane workspace routes.
+pub const CANVAS_MAX_WIDTH: f32 = 1600.0;
+
+/// Maximum canvas width when side-by-side Split View is active.
+pub const SPLIT_MAX_WIDTH: f32 = 1920.0;
 
 /// Always-visible native GPU vertical scrollbar matched to Nautical Parchment (light)
 /// and Midnight Hull (dark). Automatically hides when content fits without overflowing.
@@ -562,6 +568,48 @@ pub fn status_badge(code: u16, hops: usize, p: InkwakePalette) -> El {
         code.to_string()
     };
     el().px(6.5)
+        .py(2.0)
+        .radius(5.0)
+        .fill(bg)
+        .border(1.0, border_c)
+        .child(text(label).font(TY_MONO_SM).color(fg))
+}
+
+/// Deterministic HTTP status pill for incoming/outgoing links and editorial link rows.
+pub fn link_status_badge(status: Option<&LinkStatusInfo>, p: InkwakePalette) -> El {
+    let dark = is_dark_palette(p);
+    let Some(st) = status.filter(|s| s.is_known()) else {
+        return el()
+            .px(6.0)
+            .py(2.0)
+            .radius(5.0)
+            .fill(rgba(p.sunk))
+            .border(
+                1.0,
+                with_alpha(p.line_soft, if dark { 0.34 } else { 0.42 }),
+            )
+            .child(
+                text("Unchecked")
+                    .font(TY_MONO_SM)
+                    .color(with_alpha(p.muted, 0.78)),
+            );
+    };
+
+    let base = st.short_label();
+    let label = if st.source == Some(LinkStatusSource::PreviousRun) {
+        format!("{base} · prev")
+    } else {
+        base
+    };
+    let (bg, fg, border_c) = if st.is_broken() {
+        (rgba(p.coral_soft), rgba(p.coral), with_alpha(p.coral, 0.75))
+    } else if st.is_redirect() {
+        (rgba(p.warn_soft), rgba(p.warn), with_alpha(p.warn, 0.75))
+    } else {
+        (rgba(p.good_soft), rgba(p.good), with_alpha(p.good, 0.70))
+    };
+
+    el().px(6.0)
         .py(2.0)
         .radius(5.0)
         .fill(bg)

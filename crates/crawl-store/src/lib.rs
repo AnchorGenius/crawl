@@ -3,7 +3,7 @@ pub mod history;
 pub mod schema_store;
 pub mod sounding;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,9 +16,9 @@ use thiserror::Error;
 pub use crawl_engine::{
     ChromeHeading, ChunkFitness, ContentAnalysis, ContentBoundaryKind, ContentLint,
     ContentLintSeverity, ContentSection, DuplicateLinkTarget, HeadingCountBreakdown,
-    PassageReadiness, ReadabilityStats, SchemaDiff, SchemaDiffKind, SectionDiff, SectionDiffKind,
-    SectionElements, SectionLink, StructuredDataAnalysis, TemplateContentBlueprint,
-    TemplatePageOutlier, TemplateSchemaBlueprint, TemplateSchemaOutlier,
+    LinkProbeResult, PassageReadiness, ReadabilityStats, SchemaDiff, SchemaDiffKind, SectionDiff,
+    SectionDiffKind, SectionElements, SectionLink, StructuredDataAnalysis,
+    TemplateContentBlueprint, TemplatePageOutlier, TemplateSchemaBlueprint, TemplateSchemaOutlier,
     TemplateSchemaTypeCoverage, TemplateSectionConsensus, TermAlignment, TermSignal,
 };
 pub use history::{
@@ -56,6 +56,15 @@ fn normalize_overlay_url(url: &str) -> String {
         }
     }
     trimmed.to_owned()
+}
+
+fn url_trailing_slash_alt(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.ends_with('/') {
+        trimmed.trim_end_matches('/').to_owned()
+    } else {
+        format!("{trimmed}/")
+    }
 }
 
 fn now_unix_ms() -> i64 {
@@ -167,11 +176,71 @@ pub struct PageSlice {
     pub rows: Vec<PageRow>,
 }
 
+/// Origin of a resolved HTTP status attached to an outlink or inlink.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LinkStatusSource {
+    CrawledRun,
+    PreviousRun,
+    HeadProbe,
+}
+
+/// Deterministic HTTP status metadata for a linked URL.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkStatusInfo {
+    pub status_code: Option<u16>,
+    pub initial_status_code: Option<u16>,
+    pub redirect_hops: u8,
+    pub final_url: Option<String>,
+    pub error_message: Option<String>,
+    pub source: Option<LinkStatusSource>,
+}
+
+impl LinkStatusInfo {
+    pub fn is_known(&self) -> bool {
+        self.status_code.is_some()
+            || self.initial_status_code.is_some()
+            || self.error_message.is_some()
+    }
+
+    pub fn effective_status(&self) -> Option<u16> {
+        self.initial_status_code.or(self.status_code)
+    }
+
+    pub fn is_redirect(&self) -> bool {
+        self.redirect_hops > 0
+            || self
+                .effective_status()
+                .is_some_and(|c| (300..400).contains(&c))
+    }
+
+    pub fn is_broken(&self) -> bool {
+        self.error_message.is_some()
+            || self.status_code.is_some_and(|c| c == 0 || c >= 400)
+    }
+
+    pub fn short_label(&self) -> String {
+        if self.error_message.is_some() && self.status_code.unwrap_or(0) == 0 {
+            return "ERR".to_owned();
+        }
+        if let (Some(init), Some(fin)) = (self.initial_status_code, self.status_code)
+            && init != fin
+        {
+            return format!("{init} -> {fin}");
+        }
+        if let Some(code) = self.effective_status() {
+            return code.to_string();
+        }
+        "Unchecked".to_owned()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InlinkRef {
     pub source_url: String,
     pub anchor_text: String,
     pub in_boilerplate_landmark: bool,
+    #[serde(default)]
+    pub status: LinkStatusInfo,
 }
 
 /// Full page inspector payload shown in detail sidebars or CLI inspect views.
@@ -193,10 +262,29 @@ pub struct PageInspectorData {
     pub redirect_chain: Vec<RedirectHop>,
     pub issues: Vec<PageIssue>,
     pub outlinks: Vec<ExtractedLink>,
+    #[serde(default)]
+    pub outlink_statuses: HashMap<String, LinkStatusInfo>,
     pub inlinks: Vec<InlinkRef>,
     pub raw_html_sha256: Option<String>,
     pub has_raw_snapshot: bool,
     pub overlay: Option<UrlOverlayRecord>,
+}
+
+impl PageInspectorData {
+    /// Look up the resolved status for `url`, checking exact match and trailing-slash alternate.
+    pub fn status_for_url(&self, url: &str) -> Option<&LinkStatusInfo> {
+        if let Some(info) = self.outlink_statuses.get(url) {
+            return Some(info);
+        }
+        let trimmed = url.trim();
+        if trimmed != url
+            && let Some(info) = self.outlink_statuses.get(trimmed)
+        {
+            return Some(info);
+        }
+        let alt = url_trailing_slash_alt(trimmed);
+        self.outlink_statuses.get(&alt)
+    }
 }
 
 /// Raw snapshot batch item ready for ADR-0033 upload.
@@ -307,6 +395,7 @@ impl CrawlStore {
             CREATE INDEX IF NOT EXISTS idx_pages_run_issues ON pages(run_id, issues_count);
             CREATE INDEX IF NOT EXISTS idx_pages_run_depth ON pages(run_id, depth);
             CREATE INDEX IF NOT EXISTS idx_pages_url_run ON pages(url, run_id);
+            CREATE INDEX IF NOT EXISTS idx_pages_final_url_run ON pages(final_url, run_id);
 
             CREATE TABLE IF NOT EXISTS links (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -336,6 +425,22 @@ impl CrawlStore {
             );
 
             CREATE INDEX IF NOT EXISTS idx_url_overlays_run_url ON url_overlays(run_id, url);
+
+            CREATE TABLE IF NOT EXISTS link_probes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id INTEGER NOT NULL REFERENCES crawl_runs(id) ON DELETE CASCADE,
+                url TEXT NOT NULL,
+                status_code INTEGER NOT NULL,
+                initial_status_code INTEGER,
+                redirect_hops INTEGER NOT NULL DEFAULT 0,
+                final_url TEXT,
+                error_message TEXT,
+                checked_at_unix_ms INTEGER NOT NULL,
+                UNIQUE(run_id, url)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_link_probes_run_url ON link_probes(run_id, url);
+            CREATE INDEX IF NOT EXISTS idx_link_probes_url_run ON link_probes(url, run_id);
             ",
         )?;
         Ok(())
@@ -586,6 +691,84 @@ impl CrawlStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn upsert_link_probes(
+        &mut self,
+        run_id: i64,
+        probes: &[LinkProbeResult],
+    ) -> Result<usize, StoreError> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO link_probes (
+                    run_id, url, status_code, initial_status_code,
+                    redirect_hops, final_url, error_message, checked_at_unix_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(run_id, url) DO UPDATE SET
+                    status_code = excluded.status_code,
+                    initial_status_code = excluded.initial_status_code,
+                    redirect_hops = excluded.redirect_hops,
+                    final_url = excluded.final_url,
+                    error_message = excluded.error_message,
+                    checked_at_unix_ms = excluded.checked_at_unix_ms",
+            )?;
+            for probe in probes {
+                stmt.execute(params![
+                    run_id,
+                    probe.url,
+                    i64::from(probe.status_code),
+                    probe.initial_status_code.map(i64::from),
+                    i64::from(probe.redirect_hops),
+                    probe.final_url,
+                    probe.error_message,
+                    probe.checked_at_unix_ms,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(probes.len())
+    }
+
+    /// List up to `limit` distinct target URLs in `run_id` that have not been crawled in `pages`
+    /// or probed in `link_probes`, prioritizing uncrawled internal links before external links.
+    pub fn list_unprobed_outlinks(
+        &self,
+        run_id: i64,
+        limit: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT l.target_url
+             FROM links l
+             WHERE l.run_id = ?1
+               AND TRIM(l.target_url) != ''
+               AND (l.target_url LIKE 'http://%' OR l.target_url LIKE 'https://%')
+               AND NOT EXISTS (
+                   SELECT 1 FROM pages p
+                   WHERE p.run_id = ?1
+                     AND (
+                         p.url = l.target_url
+                         OR p.final_url = l.target_url
+                         OR RTRIM(p.url, '/') = RTRIM(l.target_url, '/')
+                         OR RTRIM(p.final_url, '/') = RTRIM(l.target_url, '/')
+                     )
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM link_probes lp
+                   WHERE lp.run_id = ?1
+                     AND (lp.url = l.target_url OR RTRIM(lp.url, '/') = RTRIM(l.target_url, '/'))
+               )
+             GROUP BY l.target_url
+             ORDER BY MAX(l.is_internal) DESC, COUNT(*) DESC, l.target_url ASC
+             LIMIT ?2",
+        )?;
+        let urls = stmt
+            .query_map(params![run_id, limit as i64], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(urls)
     }
 
     pub fn query_pages(&self, run_id: i64, query: &PageQuery) -> Result<PageSlice, StoreError> {
@@ -879,16 +1062,43 @@ impl CrawlStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
+        let outlink_statuses = self.resolve_outlink_statuses(run_id, page_id, &outlinks)?;
+
         let mut in_stmt = self.conn.prepare(
-            "SELECT source_url, anchor_text, in_boilerplate_landmark
-             FROM links WHERE run_id = ?1 AND (target_url = ?2 OR target_url = ?3) LIMIT 200",
+            "SELECT l.source_url, l.anchor_text, l.in_boilerplate_landmark,
+                    p.url, p.status_code, p.redirect_hops, p.redirect_chain_json, p.final_url
+             FROM links l
+             LEFT JOIN pages p ON p.id = l.source_page_id
+             WHERE l.run_id = ?1 AND (l.target_url = ?2 OR l.target_url = ?3)
+             LIMIT 200",
         )?;
         let inlinks = in_stmt
             .query_map(params![run_id, &row.url, &row.final_url], |r| {
+                let source_url: String = r.get(0)?;
+                let anchor_text: String = r.get(1)?;
+                let in_boilerplate_landmark = r.get::<_, i64>(2)? != 0;
+                let page_url: Option<String> = r.get(3)?;
+                let status_code: Option<i64> = r.get(4)?;
+                let redirect_hops: Option<i64> = r.get(5)?;
+                let redirect_chain_json: Option<String> = r.get(6)?;
+                let final_url: Option<String> = r.get(7)?;
+                let status = match status_code {
+                    Some(code) => status_from_page_row(
+                        code,
+                        redirect_hops.unwrap_or(0),
+                        redirect_chain_json.as_deref().unwrap_or("[]"),
+                        page_url.as_deref().unwrap_or(&source_url),
+                        final_url.as_deref().unwrap_or(&source_url),
+                        true,
+                        LinkStatusSource::CrawledRun,
+                    ),
+                    None => LinkStatusInfo::default(),
+                };
                 Ok(InlinkRef {
-                    source_url: r.get(0)?,
-                    anchor_text: r.get(1)?,
-                    in_boilerplate_landmark: r.get::<_, i64>(2)? != 0,
+                    source_url,
+                    anchor_text,
+                    in_boilerplate_landmark,
+                    status,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -908,11 +1118,232 @@ impl CrawlStore {
             redirect_chain: serde_json::from_str(&redirect_chain_json)?,
             issues: serde_json::from_str(&issues_json)?,
             outlinks,
+            outlink_statuses,
             inlinks,
             raw_html_sha256,
             has_raw_snapshot,
             overlay,
         }))
+    }
+
+    fn resolve_outlink_statuses(
+        &self,
+        run_id: i64,
+        page_id: i64,
+        outlinks: &[ExtractedLink],
+    ) -> Result<HashMap<String, LinkStatusInfo>, StoreError> {
+        let mut distinct_urls = Vec::new();
+        let mut seen = HashSet::new();
+        for link in outlinks {
+            if seen.insert(link.target_url.clone()) {
+                distinct_urls.push(link.target_url.clone());
+            }
+        }
+        if outlinks.len() >= 200 {
+            let mut extra_stmt = self
+                .conn
+                .prepare("SELECT DISTINCT target_url FROM links WHERE source_page_id = ?1 LIMIT 500")?;
+            let extras = extra_stmt
+                .query_map(params![page_id], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for url in extras {
+                if seen.insert(url.clone()) {
+                    distinct_urls.push(url);
+                }
+            }
+        }
+
+        if distinct_urls.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let mut tier1_page_stmt = self.conn.prepare(
+            "SELECT url, final_url, status_code, redirect_hops, redirect_chain_json
+             FROM pages
+             WHERE run_id = ?1 AND (url = ?2 OR url = ?3 OR final_url = ?2 OR final_url = ?3)
+             ORDER BY CASE
+                 WHEN url = ?2 THEN 0
+                 WHEN url = ?3 THEN 1
+                 WHEN final_url = ?2 THEN 2
+                 ELSE 3
+             END, id ASC
+             LIMIT 1",
+        )?;
+
+        let mut tier2_probe_stmt = self.conn.prepare(
+            "SELECT status_code, initial_status_code, redirect_hops, final_url, error_message
+             FROM link_probes
+             WHERE run_id = ?1 AND (url = ?2 OR url = ?3)
+             ORDER BY CASE WHEN url = ?2 THEN 0 ELSE 1 END, id DESC
+             LIMIT 1",
+        )?;
+
+        let mut tier3_page_stmt = self.conn.prepare(
+            "SELECT run_id, url, final_url, status_code, redirect_hops, redirect_chain_json
+             FROM pages
+             WHERE run_id < ?1 AND (url = ?2 OR url = ?3 OR final_url = ?2 OR final_url = ?3)
+             ORDER BY run_id DESC, CASE
+                 WHEN url = ?2 THEN 0
+                 WHEN url = ?3 THEN 1
+                 WHEN final_url = ?2 THEN 2
+                 ELSE 3
+             END, id ASC
+             LIMIT 1",
+        )?;
+
+        let mut tier3_probe_stmt = self.conn.prepare(
+            "SELECT run_id, status_code, initial_status_code, redirect_hops, final_url, error_message
+             FROM link_probes
+             WHERE run_id < ?1 AND (url = ?2 OR url = ?3)
+             ORDER BY run_id DESC, CASE WHEN url = ?2 THEN 0 ELSE 1 END, id DESC
+             LIMIT 1",
+        )?;
+
+        let mut resolved = HashMap::with_capacity(distinct_urls.len());
+        for target_url in distinct_urls {
+            let trimmed = target_url.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let alt = url_trailing_slash_alt(trimmed);
+
+            // Tier 1: Crawled page in the active run.
+            if let Some((p_url, p_final, status_code, hops, chain_json)) = tier1_page_stmt
+                .query_row(params![run_id, trimmed, &alt], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })
+                .optional()?
+            {
+                let matched_by_url = p_url == trimmed || p_url == alt;
+                resolved.insert(
+                    target_url,
+                    status_from_page_row(
+                        status_code,
+                        hops,
+                        &chain_json,
+                        &p_url,
+                        &p_final,
+                        matched_by_url,
+                        LinkStatusSource::CrawledRun,
+                    ),
+                );
+                continue;
+            }
+
+            // Tier 2: HEAD/GET probe persisted for the active run.
+            if let Some((status_code, init_code, hops, final_url, error_msg)) = tier2_probe_stmt
+                .query_row(params![run_id, trimmed, &alt], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ))
+                })
+                .optional()?
+            {
+                resolved.insert(
+                    target_url,
+                    status_from_probe_row(
+                        status_code,
+                        init_code,
+                        hops,
+                        final_url,
+                        error_msg,
+                        LinkStatusSource::HeadProbe,
+                    ),
+                );
+                continue;
+            }
+
+            // Tier 3: Most recent prior crawl page or link probe from older runs.
+            let prev_page = tier3_page_stmt
+                .query_row(params![run_id, trimmed, &alt], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                })
+                .optional()?;
+            let prev_probe = tier3_probe_stmt
+                .query_row(params![run_id, trimmed, &alt], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                    ))
+                })
+                .optional()?;
+
+            let chosen = match (prev_page, prev_probe) {
+                (Some((p_run, p_url, p_final, code, hops, chain_json)), Some((pr_run, pr_code, pr_init, pr_hops, pr_final, pr_err))) => {
+                    if p_run >= pr_run {
+                        let matched_by_url = p_url == trimmed || p_url == alt;
+                        Some(status_from_page_row(
+                            code,
+                            hops,
+                            &chain_json,
+                            &p_url,
+                            &p_final,
+                            matched_by_url,
+                            LinkStatusSource::PreviousRun,
+                        ))
+                    } else {
+                        Some(status_from_probe_row(
+                            pr_code,
+                            pr_init,
+                            pr_hops,
+                            pr_final,
+                            pr_err,
+                            LinkStatusSource::PreviousRun,
+                        ))
+                    }
+                }
+                (Some((_, p_url, p_final, code, hops, chain_json)), None) => {
+                    let matched_by_url = p_url == trimmed || p_url == alt;
+                    Some(status_from_page_row(
+                        code,
+                        hops,
+                        &chain_json,
+                        &p_url,
+                        &p_final,
+                        matched_by_url,
+                        LinkStatusSource::PreviousRun,
+                    ))
+                }
+                (None, Some((_, pr_code, pr_init, pr_hops, pr_final, pr_err))) => {
+                    Some(status_from_probe_row(
+                        pr_code,
+                        pr_init,
+                        pr_hops,
+                        pr_final,
+                        pr_err,
+                        LinkStatusSource::PreviousRun,
+                    ))
+                }
+                (None, None) => None,
+            };
+
+            if let Some(info) = chosen {
+                resolved.insert(target_url, info);
+            }
+        }
+
+        Ok(resolved)
     }
 
     pub fn raw_pages_for_sync(
@@ -1144,6 +1575,70 @@ impl CrawlStore {
             params![run_id, started_at_unix_ms],
         )?;
         Ok(())
+    }
+}
+
+fn status_from_page_row(
+    status_code: i64,
+    redirect_hops: i64,
+    redirect_chain_json: &str,
+    url: &str,
+    final_url: &str,
+    matched_by_url: bool,
+    source: LinkStatusSource,
+) -> LinkStatusInfo {
+    let code_u16 = status_code.clamp(0, i64::from(u16::MAX)) as u16;
+    if !matched_by_url {
+        return LinkStatusInfo {
+            status_code: Some(code_u16),
+            initial_status_code: None,
+            redirect_hops: 0,
+            final_url: None,
+            error_message: None,
+            source: Some(source),
+        };
+    }
+
+    let chain: Vec<RedirectHop> = serde_json::from_str(redirect_chain_json).unwrap_or_default();
+    let hops = (redirect_hops.clamp(0, i64::from(u8::MAX)) as u8)
+        .max(chain.len().min(usize::from(u8::MAX)) as u8);
+    let initial_status_code = if hops > 0 {
+        chain.first().map(|h| h.status_code)
+    } else {
+        None
+    };
+    let final_url_opt = if hops > 0 && final_url != url {
+        Some(final_url.to_owned())
+    } else {
+        None
+    };
+
+    LinkStatusInfo {
+        status_code: Some(code_u16),
+        initial_status_code,
+        redirect_hops: hops,
+        final_url: final_url_opt,
+        error_message: None,
+        source: Some(source),
+    }
+}
+
+fn status_from_probe_row(
+    status_code: i64,
+    initial_status_code: Option<i64>,
+    redirect_hops: i64,
+    final_url: Option<String>,
+    error_message: Option<String>,
+    source: LinkStatusSource,
+) -> LinkStatusInfo {
+    LinkStatusInfo {
+        status_code: Some(status_code.clamp(0, i64::from(u16::MAX)) as u16),
+        initial_status_code: initial_status_code
+            .map(|c| c.clamp(0, i64::from(u16::MAX)) as u16),
+        redirect_hops: redirect_hops.clamp(0, i64::from(u8::MAX)) as u8,
+        final_url,
+        error_message,
+        source: Some(source),
     }
 }
 
@@ -1614,5 +2109,247 @@ mod tests {
             )
             .expect("sitewide scoped");
         assert_eq!(scoped.total_matching, 8);
+    }
+
+    #[test]
+    fn resolves_three_tier_outlink_statuses_link_probes_and_inlink_statuses() {
+        let mut store = CrawlStore::open_in_memory().expect("mem");
+
+        // Run #1 crawls /moved (301 -> 200), /old-only (200), and /broken (404).
+        let run1 = store.create_run("https://example.test/").expect("run1");
+
+        let mut moved = sample_page("https://example.test/moved", 200, Some("Destination"), vec![]);
+        moved.final_url = "https://example.test/destination".into();
+        moved.redirect_chain = vec![RedirectHop {
+            url: "https://example.test/moved".into(),
+            status_code: 301,
+        }];
+        moved.links = vec![ExtractedLink {
+            target_url: "https://example.test/".into(),
+            anchor_text: "Back home".into(),
+            rel: String::new(),
+            is_internal: true,
+            in_boilerplate_landmark: false,
+        }];
+
+        let mut home1 = sample_page("https://example.test/", 200, Some("Home"), vec![]);
+        home1.depth = 0;
+        home1.links = vec![
+            ExtractedLink {
+                target_url: "https://example.test/moved".into(),
+                anchor_text: "Moved page".into(),
+                rel: String::new(),
+                is_internal: true,
+                in_boilerplate_landmark: false,
+            },
+            ExtractedLink {
+                target_url: "https://example.test/broken".into(),
+                anchor_text: "Broken page".into(),
+                rel: String::new(),
+                is_internal: true,
+                in_boilerplate_landmark: false,
+            },
+            ExtractedLink {
+                target_url: "https://external.test/legacy".into(),
+                anchor_text: "External redirect".into(),
+                rel: String::new(),
+                is_internal: false,
+                in_boilerplate_landmark: false,
+            },
+            ExtractedLink {
+                target_url: "https://external.test/missing".into(),
+                anchor_text: "External 404".into(),
+                rel: String::new(),
+                is_internal: false,
+                in_boilerplate_landmark: false,
+            },
+            ExtractedLink {
+                target_url: "https://example.test/uncrawled-internal".into(),
+                anchor_text: "Uncrawled internal".into(),
+                rel: String::new(),
+                is_internal: true,
+                in_boilerplate_landmark: false,
+            },
+        ];
+
+        let mut broken = sample_page("https://example.test/broken", 404, None, vec![]);
+        broken.links.clear();
+        let mut old_only =
+            sample_page("https://example.test/old-only", 200, Some("Old Only"), vec![]);
+        old_only.links.clear();
+
+        let home1_id = store.record_page(run1, &home1).expect("home1");
+        store.record_page(run1, &moved).expect("moved");
+        store.record_page(run1, &broken).expect("broken");
+        store.record_page(run1, &old_only).expect("old-only");
+        store.finish_run(run1, "completed").expect("finish1");
+
+        // Unprobed outlinks prioritize internal uncrawled links before external links.
+        let unprobed = store.list_unprobed_outlinks(run1, 10).expect("unprobed");
+        assert_eq!(
+            unprobed,
+            vec![
+                "https://example.test/uncrawled-internal".to_owned(),
+                "https://external.test/legacy".to_owned(),
+                "https://external.test/missing".to_owned(),
+            ]
+        );
+
+        // Persist HEAD probes for external targets.
+        let upserted = store
+            .upsert_link_probes(
+                run1,
+                &[
+                    LinkProbeResult {
+                        url: "https://external.test/legacy".into(),
+                        status_code: 200,
+                        initial_status_code: Some(301),
+                        redirect_hops: 1,
+                        final_url: Some("https://external.test/new-home".into()),
+                        error_message: None,
+                        checked_at_unix_ms: 1_765_000_000_000,
+                    },
+                    LinkProbeResult {
+                        url: "https://external.test/missing".into(),
+                        status_code: 404,
+                        initial_status_code: None,
+                        redirect_hops: 0,
+                        final_url: None,
+                        error_message: None,
+                        checked_at_unix_ms: 1_765_000_000_000,
+                    },
+                ],
+            )
+            .expect("upsert probes");
+        assert_eq!(upserted, 2);
+
+        // Once probed, external URLs drop out of list_unprobed_outlinks.
+        let remaining = store.list_unprobed_outlinks(run1, 10).expect("remaining");
+        assert_eq!(remaining, vec!["https://example.test/uncrawled-internal".to_owned()]);
+
+        let detail1 = store
+            .inspect_page(home1_id)
+            .expect("inspect1")
+            .expect("exists1");
+
+        // Tier 1: crawled 301 -> 200 redirect page resolves initial_status_code and short_label.
+        let moved_st = detail1
+            .status_for_url("https://example.test/moved")
+            .expect("moved status");
+        assert_eq!(moved_st.source, Some(LinkStatusSource::CrawledRun));
+        assert_eq!(moved_st.initial_status_code, Some(301));
+        assert_eq!(moved_st.status_code, Some(200));
+        assert_eq!(moved_st.redirect_hops, 1);
+        assert_eq!(
+            moved_st.final_url.as_deref(),
+            Some("https://example.test/destination")
+        );
+        assert!(moved_st.is_known());
+        assert!(moved_st.is_redirect());
+        assert!(!moved_st.is_broken());
+        assert_eq!(moved_st.short_label(), "301 -> 200");
+
+        // Trailing-slash alternate lookup matches the same entry.
+        assert_eq!(
+            detail1.status_for_url("https://example.test/moved/"),
+            Some(moved_st)
+        );
+
+        // Tier 1: crawled 404 page.
+        let broken_st = detail1
+            .status_for_url("https://example.test/broken")
+            .expect("broken status");
+        assert_eq!(broken_st.source, Some(LinkStatusSource::CrawledRun));
+        assert_eq!(broken_st.status_code, Some(404));
+        assert!(broken_st.is_broken());
+        assert_eq!(broken_st.short_label(), "404");
+
+        // Tier 2: persisted external HEAD probes.
+        let ext_redir = detail1
+            .status_for_url("https://external.test/legacy")
+            .expect("ext redir");
+        assert_eq!(ext_redir.source, Some(LinkStatusSource::HeadProbe));
+        assert_eq!(ext_redir.initial_status_code, Some(301));
+        assert_eq!(ext_redir.status_code, Some(200));
+        assert_eq!(ext_redir.short_label(), "301 -> 200");
+
+        let ext_404 = detail1
+            .status_for_url("https://external.test/missing")
+            .expect("ext 404");
+        assert_eq!(ext_404.source, Some(LinkStatusSource::HeadProbe));
+        assert_eq!(ext_404.status_code, Some(404));
+        assert!(ext_404.is_broken());
+        assert_eq!(ext_404.short_label(), "404");
+
+        // Unprobed, uncrawled URL stays absent from outlink_statuses.
+        assert!(
+            detail1
+                .status_for_url("https://example.test/uncrawled-internal")
+                .is_none()
+        );
+        assert_eq!(LinkStatusInfo::default().short_label(), "Unchecked");
+
+        // Inlinks carry source page status (CrawledRun), including redirect info from /moved.
+        assert_eq!(detail1.inlinks.len(), 1);
+        assert_eq!(detail1.inlinks[0].status.source, Some(LinkStatusSource::CrawledRun));
+        assert_eq!(detail1.inlinks[0].status.initial_status_code, Some(301));
+        assert_eq!(detail1.inlinks[0].status.status_code, Some(200));
+        assert_eq!(detail1.inlinks[0].status.short_label(), "301 -> 200");
+
+        // Run #2 only crawls / linking to /old-only and https://external.test/legacy (neither crawled/probed in Run #2).
+        let run2 = store.create_run("https://example.test/").expect("run2");
+        let mut home2 = sample_page("https://example.test/", 200, Some("Home v2"), vec![]);
+        home2.depth = 0;
+        home2.links = vec![
+            ExtractedLink {
+                target_url: "https://example.test/old-only".into(),
+                anchor_text: "From Run 1".into(),
+                rel: String::new(),
+                is_internal: true,
+                in_boilerplate_landmark: false,
+            },
+            ExtractedLink {
+                target_url: "https://external.test/legacy".into(),
+                anchor_text: "Probed in Run 1".into(),
+                rel: String::new(),
+                is_internal: false,
+                in_boilerplate_landmark: false,
+            },
+        ];
+        let home2_id = store.record_page(run2, &home2).expect("home2");
+        store.finish_run(run2, "completed").expect("finish2");
+
+        // Tier 3: PreviousRun fallback resolves both Run #1 crawled page and Run #1 HEAD probe.
+        let detail2 = store
+            .inspect_page(home2_id)
+            .expect("inspect2")
+            .expect("exists2");
+        let old_only_st = detail2
+            .status_for_url("https://example.test/old-only")
+            .expect("old-only prev run");
+        assert_eq!(old_only_st.source, Some(LinkStatusSource::PreviousRun));
+        assert_eq!(old_only_st.status_code, Some(200));
+        assert_eq!(old_only_st.short_label(), "200");
+
+        let prev_probe_st = detail2
+            .status_for_url("https://external.test/legacy")
+            .expect("external prev run");
+        assert_eq!(prev_probe_st.source, Some(LinkStatusSource::PreviousRun));
+        assert_eq!(prev_probe_st.initial_status_code, Some(301));
+        assert_eq!(prev_probe_st.status_code, Some(200));
+        assert_eq!(prev_probe_st.short_label(), "301 -> 200");
+
+        // Error probe helper checks.
+        let err_info = LinkStatusInfo {
+            status_code: Some(0),
+            initial_status_code: None,
+            redirect_hops: 0,
+            final_url: None,
+            error_message: Some("Connection refused".into()),
+            source: Some(LinkStatusSource::HeadProbe),
+        };
+        assert!(err_info.is_known());
+        assert!(err_info.is_broken());
+        assert_eq!(err_info.short_label(), "ERR");
     }
 }

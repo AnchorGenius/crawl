@@ -179,11 +179,11 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
         return row()
             .key("top-bar")
             .w_full()
+            .h(54.0)
             .gap(12.0)
             .center_y()
             .justify_between()
-            .px(14.0)
-            .py(7.0)
+            .px(16.0)
             .fill(rgba(nav_bg))
             .border_sides([0.0, 0.0, 2.5, 0.0], border_col)
             .child(brand_wordmark)
@@ -229,13 +229,30 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
         )
     };
 
+    let desktop_bar = vp.width >= 880.0;
+    let run_meta_el = if desktop_bar {
+        text(run_meta)
+            .font(TY_MONO_SM)
+            .color(rgba(mist))
+            .shrink()
+            .truncate()
+    } else {
+        text(run_meta)
+            .font(TY_MONO_SM)
+            .color(rgba(mist))
+            .grow(1.0)
+            .shrink()
+            .truncate()
+    };
+
     let mut active_pill = row()
         .key("active-crawl-pill")
         .role("button")
         .label("Switch crawl or start a new crawl")
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .h(32.0)
+        .h(34.0)
+        .max_w(620.0)
         .px(11.0)
         .gap(8.0)
         .center_y()
@@ -243,7 +260,6 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
         .fill(pill_bg)
         .border(1.0, btn_border)
         .hover_fill(pill_hover)
-        .grow(1.0)
         .shrink()
         .min_w(0.0)
         .on_press(|s: &mut State| s.open_crawls_hub())
@@ -260,14 +276,10 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                 .shrink()
                 .truncate(),
         )
-        .child(
-            text(run_meta)
-                .font(TY_MONO_SM)
-                .color(rgba(mist))
-                .grow(1.0)
-                .shrink()
-                .truncate(),
-        );
+        .child(run_meta_el);
+    if !desktop_bar {
+        active_pill = active_pill.grow(1.0);
+    }
     if vp.width >= 760.0 {
         active_pill = active_pill.child(
             el().px(6.5)
@@ -304,7 +316,7 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
         .label(cta_lbl)
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .h(30.0)
+        .h(32.0)
         .px(12.0)
         .center()
         .radius(8.0)
@@ -321,18 +333,19 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
     )
     .on_press(|s: &mut State| s.open_crawls_hub());
 
-    if vp.width >= 880.0 {
+    if desktop_bar {
         row()
             .key("top-bar")
             .w_full()
+            .h(54.0)
             .gap(10.0)
             .center_y()
-            .px(14.0)
-            .py(7.0)
+            .px(16.0)
             .fill(rgba(nav_bg))
             .border_sides([0.0, 0.0, 2.5, 0.0], border_col)
             .child(brand_wordmark)
             .child(active_pill)
+            .child(spacer())
             .child(crawl_cta)
             .child(new_btn)
             .child(cloud_btn)
@@ -394,9 +407,9 @@ pub fn workspace_tab_bar(
             with_alpha(p.muted, 0.34)
         };
         let glyph = if is_back {
-            icon_arrow_left(14.0, icon_color)
+            icon_arrow_left(13.0, icon_color)
         } else {
-            icon_arrow_right(14.0, icon_color)
+            icon_arrow_right(13.0, icon_color)
         };
         el().key(key)
             .role("button")
@@ -407,8 +420,8 @@ pub fn workspace_tab_bar(
             } else {
                 Cursor::Default
             })
-            .h(28.0)
-            .w(30.0)
+            .h(24.0)
+            .w(26.0)
             .center()
             .radius(6.0)
             .fill(if enabled {
@@ -438,16 +451,16 @@ pub fn workspace_tab_bar(
         .label("All Crawls & Dashboard Home")
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .h(28.0)
-        .px(10.0)
-        .gap(6.0)
+        .h(24.0)
+        .px(8.5)
+        .gap(5.0)
         .center_y()
-        .radius(7.0)
+        .radius(6.0)
         .fill(rgba(p.panel))
         .border(1.2, with_alpha(p.sea, if s.dark { 0.55 } else { 0.42 }))
         .hover_fill(rgba(p.sea_soft))
         .on_press(|s: &mut State| s.open_crawls_hub())
-        .child(icon_home(14.0, rgba(p.sea)))
+        .child(icon_home(13.0, rgba(p.sea)))
         .child(text("Crawls").font(TY_LABEL).color(rgba(p.sea)));
 
     let nav_capsule = row()
@@ -481,7 +494,7 @@ pub fn workspace_tab_bar(
         .child(nav_capsule)
         .child(
             el().w(1.0)
-                .h(18.0)
+                .h(14.0)
                 .fill(with_alpha(p.line, if s.dark { 0.28 } else { 0.18 })),
         );
 
@@ -518,11 +531,11 @@ pub fn workspace_tab_bar(
 
         let mut tab_el = row()
             .key(format!("ws-tab-{tid}"))
-            .h(28.0)
-            .px(8.5)
-            .gap(6.0)
+            .h(24.0)
+            .px(8.0)
+            .gap(5.5)
             .center_y()
-            .radius(7.0)
+            .radius(6.0)
             .fill(if is_focused {
                 rgba(p.paper)
             } else if is_visible {
@@ -652,8 +665,8 @@ pub fn workspace_tab_bar(
                 .label("Configure crawl profile")
                 .focusable(true)
                 .cursor(Cursor::Pointer)
-                .h(26.0)
-                .px(9.0)
+                .h(24.0)
+                .px(8.5)
                 .center()
                 .radius(6.0)
                 .fill(rgba(p.panel))
@@ -669,21 +682,21 @@ pub fn workspace_tab_bar(
             right = right
                 .child(
                     action_button("ws-split-swap", "Swap", false, p)
-                        .h(26.0)
-                        .px(9.0)
+                        .h(24.0)
+                        .px(8.5)
                         .on_press(|s: &mut State| s.workspace.swap_panes()),
                 )
                 .child(
                     pill("ws-split-toggle", "Split ON", true, p.sea, p.sea_soft, p)
-                        .h(26.0)
-                        .px(9.0)
+                        .h(24.0)
+                        .px(8.5)
                         .on_press(|s: &mut State| s.toggle_split()),
                 );
         } else {
             right = right.child(
                 action_button("ws-split-toggle", "|| Split", false, p)
-                    .h(26.0)
-                    .px(9.0)
+                    .h(24.0)
+                    .px(8.5)
                     .on_press(|s: &mut State| s.toggle_split()),
             );
         }
@@ -692,8 +705,8 @@ pub fn workspace_tab_bar(
     row()
         .key("workspace-tab-bar")
         .w_full()
-        .h(40.0)
-        .px(12.0)
+        .h(34.0)
+        .px(14.0)
         .gap(8.0)
         .center_y()
         .justify_between()
@@ -729,16 +742,16 @@ pub fn structural_path_bar(
                 .label("Go up one level")
                 .focusable(true)
                 .cursor(Cursor::Pointer)
-                .h(28.0)
-                .px(9.0)
-                .gap(5.0)
+                .h(24.0)
+                .px(8.0)
+                .gap(4.5)
                 .center_y()
-                .radius(7.0)
-                .fill(rgba(p.panel))
-                .border(1.0, with_alpha(p.line, if s.dark { 0.34 } else { 0.22 }))
-                .hover_fill(rgba(p.sea_soft))
+                .radius(6.0)
+                .fill(Color::TRANSPARENT)
+                .border(1.0, with_alpha(p.line, if s.dark { 0.28 } else { 0.18 }))
+                .hover_fill(rgba(p.sunk))
                 .on_press(move |s: &mut State| s.go_up_in_pane(pane))
-                .child(icon_arrow_up(13.0, rgba(p.ink)))
+                .child(icon_arrow_up(12.5, rgba(p.ink2)))
                 .child(text("Up").font(TY_LABEL).color(rgba(p.ink2))),
         );
     }
@@ -755,12 +768,12 @@ pub fn structural_path_bar(
                     .label("Go to Crawls Home")
                     .focusable(true)
                     .cursor(Cursor::Pointer)
-                    .h(26.0)
-                    .px(8.0)
-                    .gap(5.0)
+                    .h(24.0)
+                    .px(6.0)
+                    .gap(4.5)
                     .center_y()
-                    .radius(6.0)
-                    .fill(rgba(p.sunk))
+                    .radius(5.0)
+                    .fill(Color::TRANSPARENT)
                     .hover_fill(rgba(p.sea_soft))
                     .on_press(|s: &mut State| s.open_crawls_hub())
                     .child(icon_home(12.5, rgba(p.sea)))
@@ -811,11 +824,11 @@ pub fn structural_path_bar(
                     .label(format!("Go to {display_lbl}"))
                     .focusable(true)
                     .cursor(Cursor::Pointer)
-                    .h(26.0)
-                    .px(8.0)
+                    .h(24.0)
+                    .px(6.0)
                     .center()
-                    .radius(6.0)
-                    .fill(rgba(p.sunk))
+                    .radius(5.0)
+                    .fill(Color::TRANSPARENT)
                     .hover_fill(rgba(p.sea_soft))
                     .on_press(move |s: &mut State| s.navigate_crumb_in_pane(pane, target.clone()))
                     .child(
@@ -839,8 +852,9 @@ pub fn structural_path_bar(
                 .label(format!("Return to {via_short}"))
                 .focusable(true)
                 .cursor(Cursor::Pointer)
+                .h(24.0)
                 .px(6.5)
-                .py(2.5)
+                .center()
                 .radius(5.0)
                 .fill(with_alpha(p.gold, 0.14))
                 .border(1.0, with_alpha(p.gold, 0.40))
@@ -861,6 +875,7 @@ pub fn structural_path_bar(
     row()
         .key("structural-path-bar")
         .w_full()
+        .h(26.0)
         .center_y()
         .justify_between()
         .gap(8.0)

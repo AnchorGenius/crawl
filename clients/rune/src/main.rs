@@ -21,15 +21,15 @@ mod theme;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 
 use crawl_app_api::{
     ActivityLevel, ActivityLog, AppEvent, AppHandle, BridgeSimulation, CloudSyncConfig, Command,
-    ContentAnalysis, CrawlConfig, CrawlPreset, InkwakePalette, OpenHint, PageComparisonDelta,
-    PageHistoryReport, PageInspectorData, PageQuery, PageSection, PageSlice, PaneSlot, PathHop,
-    RunRecord, RunSilhouette, SortColumn, SoundingReport, StatusFilter, StructuredDataAnalysis,
-    TemplateContentBlueprint, TemplatePageOutlier, TemplateSchemaBlueprint,
+    ContentAnalysis, CrawlConfig, CrawlPreset, InkwakePalette, LinkStatusInfo, OpenHint,
+    PageComparisonDelta, PageHistoryReport, PageInspectorData, PageQuery, PageSection, PageSlice,
+    PaneSlot, PathHop, RunRecord, RunSilhouette, SortColumn, SoundingReport, StatusFilter,
+    StructuredDataAnalysis, TemplateContentBlueprint, TemplatePageOutlier, TemplateSchemaBlueprint,
     TemplateSectionConsensus, VerifyReport, WorkspaceRoute, WorkspaceState, classify_url_template,
     detect_chrome_binary, short_host_label,
 };
@@ -54,6 +54,17 @@ pub enum SchemaEntityFilter {
     JsonLd,
     Microdata,
     Rdfa,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutlinkFilter {
+    #[default]
+    All,
+    Redirects,
+    Broken,
+    Internal,
+    External,
+    Unchecked,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -149,6 +160,9 @@ pub struct State {
     pub schema_expand_all: bool,
     pub schema_toggled_entities: HashSet<String>,
     pub schema_toggled_blocks: HashSet<usize>,
+    pub outlink_filter: OutlinkFilter,
+    pub link_probe_in_progress: bool,
+    link_probe_rx: Option<Receiver<(i64, Result<usize, String>)>>,
 
     // Live 5-URL Verify state
     pub verify_in_progress: bool,
@@ -260,6 +274,9 @@ impl State {
             schema_expand_all: false,
             schema_toggled_entities: HashSet::new(),
             schema_toggled_blocks: HashSet::new(),
+            outlink_filter: OutlinkFilter::All,
+            link_probe_in_progress: false,
+            link_probe_rx: None,
             verify_in_progress: false,
             last_verify: None,
             ledger_open: false,
@@ -840,6 +857,7 @@ impl State {
             self.template_blueprints.clear();
             self.template_schema_blueprints.clear();
             self.reset_schema_ui_state();
+            self.outlink_filter = OutlinkFilter::All;
             self.workspace.reset_to_overview();
             return;
         };
@@ -907,10 +925,7 @@ impl State {
         }
     }
 
-    pub fn ensure_page_loaded(&mut self, page_id: i64) -> bool {
-        if self.page_cache.contains_key(&page_id) {
-            return true;
-        }
+    fn reload_cached_page(&mut self, page_id: i64) -> bool {
         let Ok(Some(inspector)) = self.app.inspect_page(page_id) else {
             return false;
         };
@@ -945,37 +960,17 @@ impl State {
         true
     }
 
+    pub fn ensure_page_loaded(&mut self, page_id: i64) -> bool {
+        if self.page_cache.contains_key(&page_id) {
+            return true;
+        }
+        self.reload_cached_page(page_id)
+    }
+
     fn refresh_open_page_cache(&mut self) {
         let open_ids = self.workspace.open_page_ids();
         for pid in open_ids {
-            if let Ok(Some(inspector)) = self.app.inspect_page(pid) {
-                let page_run_id = if inspector.run_id > 0 {
-                    inspector.run_id
-                } else {
-                    self.active_run_id.unwrap_or(0)
-                };
-                let shortest_path = if page_run_id > 0 {
-                    self.app.shortest_path(page_run_id, pid).unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                let history = self
-                    .app
-                    .page_history(&inspector.row.url, page_run_id)
-                    .unwrap_or_default();
-                let content = self.app.page_content_analysis(pid).ok().flatten();
-                let structured = self.app.page_structured_data(pid).ok().flatten();
-                self.page_cache.insert(
-                    pid,
-                    CachedPageDetail {
-                        inspector,
-                        shortest_path,
-                        history,
-                        content,
-                        structured,
-                    },
-                );
-            }
+            self.reload_cached_page(pid);
         }
     }
 
@@ -1013,6 +1008,7 @@ impl State {
         self.template_blueprints.clear();
         self.template_schema_blueprints.clear();
         self.reset_schema_ui_state();
+        self.outlink_filter = OutlinkFilter::All;
         self.ledger_template_scope = None;
         self.ledger_issue_scope = None;
         self.bridge_sim = None;
@@ -1126,6 +1122,7 @@ impl State {
         self.expanded_content_sections.clear();
         self.content_links_only = false;
         self.reset_schema_ui_state();
+        self.outlink_filter = OutlinkFilter::All;
         self.workspace.open_from_pane(source_pane, route, hint);
         let focused = self.workspace.focused_pane;
         self.workspace.set_page_section(focused, section);
@@ -1285,6 +1282,79 @@ impl State {
 
     pub fn set_page_section_in_pane(&mut self, pane: PaneSlot, section: PageSection) {
         self.workspace.set_page_section(pane, section);
+    }
+
+    pub fn set_outlink_filter(&mut self, filter: OutlinkFilter) {
+        self.outlink_filter = filter;
+    }
+
+    pub fn probe_unchecked_outlinks_for_pane(&mut self, pane: PaneSlot) {
+        if self.link_probe_in_progress {
+            self.record_activity(
+                ActivityLevel::Info,
+                "Link status check already in progress.",
+                None,
+            );
+            return;
+        }
+        let Some(page_id) = self
+            .workspace
+            .pane_route(pane)
+            .and_then(WorkspaceRoute::page_id)
+            .or(self.selected_page_id)
+        else {
+            return;
+        };
+        let Some(cached) = self.page_cache.get(&page_id) else {
+            return;
+        };
+        let run_id = if cached.inspector.run_id > 0 {
+            cached.inspector.run_id
+        } else if let Some(rid) = self.active_run_id {
+            rid
+        } else {
+            return;
+        };
+
+        let mut seen = HashSet::new();
+        let mut urls = Vec::new();
+        for link in &cached.inspector.outlinks {
+            if cached
+                .inspector
+                .status_for_url(&link.target_url)
+                .is_some_and(LinkStatusInfo::is_known)
+            {
+                continue;
+            }
+            if seen.insert(link.target_url.clone()) {
+                urls.push(link.target_url.clone());
+                if urls.len() >= 100 {
+                    break;
+                }
+            }
+        }
+
+        if urls.is_empty() {
+            self.record_activity(
+                ActivityLevel::Info,
+                "All outgoing links on this page already have known statuses.",
+                None,
+            );
+            return;
+        }
+
+        let count = urls.len();
+        let (tx, rx) = mpsc::channel();
+        self.link_probe_in_progress = true;
+        self.link_probe_rx = Some(rx);
+        self.record_activity(
+            ActivityLevel::Working,
+            format!("Checking {count} unchecked link statuses via HEAD..."),
+            None,
+        );
+        self.app.spawn_probe_urls_for_run(run_id, urls, move |res| {
+            let _ = tx.send((page_id, res.map(|v| v.len()).map_err(|e| e.to_string())));
+        });
     }
 
     pub fn step_page_in_pane(&mut self, pane: PaneSlot, delta: isize) {
@@ -1660,6 +1730,7 @@ impl State {
                 self.template_blueprints.clear();
                 self.template_schema_blueprints.clear();
                 self.reset_schema_ui_state();
+                self.outlink_filter = OutlinkFilter::All;
                 self.bridge_sim = None;
                 self.last_verify = None;
                 self.running = true;
@@ -1699,6 +1770,39 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
         } else {
             s.record_activity(ActivityLevel::Info, "CSV export cancelled.", None);
         }
+    }
+
+    let probe_event = s.link_probe_rx.as_ref().map(|rx| rx.try_recv());
+    match probe_event {
+        Some(Ok((page_id, outcome))) => {
+            dirty = true;
+            s.link_probe_in_progress = false;
+            s.link_probe_rx = None;
+            match outcome {
+                Ok(probed) => {
+                    s.reload_cached_page(page_id);
+                    s.refresh_open_page_cache();
+                    s.record_activity(
+                        ActivityLevel::Success,
+                        format!("Checked {probed} link statuses (saved to crawl.db)."),
+                        None,
+                    );
+                }
+                Err(err) => {
+                    s.record_activity(
+                        ActivityLevel::Error,
+                        format!("Link probe failed: {err}"),
+                        None,
+                    );
+                }
+            }
+        }
+        Some(Err(TryRecvError::Disconnected)) => {
+            dirty = true;
+            s.link_probe_in_progress = false;
+            s.link_probe_rx = None;
+        }
+        Some(Err(TryRecvError::Empty)) | None => {}
     }
 
     while let Ok(ev) = s.events_rx.try_recv() {
@@ -1968,11 +2072,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     let avail_w = (vp.width - vp.shell_pad() * 2.0).max(320.0);
     let max_measure = if split_active {
-        1680.0
-    } else if matches!(single_route, WorkspaceRoute::Page { .. }) {
-        1200.0
+        theme::SPLIT_MAX_WIDTH
     } else {
-        1440.0
+        theme::CANVAS_MAX_WIDTH
     };
     let constrained = !is_cold && avail_w > max_measure + 16.0;
     let content_w = if constrained { max_measure } else { avail_w };
@@ -2124,6 +2226,11 @@ fn spec() -> AppSpec<State> {
             ("page-detail-inlinks", |s| {
                 let mut st = State::seeded_page_detail(false, true);
                 st.set_page_section_in_pane(PaneSlot::Primary, PageSection::Inlinks);
+                *s = st;
+            }),
+            ("page-detail-outlinks", |s| {
+                let mut st = State::seeded_page_detail(false, true);
+                st.set_page_section_in_pane(PaneSlot::Primary, PageSection::Outlinks);
                 *s = st;
             }),
             ("page-detail-dark", |s| *s = State::seeded_page_detail(true, true)),
@@ -3494,5 +3601,360 @@ mod tests {
             }
         ));
         assert!(hist_rt.find("schema-metrics-strip").is_some());
+    }
+
+    #[test]
+    fn single_pane_canvas_width_is_consistent_across_overview_template_and_page() {
+        let width_of = |rt: &Runtime<State>, key: &str| -> f32 {
+            rt.elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("expected element with key `{key}`"))
+                .rect[2]
+        };
+
+        let mut rt = Runtime::new(
+            State::seeded_sounding(false, true),
+            view,
+            (2200.0, 1100.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        assert!(rt.find("verdict-strip").is_some());
+
+        let overview_w = width_of(&rt, "workspace-inner");
+        assert!(
+            (overview_w - theme::CANVAS_MAX_WIDTH).abs() < 0.5,
+            "expected Overview workspace-inner width {}, got {overview_w}",
+            theme::CANVAS_MAX_WIDTH
+        );
+
+        // Switch to Template Cutaway -> exact same canvas width
+        rt.update(|s, tx| {
+            s.open_template_in_pane(PaneSlot::Primary, "/products/*".into(), OpenHint::Auto);
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("template-cutaway-pane").is_some());
+        let template_w = width_of(&rt, "workspace-inner");
+        assert!(
+            (template_w - overview_w).abs() < 0.5,
+            "expected Template workspace-inner width {overview_w}, got {template_w}"
+        );
+
+        // Switch to Page Detail -> exact same canvas width across Digest & Schema
+        let prod_id = rt
+            .state
+            .slice
+            .rows
+            .iter()
+            .find(|r| r.url.contains("/products/trail-runner-v4"))
+            .or_else(|| rt.state.slice.rows.first())
+            .map(|r| r.id)
+            .expect("product page id");
+        rt.update(|s, tx| {
+            s.open_page_in_pane(PaneSlot::Primary, prod_id, OpenHint::Auto);
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("page-detail-view").is_some());
+        let page_w = width_of(&rt, "workspace-inner");
+        assert!(
+            (page_w - overview_w).abs() < 0.5,
+            "expected Page workspace-inner width {overview_w}, got {page_w}"
+        );
+
+        // Schema tab must also span the full uniform canvas width (no stale 1200px cap)
+        rt.update(|s, tx| {
+            if let Some(cached) = s.page_cache.get_mut(&prod_id)
+                && cached
+                    .structured
+                    .as_ref()
+                    .is_none_or(|sd| !sd.has_source_html)
+            {
+                let url = cached.inspector.row.url.clone();
+                cached.structured = Some(StructuredDataAnalysis::demo_sample(&url));
+            }
+            s.set_page_section_in_pane(PaneSlot::Primary, PageSection::Schema);
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        let schema_w = width_of(&rt, "workspace-inner");
+        let schema_strip_w = width_of(&rt, "schema-metrics-strip");
+        assert!(
+            (schema_w - overview_w).abs() < 0.5,
+            "expected Schema workspace-inner width {overview_w}, got {schema_w}"
+        );
+        assert!(
+            schema_strip_w > 1400.0,
+            "expected schema-metrics-strip to fill uniform canvas width (> 1400), got {schema_strip_w}"
+        );
+    }
+
+    #[test]
+    fn header_height_hierarchy_steps_down_cleanly_from_top_bar_to_tabs_to_path_bar() {
+        let rect_of = |rt: &Runtime<State>, key: &str| -> [f32; 4] {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("expected element with key `{key}`"))
+                .rect
+        };
+
+        let mut rt = Runtime::new(
+            State::seeded_page_detail(false, true),
+            view,
+            (2200.0, 1100.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+
+        let top_bar = rect_of(&rt, "top-bar");
+        let active_pill = rect_of(&rt, "active-crawl-pill");
+        let tab_bar = rect_of(&rt, "workspace-tab-bar");
+        let path_bar = rect_of(&rt, "structural-path-bar");
+        let up_btn = rect_of(&rt, "pane-up-btn");
+        let refetch_btn = rect_of(&rt, "detail-reverify-url");
+
+        assert!(
+            top_bar[3] >= 50.0,
+            "expected top-bar height >= 50, got {}",
+            top_bar[3]
+        );
+        assert!(
+            active_pill[2] <= 620.5,
+            "expected active-crawl-pill capped <= 620px on wide screen, got {}",
+            active_pill[2]
+        );
+        assert!(
+            tab_bar[3] <= 36.0,
+            "expected workspace-tab-bar height <= 36, got {}",
+            tab_bar[3]
+        );
+        assert!(
+            path_bar[3] <= 30.0,
+            "expected structural-path-bar height <= 30, got {}",
+            path_bar[3]
+        );
+        assert!(
+            top_bar[3] > tab_bar[3] && tab_bar[3] > path_bar[3],
+            "expected strict height step-down top ({}) > tabs ({}) > path ({})",
+            top_bar[3],
+            tab_bar[3],
+            path_bar[3]
+        );
+        assert!(
+            (up_btn[3] - 24.0).abs() < 0.5 && (refetch_btn[3] - 24.0).abs() < 0.5,
+            "expected uniform 24pt inline controls in path bar, got up={}, refetch={}",
+            up_btn[3],
+            refetch_btn[3]
+        );
+    }
+
+    #[test]
+    fn clickable_page_title_returns_to_digest_and_tabs_show_clear_link_labels() {
+        let mut rt = Runtime::new(
+            State::seeded_page_detail(false, true),
+            view,
+            (1440.0, 960.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.state
+            .set_page_section_in_pane(PaneSlot::Primary, PageSection::Outlinks);
+        rt.frame(0.0);
+
+        let elems = rt.elements();
+        let inlinks_tab = elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("detail-tab-inlinks"))
+            .expect("detail-tab-inlinks");
+        let outlinks_tab = elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("detail-tab-outlinks"))
+            .expect("detail-tab-outlinks");
+
+        let in_lbl = inlinks_tab.label.as_deref().unwrap_or("");
+        let out_lbl = outlinks_tab.label.as_deref().unwrap_or("");
+        assert!(
+            in_lbl.contains("Incoming Links"),
+            "expected Incoming Links tab label, got `{in_lbl}`"
+        );
+        assert!(
+            out_lbl.contains("Outgoing Links"),
+            "expected Outgoing Links tab label, got `{out_lbl}`"
+        );
+        assert!(rt.find("detail-full-outlinks-card").is_some());
+
+        // Clicking the page title returns cleanly to PageSection::Overview
+        let (tx, ty) = rt
+            .find("detail-hero-title-btn")
+            .expect("clickable page title button");
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(1.0 / 60.0);
+
+        assert!(matches!(
+            rt.state.workspace.focused_route(),
+            WorkspaceRoute::Page {
+                section: PageSection::Overview,
+                ..
+            }
+        ));
+        assert!(rt.find("detail-links-preview-card").is_some());
+        assert!(rt.find("detail-pulse-card").is_some());
+
+        // Clicking Pulse Schema row switches to Schema, and clicking title returns to Overview again
+        let (sx, sy) = rt
+            .find("pulse-jump-schema")
+            .expect("pulse schema jump row");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(
+            rt.state.workspace.focused_route(),
+            WorkspaceRoute::Page {
+                section: PageSection::Schema,
+                ..
+            }
+        ));
+
+        let (tx2, ty2) = rt
+            .find("detail-hero-title-btn")
+            .expect("clickable page title button on schema");
+        rt.pointer_down(tx2, ty2);
+        rt.pointer_up(tx2, ty2);
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(
+            rt.state.workspace.focused_route(),
+            WorkspaceRoute::Page {
+                section: PageSection::Overview,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn outlinks_view_renders_status_badges_and_filters_redirects_and_broken_links() {
+        let mut rt = Runtime::new(
+            State::seeded_page_detail(false, true),
+            view,
+            (1440.0, 1000.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.state
+            .set_page_section_in_pane(PaneSlot::Primary, PageSection::Outlinks);
+        rt.frame(0.0);
+
+        let pid = rt
+            .state
+            .workspace
+            .pane_route(PaneSlot::Primary)
+            .and_then(WorkspaceRoute::page_id)
+            .expect("active page id");
+        let (expected_total, expected_redirects, expected_broken) = {
+            let detail = &rt.state.page_cache.get(&pid).expect("cached page").inspector;
+            let total = detail.outlinks.len();
+            let redir = detail
+                .outlinks
+                .iter()
+                .filter(|l| {
+                    detail
+                        .status_for_url(&l.target_url)
+                        .is_some_and(LinkStatusInfo::is_redirect)
+                })
+                .count();
+            let broken = detail
+                .outlinks
+                .iter()
+                .filter(|l| {
+                    detail
+                        .status_for_url(&l.target_url)
+                        .is_some_and(LinkStatusInfo::is_broken)
+                })
+                .count();
+            (total, redir, broken)
+        };
+        assert!(expected_redirects >= 1, "demo page must include at least one 3xx redirect");
+        assert!(expected_broken >= 1, "demo page must include at least one 4xx broken link");
+
+        let count_outlink_rows = |rt: &Runtime<State>| -> usize {
+            rt.elements()
+                .into_iter()
+                .filter(|e| {
+                    !e.exiting
+                        && e.key
+                            .as_deref()
+                            .is_some_and(|k| k.starts_with("full-outlink-"))
+                })
+                .count()
+        };
+        let has_rendered_text = |rt: &Runtime<State>, needle: &str| -> bool {
+            rt.elements().into_iter().any(|e| {
+                !e.exiting && e.text.as_deref().is_some_and(|t| t.contains(needle))
+            })
+        };
+
+        assert!(rt.find("detail-full-outlinks-card").is_some());
+        assert!(rt.find("outlinks-probe-btn").is_some());
+        assert_eq!(count_outlink_rows(&rt), expected_total);
+        assert!(
+            has_rendered_text(&rt, "301 -> 200"),
+            "expected `301 -> 200` status badge on Outgoing Links view"
+        );
+        assert!(
+            has_rendered_text(&rt, "404"),
+            "expected `404` status badge on Outgoing Links view"
+        );
+
+        // Filter to 3xx Redirects only
+        let (rx, ry) = rt
+            .find("outlink-filter-redirects")
+            .expect("redirects filter pill");
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outlink_filter, OutlinkFilter::Redirects);
+        assert_eq!(count_outlink_rows(&rt), expected_redirects);
+        assert!(has_rendered_text(&rt, "301 -> 200"));
+
+        // Filter to 4xx/5xx Broken only
+        let (bx, by) = rt
+            .find("outlink-filter-broken")
+            .expect("broken filter pill");
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outlink_filter, OutlinkFilter::Broken);
+        assert_eq!(count_outlink_rows(&rt), expected_broken);
+        assert!(has_rendered_text(&rt, "404"));
+        assert!(!has_rendered_text(&rt, "301 -> 200"));
+
+        // Reset back to All
+        let (ax, ay) = rt.find("outlink-filter-all").expect("all filter pill");
+        rt.pointer_down(ax, ay);
+        rt.pointer_up(ax, ay);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.outlink_filter, OutlinkFilter::All);
+        assert_eq!(count_outlink_rows(&rt), expected_total);
+
+        // Switch to Incoming Links tab -> verify STATUS column header and rows render cleanly
+        let (ix, iy) = rt.find("detail-tab-inlinks").expect("inlinks tab");
+        rt.pointer_down(ix, iy);
+        rt.pointer_up(ix, iy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("detail-full-inlinks-card").is_some());
+        assert!(has_rendered_text(&rt, "STATUS"));
     }
 }

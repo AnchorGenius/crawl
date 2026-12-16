@@ -4,6 +4,7 @@ pub mod content_signals;
 pub mod content_types;
 pub mod crawler;
 pub mod js_renderer;
+pub mod link_probe;
 pub mod parser;
 pub mod renderer;
 pub mod robots;
@@ -26,6 +27,10 @@ pub use content_types::{
 };
 pub use crawler::{CrawlEngine, CrawlError, LiveWeirs};
 pub use js_renderer::{CHROME_BIN_ENV, JsBrowserRenderer, detect_chrome_binary};
+pub use link_probe::{
+    DEFAULT_PROBE_USER_AGENT, LinkProbeResult, build_probe_client, is_loopback_url,
+    probe_url_status, probe_urls_batch,
+};
 pub use renderer::{FetchOutcome, HttpRenderer, PageRenderer, RenderError};
 pub use robots::RobotsPolicy;
 pub use schema::analyze_structured_data_html;
