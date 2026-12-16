@@ -4,7 +4,7 @@ use url::Url;
 
 use crate::content_types::{
     ChromeHeading, ChunkFitness, ContentAnalysis, ContentBoundaryKind, ContentSection,
-    HeadingCountBreakdown, SectionElements, SectionLink,
+    HeadingCountBreakdown, MissingAltImage, SectionElements, SectionLink,
 };
 use crate::parser::{is_in_host_scope, normalize_url};
 
@@ -13,6 +13,8 @@ const MIN_DENSITY_WORDS: u32 = 30;
 const MIN_INTRO_WORDS: u32 = 10;
 const MAX_PREVIEW_CHARS: usize = 1200;
 const MAX_CONTEXT_SNIPPET_CHARS: usize = 120;
+const MAX_MISSING_ALT_IMAGES: usize = 40;
+const MAX_IMAGE_SRC_CHARS: usize = 160;
 const INTRO_HEADING_TEXT: &str = "Introduction (before first heading)";
 
 /// Extract deterministic DOM content boundary, heading/section tree, per-section links,
@@ -48,8 +50,15 @@ pub fn extract_dom_content(
         ((body_words as f32 / total_words.max(1) as f32) * 100.0).round().clamp(0.0, 100.0) as u8;
 
     let chrome_headings = collect_chrome_headings(body, main_root, boundary_kind);
-    let (headings_count, sections) =
+    let (headings_count, sections, mut missing_alt_images) =
         extract_sections(main_root, final_url, include_subdomains);
+    collect_chrome_missing_alt_images(
+        body,
+        main_root,
+        boundary_kind,
+        final_url,
+        &mut missing_alt_images,
+    );
 
     analysis.boundary_kind = boundary_kind;
     analysis.total_words = total_words;
@@ -59,6 +68,7 @@ pub fn extract_dom_content(
     analysis.headings_count = headings_count;
     analysis.sections = sections;
     analysis.chrome_headings = chrome_headings;
+    analysis.missing_alt_images = missing_alt_images;
     analysis
 }
 
@@ -434,6 +444,178 @@ fn walk_chrome_headings(
     }
 }
 
+struct ChromeImageWalkCtx<'a> {
+    body: ElementRef<'a>,
+    main_root: ElementRef<'a>,
+    boundary_kind: ContentBoundaryKind,
+    final_url: &'a Url,
+}
+
+fn collect_chrome_missing_alt_images(
+    body: ElementRef<'_>,
+    main_root: ElementRef<'_>,
+    boundary_kind: ContentBoundaryKind,
+    final_url: &Url,
+    out: &mut Vec<MissingAltImage>,
+) {
+    if out.len() >= MAX_MISSING_ALT_IMAGES {
+        return;
+    }
+    let ctx = ChromeImageWalkCtx {
+        body,
+        main_root,
+        boundary_kind,
+        final_url,
+    };
+    walk_chrome_missing_alt_images(body, &ctx, None, false, out);
+}
+
+fn walk_chrome_missing_alt_images(
+    el: ElementRef<'_>,
+    ctx: &ChromeImageWalkCtx<'_>,
+    active_landmark: Option<&'static str>,
+    inside_main: bool,
+    out: &mut Vec<MissingAltImage>,
+) {
+    if out.len() >= MAX_MISSING_ALT_IMAGES || is_non_visible_element(el) {
+        return;
+    }
+
+    let now_inside_main = inside_main || el.id() == ctx.main_root.id();
+    let now_landmark = if el.id() != ctx.body.id() {
+        boilerplate_landmark_name(el).or(active_landmark)
+    } else {
+        active_landmark
+    };
+
+    if el.value().name() == "img" {
+        let landmark_label = if let Some(lm) = now_landmark {
+            Some(format!("<{lm}>"))
+        } else if ctx.boundary_kind != ContentBoundaryKind::BodyFallback && !now_inside_main {
+            Some("outside-main".to_owned())
+        } else {
+            None
+        };
+
+        if let Some(label) = landmark_label
+            && let Some(img) = extract_missing_alt_image(el, ctx.final_url, Some(label), true)
+        {
+            out.push(img);
+        }
+        return;
+    }
+
+    for child in el.children() {
+        if out.len() >= MAX_MISSING_ALT_IMAGES {
+            break;
+        }
+        if let Some(child_el) = ElementRef::wrap(child) {
+            walk_chrome_missing_alt_images(child_el, ctx, now_landmark, now_inside_main, out);
+        }
+    }
+}
+
+fn extract_missing_alt_image(
+    el: ElementRef<'_>,
+    final_url: &Url,
+    section_heading: Option<String>,
+    in_chrome: bool,
+) -> Option<MissingAltImage> {
+    let alt = el.value().attr("alt").map(str::trim).unwrap_or("");
+    if !alt.is_empty() {
+        return None;
+    }
+    let raw_src = el
+        .value()
+        .attr("src")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            el.value()
+                .attr("data-src")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| el.value().attr("srcset").and_then(first_srcset_url));
+    let src = match raw_src {
+        Some(raw) => format_image_src(raw, final_url),
+        None => "(no src)".to_owned(),
+    };
+    let width = parse_img_dimension(el, "width");
+    let height = parse_img_dimension(el, "height");
+    Some(MissingAltImage {
+        src,
+        section_heading,
+        in_chrome,
+        width,
+        height,
+    })
+}
+
+fn first_srcset_url(srcset: &str) -> Option<&str> {
+    let trimmed = srcset.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
+        return trimmed.split_whitespace().next().filter(|s| !s.is_empty());
+    }
+    trimmed
+        .split(',')
+        .map(str::trim)
+        .find(|entry| !entry.is_empty())
+        .and_then(|entry| entry.split_whitespace().next())
+        .filter(|s| !s.is_empty())
+}
+
+fn format_image_src(raw: &str, final_url: &Url) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "(no src)".to_owned();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("data:") {
+        if trimmed.len() <= 48 && !lower.contains("base64,") {
+            return trimmed.to_owned();
+        }
+        let after_scheme = &trimmed[5..];
+        let mime = after_scheme
+            .split([';', ','])
+            .next()
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && m.len() <= 32);
+        return match mime {
+            Some(m) => format!("data:{m}... (inline)"),
+            None => "data:image/... (inline)".to_owned(),
+        };
+    }
+    if let Ok(resolved) = final_url.join(trimmed)
+        && resolved.scheme() == final_url.scheme()
+        && resolved.host_str() == final_url.host_str()
+        && resolved.port_or_known_default() == final_url.port_or_known_default()
+    {
+        let mut short = resolved.path().to_owned();
+        if let Some(q) = resolved.query() {
+            short.push('?');
+            short.push_str(q);
+        }
+        return truncate_preview(&short, MAX_IMAGE_SRC_CHARS);
+    }
+    truncate_preview(trimmed, MAX_IMAGE_SRC_CHARS)
+}
+
+fn parse_img_dimension(el: ElementRef<'_>, attr_name: &str) -> Option<u32> {
+    el.value().attr(attr_name).and_then(|s| {
+        let trimmed = s.trim();
+        let stripped = trimmed
+            .strip_suffix("px")
+            .or_else(|| trimmed.strip_suffix("PX"))
+            .unwrap_or(trimmed)
+            .trim();
+        stripped.parse::<u32>().ok()
+    })
+}
+
 struct SectionBuilder {
     order: usize,
     level: u8,
@@ -558,6 +740,7 @@ struct SectionWalker<'a> {
     sections: Vec<SectionBuilder>,
     heading_stack: Vec<(u8, usize)>,
     headings_count: HeadingCountBreakdown,
+    missing_alt_images: Vec<MissingAltImage>,
     next_heading_order: usize,
     in_pre_depth: usize,
 }
@@ -664,12 +847,29 @@ impl<'a> SectionWalker<'a> {
                 sec.elements.blockquotes = sec.elements.blockquotes.saturating_add(1);
             }
             "img" => {
-                let sec = self.current_mut();
-                sec.elements.images = sec.elements.images.saturating_add(1);
-                let alt = el.value().attr("alt").map(str::trim).unwrap_or("");
-                if alt.is_empty() {
-                    sec.elements.images_missing_alt =
-                        sec.elements.images_missing_alt.saturating_add(1);
+                let (is_missing_alt, section_heading) = {
+                    let sec = self.current_mut();
+                    sec.elements.images = sec.elements.images.saturating_add(1);
+                    let alt = el.value().attr("alt").map(str::trim).unwrap_or("");
+                    if alt.is_empty() {
+                        sec.elements.images_missing_alt =
+                            sec.elements.images_missing_alt.saturating_add(1);
+                        let heading = if sec.level >= 1 && !sec.heading_text.is_empty() {
+                            Some(sec.heading_text.clone())
+                        } else {
+                            None
+                        };
+                        (true, heading)
+                    } else {
+                        (false, None)
+                    }
+                };
+                if is_missing_alt
+                    && self.missing_alt_images.len() < MAX_MISSING_ALT_IMAGES
+                    && let Some(img) =
+                        extract_missing_alt_image(el, self.final_url, section_heading, false)
+                {
+                    self.missing_alt_images.push(img);
                 }
             }
             "a" => {
@@ -703,7 +903,7 @@ fn extract_sections(
     main_root: ElementRef<'_>,
     final_url: &Url,
     include_subdomains: bool,
-) -> (HeadingCountBreakdown, Vec<ContentSection>) {
+) -> (HeadingCountBreakdown, Vec<ContentSection>, Vec<MissingAltImage>) {
     let mut walker = SectionWalker {
         main_root,
         final_url,
@@ -711,6 +911,7 @@ fn extract_sections(
         sections: vec![SectionBuilder::new_intro()],
         heading_stack: Vec::new(),
         headings_count: HeadingCountBreakdown::default(),
+        missing_alt_images: Vec::new(),
         next_heading_order: 1,
         in_pre_depth: 0,
     };
@@ -727,7 +928,7 @@ fn extract_sections(
         finalized.push(section);
     }
 
-    (walker.headings_count, finalized)
+    (walker.headings_count, finalized, walker.missing_alt_images)
 }
 
 fn extract_section_link(
@@ -1629,5 +1830,125 @@ mod tests {
         assert!(report.sections[0].preview_text.ends_with("..."));
         assert_eq!(report.sections[0].links.len(), 1);
         assert!(report.sections[0].links[0].context_snippet.chars().count() <= 120);
+    }
+
+    #[test]
+    fn missing_alt_images_captures_body_chrome_inline_data_and_dimensions() {
+        let long_b64 = "A".repeat(120);
+        let filler = repeat_words("editorial", 25);
+        let html = format!(
+            r#"<!doctype html>
+            <html>
+              <body>
+                <header>
+                  <img src="https://example.test/assets/logo.svg" width="140px" height="32">
+                  <img src="/assets/ok-logo.svg" alt="Company Logo">
+                  <nav>
+                    <img data-src="/icons/menu-toggle.png" alt="   " width="24" height="24">
+                  </nav>
+                </header>
+                <main>
+                  <img src="/images/pre-heading-banner.jpg" width="960" height="240">
+                  <h1>Waterproof Specs</h1>
+                  <p>{filler}</p>
+                  <img src="https://cdn.other.test/hero.webp" alt="Valid alt description">
+                  <img srcset="https://cdn.other.test/tread-1x.webp 1x, https://cdn.other.test/tread-2x.webp 2x" width="640" height="480">
+                  <h2>Inline Icons</h2>
+                  <p>Some inline art and missing sources.</p>
+                  <img src="data:image/png;base64,{long_b64}" width="48" height="48">
+                  <img alt="">
+                  <aside>
+                    <img src="/ads/promo-card.png" width="300" height="250">
+                  </aside>
+                </main>
+                <footer>
+                  <img src="/footer/badge.png">
+                </footer>
+              </body>
+            </html>"#
+        );
+
+        let url = test_url("https://example.test/products/trail-shoe");
+        let report = extract_dom_content(&html, &url, false);
+
+        // 4 body missing-alt images + 4 chrome missing-alt images = 8 total.
+        assert_eq!(report.missing_alt_images.len(), 8);
+
+        // Body images appear first in DOM order.
+        let b0 = &report.missing_alt_images[0];
+        assert_eq!(b0.src, "/images/pre-heading-banner.jpg");
+        assert_eq!(b0.section_heading, None);
+        assert!(!b0.in_chrome);
+        assert_eq!(b0.width, Some(960));
+        assert_eq!(b0.height, Some(240));
+
+        let b1 = &report.missing_alt_images[1];
+        assert_eq!(b1.src, "https://cdn.other.test/tread-1x.webp");
+        assert_eq!(b1.section_heading.as_deref(), Some("Waterproof Specs"));
+        assert!(!b1.in_chrome);
+        assert_eq!(b1.width, Some(640));
+        assert_eq!(b1.height, Some(480));
+
+        let b2 = &report.missing_alt_images[2];
+        assert_eq!(b2.src, "data:image/png... (inline)");
+        assert!(!b2.src.contains(&long_b64));
+        assert_eq!(b2.section_heading.as_deref(), Some("Inline Icons"));
+        assert!(!b2.in_chrome);
+        assert_eq!(b2.width, Some(48));
+        assert_eq!(b2.height, Some(48));
+
+        let b3 = &report.missing_alt_images[3];
+        assert_eq!(b3.src, "(no src)");
+        assert_eq!(b3.section_heading.as_deref(), Some("Inline Icons"));
+        assert!(!b3.in_chrome);
+        assert_eq!(b3.width, None);
+        assert_eq!(b3.height, None);
+
+        // Chrome images record landmark tags and in_chrome = true.
+        let c0 = &report.missing_alt_images[4];
+        assert_eq!(c0.src, "/assets/logo.svg");
+        assert_eq!(c0.section_heading.as_deref(), Some("<header>"));
+        assert!(c0.in_chrome);
+        assert_eq!(c0.width, Some(140));
+        assert_eq!(c0.height, Some(32));
+
+        let c1 = &report.missing_alt_images[5];
+        assert_eq!(c1.src, "/icons/menu-toggle.png");
+        assert_eq!(c1.section_heading.as_deref(), Some("<nav>"));
+        assert!(c1.in_chrome);
+        assert_eq!(c1.width, Some(24));
+        assert_eq!(c1.height, Some(24));
+
+        let c2 = &report.missing_alt_images[6];
+        assert_eq!(c2.src, "/ads/promo-card.png");
+        assert_eq!(c2.section_heading.as_deref(), Some("<aside>"));
+        assert!(c2.in_chrome);
+        assert_eq!(c2.width, Some(300));
+        assert_eq!(c2.height, Some(250));
+
+        let c3 = &report.missing_alt_images[7];
+        assert_eq!(c3.src, "/footer/badge.png");
+        assert_eq!(c3.section_heading.as_deref(), Some("<footer>"));
+        assert!(c3.in_chrome);
+        assert_eq!(c3.width, None);
+        assert_eq!(c3.height, None);
+
+        // Verify the 40-image cap holds when a page has many missing-alt images.
+        let many_imgs: String = (0..55)
+            .map(|i| format!(r#"<img src="/gallery/photo-{i}.jpg">"#))
+            .collect();
+        let capped_html = format!(
+            r#"<html><body><main><h1>Gallery</h1><p>{filler}</p>{many_imgs}</main></body></html>"#
+        );
+        let capped = extract_dom_content(&capped_html, &url, false);
+        assert_eq!(capped.missing_alt_images.len(), 40);
+
+        // Backward-compatible deserialization when missing_alt_images is absent from JSON.
+        let mut val = serde_json::to_value(&report).expect("serialize");
+        val.as_object_mut()
+            .expect("json object")
+            .remove("missing_alt_images");
+        let parsed: ContentAnalysis = serde_json::from_value(val).expect("backward-compat deserialize");
+        assert!(parsed.missing_alt_images.is_empty());
     }
 }

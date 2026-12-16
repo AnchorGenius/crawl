@@ -198,6 +198,16 @@ pub struct DuplicateLinkTarget {
     pub anchors: Vec<String>,
 }
 
+/// One `<img>` element found without usable `alt` text (missing or whitespace-only).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissingAltImage {
+    pub src: String,
+    pub section_heading: Option<String>,
+    pub in_chrome: bool,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
 /// Master deterministic content structure report for one crawled page.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ContentAnalysis {
@@ -210,6 +220,8 @@ pub struct ContentAnalysis {
     pub headings_count: HeadingCountBreakdown,
     pub sections: Vec<ContentSection>,
     pub chrome_headings: Vec<ChromeHeading>,
+    #[serde(default)]
+    pub missing_alt_images: Vec<MissingAltImage>,
     pub lints: Vec<ContentLint>,
     pub passage: PassageReadiness,
     pub readability: ReadabilityStats,
@@ -357,6 +369,8 @@ impl ContentAnalysis {
                     elements: SectionElements {
                         paragraphs: 4,
                         tables: 1,
+                        images: 1,
+                        images_missing_alt: 1,
                         ..SectionElements::default()
                     },
                     links: vec![],
@@ -391,6 +405,22 @@ impl ContentAnalysis {
                 text: "Subscribe to Newsletter".into(),
                 landmark: "footer".into(),
             }],
+            missing_alt_images: vec![
+                MissingAltImage {
+                    src: "/images/outsole-lug-diagram.webp".into(),
+                    section_heading: Some("Sizing, Drop & Outsole Specs".into()),
+                    in_chrome: false,
+                    width: Some(800),
+                    height: Some(520),
+                },
+                MissingAltImage {
+                    src: "/assets/newsletter-badge.png".into(),
+                    section_heading: Some("<footer>".into()),
+                    in_chrome: true,
+                    width: Some(120),
+                    height: Some(36),
+                },
+            ],
             lints: vec![
                 ContentLint {
                     code: "link_starved_section".into(),

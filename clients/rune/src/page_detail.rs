@@ -2,10 +2,10 @@ use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crawl_app_api::{
-    ChangeDirection, CheckStatus, CloudConnectionState, ContentAnalysis, InkwakePalette,
-    LinkStatusInfo, OpenHint, PageChangeItem, PageDigest, PageHistoryReport, PageInspectorData,
-    PageRunDelta, PageRunSnapshot, PageSection, PaneSlot, PathHop, Rgba8, SchemaDiff,
-    SchemaDiffKind, SectionDiff, SectionDiffKind, StructuredDataAnalysis, VerdictTone,
+    CalloutEvidenceItem, ChangeDirection, CheckStatus, CloudConnectionState, ContentAnalysis,
+    InkwakePalette, LinkStatusInfo, OpenHint, PageChangeItem, PageDigest, PageHistoryReport,
+    PageInspectorData, PageRunDelta, PageRunSnapshot, PageSection, PaneSlot, PathHop, Rgba8,
+    SchemaDiff, SchemaDiffKind, SectionDiff, SectionDiffKind, StructuredDataAnalysis, VerdictTone,
     WorkspaceRoute, format_relative_unix_ms, format_unix_ms_short, short_host_label,
     short_url_path,
 };
@@ -213,7 +213,7 @@ pub fn page_detail_view(
         match section {
             PageSection::Overview => {
                 flow = flow
-                    .child(detail_attention_card(s, detail, &digest, history, pane, p))
+                    .child(detail_attention_card(s, detail, &digest, history, pane, p, vp))
                     .child(detail_snippet_and_directives_card(s, detail, p))
                     .child(detail_links_preview_card(s, detail, pane, p, vp));
                 if history.snapshots.len() >= 2 {
@@ -985,7 +985,7 @@ fn detail_overview_left(
         .pr(6.0)
         .pb(6.0)
         .gap(14.0)
-        .child(detail_attention_card(s, detail, digest, history, pane, p))
+        .child(detail_attention_card(s, detail, digest, history, pane, p, vp))
         .child(detail_snippet_and_directives_card(s, detail, p))
         .child(detail_links_preview_card(s, detail, pane, p, vp));
 
@@ -1260,6 +1260,57 @@ fn detail_links_preview_card(
         .child(body)
 }
 
+fn callout_evidence_block(
+    evidence: &[CalloutEvidenceItem],
+    dark: bool,
+    p: InkwakePalette,
+    vp: ViewportLayout,
+) -> El {
+    let label_w = if vp.is_compact() { 116.0 } else { 160.0 };
+    let divider_color = with_alpha(p.line_soft, if dark { 0.30 } else { 0.36 });
+    let mut table = col()
+        .w_full()
+        .radius(5.0)
+        .fill(rgba(p.sunk))
+        .border(1.0, with_alpha(p.line_soft, if dark { 0.32 } else { 0.38 }));
+
+    for (ev_idx, ev) in evidence.iter().enumerate() {
+        if ev_idx > 0 {
+            table = table.child(el().w_full().h(1.0).fill(divider_color));
+        }
+        table = table.child(
+            row()
+                .w_full()
+                .px(9.0)
+                .py(5.5)
+                .gap(10.0)
+                .child(
+                    text(ev.label.clone())
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.muted))
+                        .w(label_w)
+                        .shrink()
+                        .truncate(),
+                )
+                .child(
+                    text(ev.value.clone())
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.ink))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .wrap(),
+                ),
+        );
+    }
+
+    col()
+        .w_full()
+        .gap(4.0)
+        .child(text("EVIDENCE").font(TY_EYEBROW).color(rgba(p.muted)))
+        .child(table)
+}
+
 /// THE SINGLE FOCAL CARD OF PAGE DETAIL:
 /// Merges all prioritized signals + issues into one deduplicated, ordered action brief.
 /// Uses Tier-1 Hero framing ONLY when actual faults/warnings exist; recedes to calm green when clean.
@@ -1270,6 +1321,7 @@ fn detail_attention_card(
     history: &PageHistoryReport,
     pane: PaneSlot,
     p: InkwakePalette,
+    vp: ViewportLayout,
 ) -> El {
     let actionable_count = digest
         .callouts
@@ -1281,6 +1333,9 @@ fn detail_attention_card(
         .iter()
         .filter(|c| c.status == CheckStatus::Fail)
         .count();
+    let callout_count = digest.callouts.len();
+    let all_expanded =
+        callout_count > 0 && (0..callout_count).all(|i| s.expanded_callouts.contains(&i));
 
     let mut rows = col().w_full().gap(7.0);
     if digest.callouts.is_empty() {
@@ -1311,7 +1366,21 @@ fn detail_attention_card(
     } else {
         for (idx, callout) in digest.callouts.iter().enumerate() {
             let (bg, accent, fg) = check_colors(callout.status, p);
+            let accent_raw = match callout.status {
+                CheckStatus::Fail => p.coral,
+                CheckStatus::Warn => p.warn,
+                CheckStatus::Pass => p.good,
+            };
             let is_urgent = callout.status == CheckStatus::Fail;
+            let is_expanded = s.expanded_callouts.contains(&idx);
+            let card_border = if is_expanded {
+                with_alpha(accent_raw, if s.dark { 0.70 } else { 0.58 })
+            } else if is_urgent {
+                with_alpha(p.coral, if s.dark { 0.55 } else { 0.40 })
+            } else {
+                with_alpha(p.line_soft, if s.dark { 0.30 } else { 0.32 })
+            };
+
             let mut body_col = col().grow(1.0).shrink().min_w(0.0).gap(1.5).child(
                 text(callout.message.clone())
                     .font(TY_LABEL)
@@ -1328,36 +1397,196 @@ fn detail_attention_card(
                         .wrap(),
                 );
             }
-            rows = rows.child(
-                row()
-                    .key(format!("digest-callout-{idx}"))
-                    .w_full()
-                    .px(11.0)
-                    .py(8.5)
-                    .gap(10.0)
-                    .center_y()
-                    .radius(8.0)
-                    .fill(bg)
-                    .border(
-                        1.0,
-                        if is_urgent {
-                            with_alpha(p.coral, if s.dark { 0.55 } else { 0.40 })
+
+            let disclosure_chip = el()
+                .h(22.0)
+                .px(7.5)
+                .center()
+                .radius(5.0)
+                .fill(rgba(p.panel))
+                .border(
+                    1.0,
+                    if is_expanded {
+                        with_alpha(p.sea, if s.dark { 0.65 } else { 0.50 })
+                    } else {
+                        with_alpha(p.line_soft, if s.dark { 0.48 } else { 0.42 })
+                    },
+                )
+                .child(
+                    text(if is_expanded { "Hide ^" } else { "Details v" })
+                        .font(TY_MONO_SM)
+                        .color(if is_expanded {
+                            rgba(p.sea)
                         } else {
-                            with_alpha(p.line_soft, if s.dark { 0.30 } else { 0.32 })
-                        },
-                    )
-                    .child(el().w(3.5).h(26.0).radius(2.0).fill(accent))
-                    .child(
-                        el().w(78.0)
-                            .py(2.5)
+                            rgba(p.ink2)
+                        }),
+                );
+
+            let header_row = row()
+                .key(format!("digest-callout-toggle-{idx}"))
+                .role("button")
+                .focusable(true)
+                .press_on_return()
+                .cursor(Cursor::Pointer)
+                .label(format!("{} - {}", callout.tag, callout.message))
+                .w_full()
+                .px(11.0)
+                .py(8.5)
+                .gap(10.0)
+                .center_y()
+                .radius(7.0)
+                .hover_fill(bg.brightness(if s.dark { 1.12 } else { 0.97 }))
+                .on_press(move |s: &mut State| s.toggle_callout_expanded(idx))
+                .child(el().w(3.5).h(26.0).radius(2.0).fill(accent))
+                .child(
+                    el().w(78.0)
+                        .py(2.5)
+                        .center()
+                        .radius(4.0)
+                        .fill(rgba(p.panel))
+                        .border(1.0, accent)
+                        .child(text(callout.tag.clone()).font(TY_EYEBROW).color(fg)),
+                )
+                .child(body_col)
+                .child(disclosure_chip);
+
+            let mut callout_card = col()
+                .key(format!("digest-callout-{idx}"))
+                .w_full()
+                .radius(8.0)
+                .fill(bg)
+                .border(1.0, card_border)
+                .child(header_row);
+
+            if is_expanded {
+                let mut drawer = col()
+                    .key(format!("digest-callout-body-{idx}"))
+                    .w_full()
+                    .padding(10.0)
+                    .gap(8.0)
+                    .radius(6.0)
+                    .fill(rgba(p.panel))
+                    .border(1.0, with_alpha(p.line_soft, 0.45));
+
+                let has_explanation = !callout.explanation.trim().is_empty();
+                let has_evidence = !callout.evidence.is_empty();
+                let has_fix = !callout.fix_hint.trim().is_empty();
+                let action_pair = callout.action_label.as_ref().zip(callout.action.as_ref());
+
+                if has_explanation {
+                    drawer = drawer.child(
+                        col()
+                            .w_full()
+                            .gap(3.0)
+                            .child(
+                                text("WHAT THIS MEANS")
+                                    .font(TY_EYEBROW)
+                                    .color(rgba(p.muted)),
+                            )
+                            .child(
+                                text(callout.explanation.clone())
+                                    .font(TY_BODY)
+                                    .color(rgba(p.ink))
+                                    .w_full()
+                                    .wrap(),
+                            ),
+                    );
+                }
+
+                if has_evidence {
+                    drawer = drawer.child(callout_evidence_block(&callout.evidence, s.dark, p, vp));
+                }
+
+                if has_fix || action_pair.is_some() {
+                    if has_explanation || has_evidence {
+                        drawer = drawer.child(
+                            el().w_full()
+                                .h(1.0)
+                                .fill(with_alpha(p.line_soft, if s.dark { 0.30 } else { 0.38 })),
+                        );
+                    }
+
+                    let fix_col = has_fix.then(|| {
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(3.0)
+                            .child(text("HOW TO FIX").font(TY_EYEBROW).color(rgba(p.muted)))
+                            .child(
+                                text(callout.fix_hint.clone())
+                                    .font(TY_BODY)
+                                    .color(rgba(p.ink2))
+                                    .w_full()
+                                    .wrap(),
+                            )
+                    });
+
+                    let action_btn = action_pair.map(|(lbl, act)| {
+                        let act_clone = act.clone();
+                        let lbl_str = lbl.clone();
+                        el().key(format!("digest-callout-action-{idx}"))
+                            .role("button")
+                            .label(lbl_str.clone())
+                            .focusable(true)
+                            .press_on_return()
+                            .cursor(Cursor::Pointer)
+                            .h(28.0)
+                            .px(10.0)
                             .center()
-                            .radius(4.0)
-                            .fill(rgba(p.panel))
-                            .border(1.0, accent)
-                            .child(text(callout.tag.clone()).font(TY_EYEBROW).color(fg)),
-                    )
-                    .child(body_col),
-            );
+                            .radius(6.0)
+                            .fill(rgba(p.sea_soft))
+                            .border(1.0, with_alpha(p.sea, if s.dark { 0.65 } else { 0.55 }))
+                            .hover_fill(rgba(p.sea_soft).brightness(if s.dark {
+                                1.15
+                            } else {
+                                0.94
+                            }))
+                            .on_press(move |s: &mut State| {
+                                s.execute_callout_action(pane, act_clone.clone());
+                            })
+                            .child(text(lbl_str).font(TY_LABEL).color(rgba(p.sea)))
+                    });
+
+                    let footer = if vp.is_compact() {
+                        let mut stack = col().w_full().gap(8.0);
+                        if let Some(fc) = fix_col {
+                            stack = stack.child(fc.w_full());
+                        }
+                        if let Some(btn) = action_btn {
+                            stack = stack.child(row().w_full().child(btn).child(spacer()));
+                        }
+                        stack
+                    } else {
+                        let mut line = row().w_full().gap(12.0).center_y();
+                        if let Some(fc) = fix_col {
+                            line = line.child(fc);
+                        } else {
+                            line = line.child(spacer());
+                        }
+                        if let Some(btn) = action_btn {
+                            line = line.child(btn);
+                        }
+                        line
+                    };
+
+                    drawer = drawer.child(footer);
+                }
+
+                if !has_explanation && !has_evidence && !has_fix && action_pair.is_none() {
+                    drawer = drawer.child(
+                        text("No additional diagnostic details recorded for this finding.")
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.muted))
+                            .w_full()
+                            .wrap(),
+                    );
+                }
+
+                callout_card = callout_card.child(el().w_full().px(8.0).pb(8.0).child(drawer));
+            }
+
+            rows = rows.child(callout_card);
         }
     }
 
@@ -1437,6 +1666,39 @@ fn detail_attention_card(
 
     let needs_hero_focus = digest.tone != VerdictTone::Healthy || fail_count > 0;
 
+    let mut header_right = row().center_y().gap(8.0).child(right_badge);
+    if !digest.callouts.is_empty() {
+        let expand_all_label = if all_expanded {
+            "Collapse all"
+        } else {
+            "Expand all"
+        };
+        header_right = header_right.child(
+            el().key("attention-expand-all-btn")
+                .role("button")
+                .label(if all_expanded {
+                    "Collapse all findings"
+                } else {
+                    "Expand all findings"
+                })
+                .focusable(true)
+                .press_on_return()
+                .cursor(Cursor::Pointer)
+                .px(8.0)
+                .py(3.0)
+                .radius(5.0)
+                .fill(rgba(p.sunk))
+                .border(1.0, with_alpha(p.line_soft, 0.45))
+                .hover_fill(rgba(p.sea_soft))
+                .on_press(move |s: &mut State| s.toggle_all_callouts_expanded(callout_count))
+                .child(
+                    text(expand_all_label)
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.ink2)),
+                ),
+        );
+    }
+
     let header = row()
         .w_full()
         .center_y()
@@ -1449,7 +1711,7 @@ fn detail_attention_card(
         } else {
             calm_heading("Clean Page Verdict", p)
         })
-        .child(right_badge);
+        .child(header_right);
 
     // Bold focal contrast: Tier-1 Hero border+shadow ONLY when the page truly needs attention!
     let base = if needs_hero_focus {

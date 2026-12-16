@@ -21,7 +21,7 @@ pub use crawl_engine::{
     ChromeHeading, ChunkFitness, ContentAnalysis, ContentBoundaryKind, ContentLint,
     ContentLintSeverity, ContentSection, CrawlConfig, CrawlPreset, DiscoveryMeta,
     DuplicateLinkTarget, FeedLink, HeadingCountBreakdown, HreflangLink, IssueSeverity,
-    JsonLdBlock, LinkProbeResult, PageIssue, PassageReadiness, ReadabilityStats,
+    JsonLdBlock, LinkProbeResult, MissingAltImage, PageIssue, PassageReadiness, ReadabilityStats,
     RichResultEligibility, SchemaDiff, SchemaDiffKind, SchemaEntity, SchemaEntityStatus,
     SchemaFinding, SchemaParityCheck, SchemaPropStatus, SchemaProperty, SchemaSeverity,
     SchemaSyntax, SchemaValueKind, SectionDiff, SectionDiffKind, SectionElements, SectionLink,
@@ -47,7 +47,9 @@ pub use crawl_sync::{
     SyncError, SyncTransport, UrlCloudOverlay, encode_gzip_base64,
 };
 pub use activity::{ActivityEntry, ActivityLevel, ActivityLog, MAX_ACTIVITY_ENTRIES};
-pub use digest::{CheckStatus, ContractCheck, PageCallout, PageDigest};
+pub use digest::{
+    CalloutAction, CalloutEvidenceItem, CheckStatus, ContractCheck, PageCallout, PageDigest,
+};
 pub use theme::{InkwakePalette, Rgba8};
 pub use workspace::{
     MAX_JUMP_HISTORY, MAX_WORKSPACE_TABS, OpenBehavior, OpenHint, PageComparisonDelta,

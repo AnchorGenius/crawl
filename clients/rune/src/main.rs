@@ -25,13 +25,13 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 
 use crawl_app_api::{
-    ActivityLevel, ActivityLog, AppEvent, AppHandle, BridgeSimulation, CloudSyncConfig, Command,
-    ContentAnalysis, CrawlConfig, CrawlPreset, InkwakePalette, LinkStatusInfo, OpenHint,
-    PageComparisonDelta, PageHistoryReport, PageInspectorData, PageQuery, PageSection, PageSlice,
-    PaneSlot, PathHop, RunRecord, RunSilhouette, SortColumn, SoundingReport, StatusFilter,
-    StructuredDataAnalysis, TemplateContentBlueprint, TemplatePageOutlier, TemplateSchemaBlueprint,
-    TemplateSectionConsensus, VerifyReport, WorkspaceRoute, WorkspaceState, classify_url_template,
-    detect_chrome_binary, short_host_label,
+    ActivityLevel, ActivityLog, AppEvent, AppHandle, BridgeSimulation, CalloutAction,
+    CloudSyncConfig, Command, ContentAnalysis, CrawlConfig, CrawlPreset, InkwakePalette,
+    LinkStatusInfo, OpenHint, PageComparisonDelta, PageHistoryReport, PageInspectorData, PageQuery,
+    PageSection, PageSlice, PaneSlot, PathHop, RunRecord, RunSilhouette, SortColumn,
+    SoundingReport, StatusFilter, StructuredDataAnalysis, TemplateContentBlueprint,
+    TemplatePageOutlier, TemplateSchemaBlueprint, TemplateSectionConsensus, VerifyReport,
+    WorkspaceRoute, WorkspaceState, classify_url_template, detect_chrome_binary, short_host_label,
 };
 use rune::{App, AppSpec, Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row, spacer};
 
@@ -152,6 +152,7 @@ pub struct State {
     pub workspace: WorkspaceState,
     pub page_cache: HashMap<i64, CachedPageDetail>,
     pub detail_show_all_tech: bool,
+    pub expanded_callouts: HashSet<usize>,
     pub expanded_content_sections: HashSet<usize>,
     pub content_links_only: bool,
     pub template_blueprints: HashMap<String, TemplateContentBlueprint>,
@@ -266,6 +267,7 @@ impl State {
             workspace: WorkspaceState::new(),
             page_cache: HashMap::new(),
             detail_show_all_tech: false,
+            expanded_callouts: HashSet::new(),
             expanded_content_sections: HashSet::new(),
             content_links_only: false,
             template_blueprints: HashMap::new(),
@@ -853,6 +855,7 @@ impl State {
             };
             self.selected_page_id = None;
             self.page_cache.clear();
+            self.expanded_callouts.clear();
             self.expanded_content_sections.clear();
             self.template_blueprints.clear();
             self.template_schema_blueprints.clear();
@@ -1004,6 +1007,7 @@ impl State {
         self.active_run_id = Some(run_id);
         self.workspace.reset_to_overview();
         self.page_cache.clear();
+        self.expanded_callouts.clear();
         self.expanded_content_sections.clear();
         self.template_blueprints.clear();
         self.template_schema_blueprints.clear();
@@ -1119,6 +1123,7 @@ impl State {
         self.selected_page_id = Some(page_id);
         self.ledger_open = false;
         self.detail_show_all_tech = false;
+        self.expanded_callouts.clear();
         self.expanded_content_sections.clear();
         self.content_links_only = false;
         self.reset_schema_ui_state();
@@ -1165,6 +1170,122 @@ impl State {
         }
     }
 
+    pub fn toggle_callout_expanded(&mut self, idx: usize) {
+        if !self.expanded_callouts.remove(&idx) {
+            self.expanded_callouts.insert(idx);
+        }
+    }
+
+    pub fn toggle_all_callouts_expanded(&mut self, total: usize) {
+        if self.expanded_callouts.len() >= total && total > 0 {
+            self.expanded_callouts.clear();
+        } else {
+            self.expanded_callouts.extend(0..total);
+        }
+    }
+
+    pub fn execute_callout_action(&mut self, pane: PaneSlot, action: CalloutAction) {
+        match action {
+            CalloutAction::OpenContent { section_index } => {
+                self.set_page_section_in_pane(pane, PageSection::Content);
+                if let Some(order) = section_index {
+                    self.content_links_only = false;
+                    self.expand_content_section(order);
+                }
+            }
+            CalloutAction::OpenSchema {
+                entity_type,
+                issues_only,
+            } => {
+                self.set_page_section_in_pane(pane, PageSection::Schema);
+                self.schema_filter = if issues_only {
+                    SchemaEntityFilter::IssuesOnly
+                } else {
+                    SchemaEntityFilter::All
+                };
+                if let Some(ty) = entity_type {
+                    let targets: Vec<(String, bool)> = self
+                        .workspace
+                        .pane_route(pane)
+                        .and_then(WorkspaceRoute::page_id)
+                        .or(self.selected_page_id)
+                        .and_then(|pid| self.page_cache.get(&pid))
+                        .and_then(|c| c.structured.as_ref())
+                        .map(|sd| {
+                            sd.entities
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, e)| {
+                                    e.primary_type.eq_ignore_ascii_case(&ty)
+                                        || e.types.iter().any(|t| t.eq_ignore_ascii_case(&ty))
+                                })
+                                .map(|(idx, e)| {
+                                    (
+                                        e.id.clone(),
+                                        schema_view::entity_default_expanded(self, idx, e),
+                                    )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for (entity_id, default_expanded) in targets {
+                        if default_expanded {
+                            self.schema_toggled_entities.remove(&entity_id);
+                        } else {
+                            self.schema_toggled_entities.insert(entity_id);
+                        }
+                    }
+                }
+            }
+            CalloutAction::OpenInlinks => {
+                self.set_page_section_in_pane(pane, PageSection::Inlinks);
+            }
+            CalloutAction::OpenOutlinks {
+                filter_redirects,
+                filter_broken,
+            } => {
+                self.set_page_section_in_pane(pane, PageSection::Outlinks);
+                self.outlink_filter = if filter_broken {
+                    OutlinkFilter::Broken
+                } else if filter_redirects {
+                    OutlinkFilter::Redirects
+                } else {
+                    OutlinkFilter::All
+                };
+            }
+            CalloutAction::OpenHistory => {
+                self.set_page_section_in_pane(pane, PageSection::History);
+            }
+            CalloutAction::ReverifyLive => {
+                let url = self
+                    .workspace
+                    .pane_route(pane)
+                    .and_then(|route| match route {
+                        WorkspaceRoute::Page { page_id, url, .. } => self
+                            .page_cache
+                            .get(page_id)
+                            .map(|c| c.inspector.row.url.clone())
+                            .or_else(|| Some(url.clone())),
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        self.selected_page_id
+                            .and_then(|pid| self.page_cache.get(&pid))
+                            .map(|c| c.inspector.row.url.clone())
+                    });
+                if let Some(url) = url {
+                    self.reverify_single_page(url);
+                }
+            }
+            CalloutAction::ExpandTechnicalMeta => {
+                self.detail_show_all_tech = true;
+            }
+            CalloutAction::OpenTemplate => {
+                self.go_up_in_pane(pane);
+            }
+        }
+    }
+
     pub fn toggle_content_section(&mut self, order: usize) {
         if !self.expanded_content_sections.remove(&order) {
             self.expanded_content_sections.insert(order);
@@ -1206,24 +1327,32 @@ impl State {
     }
 
     pub fn go_up_in_pane(&mut self, pane: PaneSlot) {
-        if self.workspace.go_up(pane)
-            && let Some(WorkspaceRoute::Template { template_id }) =
+        if self.workspace.go_up(pane) {
+            self.expanded_callouts.clear();
+            if let Some(WorkspaceRoute::Template { template_id }) =
                 self.workspace.pane_route(pane).cloned()
-        {
-            self.sync_template_scope(&template_id);
+            {
+                self.sync_template_scope(&template_id);
+            }
         }
     }
 
     fn sync_after_history_jump(&mut self, pane: PaneSlot) {
         match self.workspace.pane_route(pane).cloned() {
             Some(WorkspaceRoute::Page { page_id, .. }) => {
+                if self.selected_page_id != Some(page_id) {
+                    self.expanded_callouts.clear();
+                }
                 self.selected_page_id = Some(page_id);
                 self.ensure_page_loaded(page_id);
             }
             Some(WorkspaceRoute::Template { template_id }) => {
+                self.expanded_callouts.clear();
                 self.sync_template_scope(&template_id);
             }
-            _ => {}
+            _ => {
+                self.expanded_callouts.clear();
+            }
         }
     }
 
@@ -1250,6 +1379,9 @@ impl State {
             WorkspaceRoute::Template { template_id } => Some(template_id.clone()),
             _ => None,
         };
+        if target.page_id() != self.selected_page_id {
+            self.expanded_callouts.clear();
+        }
         self.workspace.navigate_to_crumb(pane, target);
         if let Some(tid) = tpl_sync {
             self.sync_template_scope(&tid);
@@ -1261,20 +1393,30 @@ impl State {
         if let Some(tab) = self.workspace.tab(tab_id).cloned() {
             match tab.route {
                 WorkspaceRoute::Page { page_id, .. } => {
+                    if self.selected_page_id != Some(page_id) {
+                        self.expanded_callouts.clear();
+                    }
                     self.selected_page_id = Some(page_id);
                     self.ensure_page_loaded(page_id);
                 }
                 WorkspaceRoute::Template { template_id } => {
+                    self.expanded_callouts.clear();
                     self.sync_template_scope(&template_id);
                 }
-                _ => {}
+                _ => {
+                    self.expanded_callouts.clear();
+                }
             }
         }
     }
 
     pub fn close_tab(&mut self, tab_id: u64) {
         self.workspace.close_tab(tab_id);
-        if let Some(pid) = self.workspace.focused_route().page_id() {
+        let focused_pid = self.workspace.focused_route().page_id();
+        if focused_pid != self.selected_page_id {
+            self.expanded_callouts.clear();
+        }
+        if let Some(pid) = focused_pid {
             self.selected_page_id = Some(pid);
             self.ensure_page_loaded(pid);
         }
@@ -1726,6 +1868,7 @@ impl State {
                 self.cold_start_mode = false;
                 self.workspace.reset_to_overview();
                 self.page_cache.clear();
+                self.expanded_callouts.clear();
                 self.expanded_content_sections.clear();
                 self.template_blueprints.clear();
                 self.template_schema_blueprints.clear();
@@ -2223,6 +2366,52 @@ fn spec() -> AppSpec<State> {
             ("dark", |s| *s = State::seeded_sounding(true, false)),
             ("healthy-skewed", |s| *s = State::seeded_healthy_skewed(false)),
             ("page-detail", |s| *s = State::seeded_page_detail(false, true)),
+            ("page-detail-expanded", |s| {
+                let mut st = State::seeded_page_detail(false, true);
+                if let Some(pid) = st
+                    .workspace
+                    .pane_route(PaneSlot::Primary)
+                    .and_then(WorkspaceRoute::page_id)
+                    && let Some(cached) = st.page_cache.get_mut(&pid)
+                {
+                    let url = cached.inspector.row.url.clone();
+                    if cached.content.as_ref().is_none_or(|c| !c.has_source_html) {
+                        cached.content = Some(ContentAnalysis::demo_sample(&url));
+                    }
+                    if cached
+                        .structured
+                        .as_ref()
+                        .is_none_or(|sd| !sd.has_source_html)
+                    {
+                        cached.structured = Some(StructuredDataAnalysis::demo_sample(&url));
+                    }
+                }
+                st.toggle_callout_expanded(0);
+                *s = st;
+            }),
+            ("page-detail-expanded-dark", |s| {
+                let mut st = State::seeded_page_detail(true, true);
+                if let Some(pid) = st
+                    .workspace
+                    .pane_route(PaneSlot::Primary)
+                    .and_then(WorkspaceRoute::page_id)
+                    && let Some(cached) = st.page_cache.get_mut(&pid)
+                {
+                    let url = cached.inspector.row.url.clone();
+                    if cached.content.as_ref().is_none_or(|c| !c.has_source_html) {
+                        cached.content = Some(ContentAnalysis::demo_sample(&url));
+                    }
+                    if cached
+                        .structured
+                        .as_ref()
+                        .is_none_or(|sd| !sd.has_source_html)
+                    {
+                        cached.structured = Some(StructuredDataAnalysis::demo_sample(&url));
+                    }
+                }
+                st.toggle_callout_expanded(0);
+                *s = st;
+            }),
             ("page-detail-inlinks", |s| {
                 let mut st = State::seeded_page_detail(false, true);
                 st.set_page_section_in_pane(PaneSlot::Primary, PageSection::Inlinks);
@@ -3956,5 +4145,306 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.find("detail-full-inlinks-card").is_some());
         assert!(has_rendered_text(&rt, "STATUS"));
+    }
+
+    #[test]
+    fn needs_attention_callouts_expand_inline_evidence_and_run_follow_up_actions() {
+        let mut st = State::seeded_page_history(false, PageSection::Overview);
+        let pid = st
+            .workspace
+            .pane_route(PaneSlot::Primary)
+            .and_then(WorkspaceRoute::page_id)
+            .expect("active page id");
+        if let Some(cached) = st.page_cache.get_mut(&pid) {
+            let url = cached.inspector.row.url.clone();
+            cached.content = Some(ContentAnalysis::demo_sample(&url));
+            cached.structured = Some(StructuredDataAnalysis::demo_sample(&url));
+        }
+
+        let mut rt = Runtime::new(
+            st,
+            view,
+            (1440.0, 1080.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+
+        let has_rendered_text = |rt: &Runtime<State>, needle: &str| -> bool {
+            rt.elements().into_iter().any(|e| {
+                !e.exiting && e.text.as_deref().is_some_and(|t| t.contains(needle))
+            })
+        };
+
+        let callout_count = rt
+            .elements()
+            .into_iter()
+            .filter(|e| {
+                !e.exiting
+                    && e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("digest-callout-toggle-"))
+            })
+            .count();
+        assert!(
+            callout_count >= 2,
+            "expected at least 2 seeded Needs Attention callouts, got {callout_count}"
+        );
+        assert!(
+            rt.find("digest-callout-body-0").is_none(),
+            "callout detail drawer should start collapsed"
+        );
+        assert!(rt.find("attention-expand-all-btn").is_some());
+
+        // 1. Clicking digest-callout-toggle-0 mounts digest-callout-body-0 with explanation & evidence.
+        let (tx, ty) = rt
+            .find("digest-callout-toggle-0")
+            .expect("callout 0 toggle");
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.expanded_callouts.contains(&0));
+        assert!(
+            rt.find("digest-callout-body-0").is_some(),
+            "expected callout 0 detail drawer to mount after click"
+        );
+        assert!(
+            has_rendered_text(&rt, "WHAT THIS MEANS"),
+            "expected WHAT THIS MEANS section inside expanded callout"
+        );
+        assert!(
+            has_rendered_text(&rt, "EVIDENCE"),
+            "expected EVIDENCE section inside expanded callout"
+        );
+        assert!(
+            has_rendered_text(&rt, "HOW TO FIX"),
+            "expected HOW TO FIX section inside expanded callout"
+        );
+
+        // 2. Clicking attention-expand-all-btn expands all callouts, and clicking again collapses them.
+        let (ex, ey) = rt
+            .find("attention-expand-all-btn")
+            .expect("expand all button");
+        rt.pointer_down(ex, ey);
+        rt.pointer_up(ex, ey);
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.expanded_callouts.len(), callout_count);
+        for i in 0..callout_count {
+            assert!(
+                rt.find(&format!("digest-callout-body-{i}")).is_some(),
+                "expected callout body {i} to be mounted after Expand all"
+            );
+        }
+        assert!(has_rendered_text(&rt, "Collapse all"));
+
+        let (ex2, ey2) = rt
+            .find("attention-expand-all-btn")
+            .expect("collapse all button");
+        rt.pointer_down(ex2, ey2);
+        rt.pointer_up(ex2, ey2);
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.expanded_callouts.is_empty());
+        assert!(rt.find("digest-callout-body-0").is_none());
+        assert!(has_rendered_text(&rt, "Expand all"));
+
+        // 3. Re-open callout 0 and click its follow-up action button.
+        let (tx2, ty2) = rt
+            .find("digest-callout-toggle-0")
+            .expect("callout 0 toggle reopen");
+        rt.pointer_down(tx2, ty2);
+        rt.pointer_up(tx2, ty2);
+        rt.frame(1.0 / 60.0);
+
+        let before_section = match rt.state.workspace.pane_route(PaneSlot::Primary) {
+            Some(WorkspaceRoute::Page { section, .. }) => Some(*section),
+            _ => None,
+        };
+        let before_tech = rt.state.detail_show_all_tech;
+        let (ax, ay) = rt
+            .find("digest-callout-action-0")
+            .expect("callout 0 follow-up action button");
+        rt.pointer_down(ax, ay);
+        rt.pointer_up(ax, ay);
+        rt.frame(1.0 / 60.0);
+
+        let after_section = match rt.state.workspace.pane_route(PaneSlot::Primary) {
+            Some(WorkspaceRoute::Page { section, .. }) => Some(*section),
+            _ => None,
+        };
+        assert!(
+            after_section != before_section
+                || rt.state.detail_show_all_tech != before_tech
+                || rt.state.verify_in_progress,
+            "clicking digest-callout-action-0 must execute its follow-up action"
+        );
+
+        // 4. Verify all typed CalloutAction variants execute cleanly.
+        rt.state.content_links_only = true;
+        rt.state.execute_callout_action(
+            PaneSlot::Primary,
+            CalloutAction::OpenContent {
+                section_index: Some(2),
+            },
+        );
+        assert!(matches!(
+            rt.state.workspace.pane_route(PaneSlot::Primary),
+            Some(WorkspaceRoute::Page {
+                section: PageSection::Content,
+                ..
+            })
+        ));
+        assert!(
+            !rt.state.content_links_only,
+            "targeting a specific content section should clear links_only filter"
+        );
+        assert!(rt.state.expanded_content_sections.contains(&2));
+
+        // OpenSchema with a matching entity type never collapses an already default-expanded entity,
+        // and expands a previously collapsed entity.
+        let target_entity = rt
+            .state
+            .page_cache
+            .get(&pid)
+            .and_then(|c| c.structured.as_ref())
+            .and_then(|sd| sd.entities.iter().enumerate().next())
+            .map(|(idx, e)| (idx, e.id.clone(), e.primary_type.clone()))
+            .expect("demo schema entity");
+        rt.state.execute_callout_action(
+            PaneSlot::Primary,
+            CalloutAction::OpenSchema {
+                entity_type: Some(target_entity.2.clone()),
+                issues_only: true,
+            },
+        );
+        assert!(matches!(
+            rt.state.workspace.pane_route(PaneSlot::Primary),
+            Some(WorkspaceRoute::Page {
+                section: PageSection::Schema,
+                ..
+            })
+        ));
+        assert_eq!(rt.state.schema_filter, SchemaEntityFilter::IssuesOnly);
+        {
+            let sd = rt
+                .state
+                .page_cache
+                .get(&pid)
+                .and_then(|c| c.structured.as_ref())
+                .expect("cached schema");
+            assert!(
+                schema_view::is_entity_expanded(&rt.state, target_entity.0, &sd.entities[target_entity.0]),
+                "OpenSchema must keep default-expanded entity expanded"
+            );
+        }
+
+        // Manually collapse that entity, then ensure OpenSchema re-expands it cleanly.
+        rt.state.toggle_schema_entity(&target_entity.1);
+        rt.state.execute_callout_action(
+            PaneSlot::Primary,
+            CalloutAction::OpenSchema {
+                entity_type: Some(target_entity.2),
+                issues_only: false,
+            },
+        );
+        assert_eq!(rt.state.schema_filter, SchemaEntityFilter::All);
+        {
+            let sd = rt
+                .state
+                .page_cache
+                .get(&pid)
+                .and_then(|c| c.structured.as_ref())
+                .expect("cached schema");
+            assert!(
+                schema_view::is_entity_expanded(&rt.state, target_entity.0, &sd.entities[target_entity.0]),
+                "OpenSchema must re-expand a previously collapsed matching entity"
+            );
+        }
+
+        rt.state
+            .execute_callout_action(PaneSlot::Primary, CalloutAction::OpenInlinks);
+        assert!(matches!(
+            rt.state.workspace.pane_route(PaneSlot::Primary),
+            Some(WorkspaceRoute::Page {
+                section: PageSection::Inlinks,
+                ..
+            })
+        ));
+
+        rt.state.execute_callout_action(
+            PaneSlot::Primary,
+            CalloutAction::OpenOutlinks {
+                filter_redirects: true,
+                filter_broken: false,
+            },
+        );
+        assert!(matches!(
+            rt.state.workspace.pane_route(PaneSlot::Primary),
+            Some(WorkspaceRoute::Page {
+                section: PageSection::Outlinks,
+                ..
+            })
+        ));
+        assert_eq!(rt.state.outlink_filter, OutlinkFilter::Redirects);
+
+        rt.state.execute_callout_action(
+            PaneSlot::Primary,
+            CalloutAction::OpenOutlinks {
+                filter_redirects: true,
+                filter_broken: true,
+            },
+        );
+        assert_eq!(rt.state.outlink_filter, OutlinkFilter::Broken);
+
+        rt.state
+            .execute_callout_action(PaneSlot::Primary, CalloutAction::OpenHistory);
+        assert!(matches!(
+            rt.state.workspace.pane_route(PaneSlot::Primary),
+            Some(WorkspaceRoute::Page {
+                section: PageSection::History,
+                ..
+            })
+        ));
+
+        rt.state.detail_show_all_tech = false;
+        rt.state
+            .execute_callout_action(PaneSlot::Primary, CalloutAction::ExpandTechnicalMeta);
+        assert!(rt.state.detail_show_all_tech);
+
+        rt.state.verify_in_progress = false;
+        rt.state
+            .execute_callout_action(PaneSlot::Primary, CalloutAction::ReverifyLive);
+        assert!(rt.state.verify_in_progress);
+
+        // 5. Expanded callouts clear when opening a different page so indices never bleed across pages.
+        rt.state.expanded_callouts.insert(0);
+        assert!(!rt.state.expanded_callouts.is_empty());
+        if let Some(other_pid) = rt
+            .state
+            .slice
+            .rows
+            .iter()
+            .find(|r| r.id != pid)
+            .map(|r| r.id)
+        {
+            rt.state
+                .open_page_in_pane(PaneSlot::Primary, other_pid, OpenHint::Auto);
+            assert!(
+                rt.state.expanded_callouts.is_empty(),
+                "opening a different page must clear expanded_callouts"
+            );
+        }
+
+        // OpenTemplate navigates up from Page to parent Template view.
+        rt.state
+            .execute_callout_action(PaneSlot::Primary, CalloutAction::OpenTemplate);
+        assert!(matches!(
+            rt.state.workspace.pane_route(PaneSlot::Primary),
+            Some(WorkspaceRoute::Template { .. })
+        ));
     }
 }

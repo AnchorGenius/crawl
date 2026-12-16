@@ -21,9 +21,9 @@ pub use content_signals::{diff_content_sections, enrich_content_signals};
 pub use content_types::{
     ChromeHeading, ChunkFitness, ContentAnalysis, ContentBoundaryKind, ContentLint,
     ContentLintSeverity, ContentSection, DuplicateLinkTarget, HeadingCountBreakdown,
-    PassageReadiness, ReadabilityStats, SectionDiff, SectionDiffKind, SectionElements, SectionLink,
-    TemplateContentBlueprint, TemplatePageOutlier, TemplateSectionConsensus, TermAlignment,
-    TermSignal,
+    MissingAltImage, PassageReadiness, ReadabilityStats, SectionDiff, SectionDiffKind,
+    SectionElements, SectionLink, TemplateContentBlueprint, TemplatePageOutlier,
+    TemplateSectionConsensus, TermAlignment, TermSignal,
 };
 pub use crawler::{CrawlEngine, CrawlError, LiveWeirs};
 pub use js_renderer::{CHROME_BIN_ENV, JsBrowserRenderer, detect_chrome_binary};
