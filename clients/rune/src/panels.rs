@@ -125,8 +125,9 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
         );
     if show_crawl_pill && vp.width >= 520.0 {
         brand_wordmark = brand_wordmark.child(
-            el().px(7.5)
-                .py(2.5)
+            el().h(20.0)
+                .px(7.5)
+                .center()
                 .radius(999.0)
                 .fill(with_alpha(p.gold, 0.20))
                 .border(1.0, with_alpha(p.gold, 0.55))
@@ -245,6 +246,23 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
             .truncate()
     };
 
+    let mut text_group = row()
+        .items_baseline()
+        .gap(8.0)
+        .shrink()
+        .min_w(0.0)
+        .child(
+            text(host_lbl)
+                .font(TY_LABEL)
+                .color(rgba(cream))
+                .shrink()
+                .truncate(),
+        )
+        .child(run_meta_el);
+    if !desktop_bar {
+        text_group = text_group.grow(1.0);
+    }
+
     let mut active_pill = row()
         .key("active-crawl-pill")
         .role("button")
@@ -263,27 +281,16 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
         .shrink()
         .min_w(0.0)
         .on_press(|s: &mut State| s.open_crawls_hub())
-        .child(el().size(7.5, 7.5).radius(4.0).fill(status_dot))
-        .child(
-            text("CRAWL")
-                .font(TY_EYEBROW)
-                .color(rgba(sea_light)),
-        )
-        .child(
-            text(host_lbl)
-                .font(TY_LABEL)
-                .color(rgba(cream))
-                .shrink()
-                .truncate(),
-        )
-        .child(run_meta_el);
+        .child(el().size(7.0, 7.0).radius(3.5).fill(status_dot))
+        .child(text_group);
     if !desktop_bar {
         active_pill = active_pill.grow(1.0);
     }
     if vp.width >= 760.0 {
         active_pill = active_pill.child(
-            el().px(6.5)
-                .py(1.5)
+            el().h(20.0)
+                .px(7.5)
+                .center()
                 .radius(4.0)
                 .fill(if s.running {
                     with_alpha(p.gold, 0.22)
