@@ -26,11 +26,11 @@ pub use history::{
     PageTransitionEvent, assemble_page_history, format_relative_unix_ms, format_unix_ms_short,
 };
 pub use sounding::{
-    AnomalyBucket, BridgeSimulation, CannibalizationArc, DEPTH_LABELS, DepthCell, DepthFlowEdge,
-    LatencyHistogram, LinkCorridor, PathHop, ProofKind, RootCause, RunSilhouette,
-    SamplePageSummary, SemanticBridge, SoundingReport, TemplateColumn, TemplateContract,
-    VerdictSummary, VerdictTone, VerifyReport, VerifyUrlOutcome, WordDepthBreakdown,
-    classify_url_template, human_issue_label,
+    AnomalyBucket, BridgeSimulation, CannibalizationArc, CorridorLinkSample, DEPTH_LABELS,
+    DepthCell, DepthFlowEdge, LatencyHistogram, LinkCorridor, PathHop, ProofKind, RootCause,
+    RunSilhouette, SamplePageSummary, SemanticBridge, SoundingReport, TemplateColumn,
+    TemplateContract, VerdictSummary, VerdictTone, VerifyReport, VerifyUrlOutcome,
+    WordDepthBreakdown, classify_url_template, human_issue_label,
 };
 
 #[derive(Debug, Error)]
@@ -136,6 +136,18 @@ pub struct PageQuery {
     /// Optional issue code scope (e.g. `"redirect_chain"`, `"http_4xx"`, `"cannibalization"`).
     #[serde(default)]
     pub issue_code: Option<String>,
+    /// Optional minimum response time / TTFB threshold in milliseconds (inclusive).
+    #[serde(default)]
+    pub min_ttfb_ms: Option<u64>,
+    /// Optional maximum word count threshold (inclusive).
+    #[serde(default)]
+    pub max_word_count: Option<u32>,
+    /// When true, include only pages with images missing alt text.
+    #[serde(default)]
+    pub only_missing_alt: bool,
+    /// When true, include only redirected pages (3xx status or redirect hops > 0).
+    #[serde(default)]
+    pub only_redirects: bool,
 }
 
 /// Cloud intelligence overlay metrics persisted per URL for a crawl run.
@@ -806,6 +818,26 @@ impl CrawlStore {
                 clauses.push("p.issues_json LIKE ?".into());
                 values.push(Value::Text(format!("%\"code\":\"{code}\"%")));
             }
+        }
+
+        if let Some(min_ms) = query.min_ttfb_ms {
+            clauses.push("p.response_time_ms >= ?".into());
+            values.push(Value::Integer(min_ms.min(i64::MAX as u64) as i64));
+        }
+
+        if let Some(max_words) = query.max_word_count {
+            clauses.push("p.word_count <= ?".into());
+            values.push(Value::Integer(i64::from(max_words)));
+        }
+
+        if query.only_missing_alt {
+            clauses.push(
+                "(p.images_missing_alt > 0 OR p.issues_json LIKE '%\"code\":\"images_missing_alt\"%' OR p.issues_json LIKE '%\"code\":\"missing_alt_text\"%')".into(),
+            );
+        }
+
+        if query.only_redirects {
+            clauses.push("(p.redirect_hops > 0 OR p.status_code BETWEEN 300 AND 399)".into());
         }
 
         let where_sql = clauses.join(" AND ");
@@ -1486,6 +1518,25 @@ impl CrawlStore {
         Ok(single_count > 12)
     }
 
+    /// List up to `limit` pages for `run_id` (capped at 25,000) for uncapped drill-downs and exports.
+    pub fn list_all_pages_for_export(
+        &self,
+        run_id: i64,
+        limit: usize,
+    ) -> Result<Vec<PageRow>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let slice = self.query_pages(
+            run_id,
+            &PageQuery {
+                limit: limit.clamp(1, 25_000),
+                ..Default::default()
+            },
+        )?;
+        Ok(slice.rows)
+    }
+
     /// Build the full Sounding Desk report (templates, depth strata, corridors, compressed root causes).
     pub fn sounding_report(
         &self,
@@ -1493,6 +1544,28 @@ impl CrawlStore {
         compare_run_id: Option<i64>,
     ) -> Result<SoundingReport, StoreError> {
         sounding::build_sounding_report(&self.conn, run_id, compare_run_id)
+    }
+
+    /// Exact BFS click-depth bucket drill-down matching `sounding_report` buckets 100% identically.
+    pub fn list_pages_for_depth_bucket(
+        &self,
+        run_id: i64,
+        depth_bucket: Option<usize>,
+        template_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SamplePageSummary>, StoreError> {
+        sounding::list_pages_for_depth_bucket(&self.conn, run_id, depth_bucket, template_id, limit)
+    }
+
+    /// Exact internal link corridor drill-down between `from_template` and `to_template`.
+    pub fn list_corridor_links(
+        &self,
+        run_id: i64,
+        from_template: &str,
+        to_template: &str,
+        limit: usize,
+    ) -> Result<Vec<CorridorLinkSample>, StoreError> {
+        sounding::list_corridor_links(&self.conn, run_id, from_template, to_template, limit)
     }
 
     /// Miniature cross-section silhouettes of recent crawl runs.
@@ -1578,7 +1651,7 @@ impl CrawlStore {
     }
 }
 
-fn status_from_page_row(
+pub(crate) fn status_from_page_row(
     status_code: i64,
     redirect_hops: i64,
     redirect_chain_json: &str,
@@ -1623,7 +1696,7 @@ fn status_from_page_row(
     }
 }
 
-fn status_from_probe_row(
+pub(crate) fn status_from_probe_row(
     status_code: i64,
     initial_status_code: Option<i64>,
     redirect_hops: i64,
@@ -2351,5 +2424,491 @@ mod tests {
         assert!(err_info.is_known());
         assert!(err_info.is_broken());
         assert_eq!(err_info.short_label(), "ERR");
+    }
+
+    #[test]
+    fn list_pages_for_depth_bucket_matches_sounding_report_buckets_and_templates() {
+        let mut store = CrawlStore::open_in_memory().expect("mem");
+        let run_id = store.create_run("https://arch.test/").expect("run");
+
+        let lnk = |to: &str| ExtractedLink {
+            target_url: format!("https://arch.test{to}"),
+            anchor_text: "Link".into(),
+            rel: String::new(),
+            is_internal: true,
+            in_boilerplate_landmark: false,
+        };
+
+        // Build a graph with D0, D1, D2, D3, D4 (D4+), broken 404 (SHELF), and unlinked 200 (SHELF).
+        // Stored depths are intentionally flattened to 1 to verify true BFS recovery matches sounding_report.
+        let mut home = sample_page("https://arch.test/", 200, Some("Home"), vec![]);
+        home.depth = 0;
+        home.response_time_ms = 50;
+        home.links = vec![lnk("/guides/a"), lnk("/guides/b"), lnk("/products/p1")];
+        store.record_page(run_id, &home).expect("home");
+
+        let mut g_a = sample_page("https://arch.test/guides/a", 200, Some("Guide A"), vec![]);
+        g_a.depth = 1;
+        g_a.response_time_ms = 120;
+        g_a.links = vec![lnk("/products/p2"), lnk("/guides/b")];
+        store.record_page(run_id, &g_a).expect("g_a");
+
+        let mut g_b = sample_page(
+            "https://arch.test/guides/b",
+            200,
+            Some("Guide B"),
+            vec![PageIssue {
+                code: "missing_meta_description".into(),
+                severity: IssueSeverity::Warning,
+                message: "Missing meta".into(),
+            }],
+        );
+        g_b.depth = 1;
+        g_b.response_time_ms = 240;
+        g_b.links = vec![lnk("/products/p2"), lnk("/products/broken")];
+        store.record_page(run_id, &g_b).expect("g_b");
+
+        let mut p1 = sample_page("https://arch.test/products/p1", 200, Some("P1"), vec![]);
+        p1.depth = 1;
+        p1.response_time_ms = 310;
+        p1.links = vec![lnk("/")];
+        store.record_page(run_id, &p1).expect("p1");
+
+        // D2 via /guides/a -> /products/p2
+        let mut p2 = sample_page("https://arch.test/products/p2", 200, Some("P2"), vec![]);
+        p2.depth = 1;
+        p2.response_time_ms = 190;
+        p2.links = vec![lnk("/products/p3")];
+        store.record_page(run_id, &p2).expect("p2");
+
+        // D3 via /products/p2 -> /products/p3
+        let mut p3 = sample_page("https://arch.test/products/p3", 200, Some("P3"), vec![]);
+        p3.depth = 1;
+        p3.response_time_ms = 210;
+        p3.links = vec![lnk("/products/p4")];
+        store.record_page(run_id, &p3).expect("p3");
+
+        // D4 via /products/p3 -> /products/p4
+        let mut p4 = sample_page("https://arch.test/products/p4", 200, Some("P4"), vec![]);
+        p4.depth = 1;
+        p4.response_time_ms = 410;
+        p4.links = vec![lnk("/")];
+        store.record_page(run_id, &p4).expect("p4");
+
+        // Broken 404 linked at D2 -> lands on SHELF (bucket 5) in sounding_report
+        let mut broken = sample_page(
+            "https://arch.test/products/broken",
+            404,
+            None,
+            vec![PageIssue {
+                code: "http_4xx".into(),
+                severity: IssueSeverity::Critical,
+                message: "404".into(),
+            }],
+        );
+        broken.depth = 1;
+        broken.response_time_ms = 90;
+        broken.links.clear();
+        store.record_page(run_id, &broken).expect("broken");
+
+        // Unlinked sitemap-only page -> lands on SHELF (bucket 5)
+        let mut orphan = sample_page(
+            "https://arch.test/products/sitemap-orphan",
+            200,
+            Some("Orphan"),
+            vec![],
+        );
+        orphan.depth = 1;
+        orphan.response_time_ms = 160;
+        orphan.links.clear();
+        store.record_page(run_id, &orphan).expect("orphan");
+
+        let report = store.sounding_report(run_id, None).expect("report");
+
+        // Every depth bucket 0..=5 must match build_sounding_report totals 100% identically!
+        for bucket in 0..6 {
+            let expected_total: usize = report
+                .templates
+                .iter()
+                .map(|t| t.depth_cells[bucket].total)
+                .sum();
+            let got = store
+                .list_pages_for_depth_bucket(run_id, Some(bucket), None, 100)
+                .expect("bucket query");
+            assert_eq!(
+                got.len(),
+                expected_total,
+                "sitewide mismatch for depth bucket {bucket}"
+            );
+
+            for tpl in &report.templates {
+                let got_tpl = store
+                    .list_pages_for_depth_bucket(run_id, Some(bucket), Some(&tpl.id), 100)
+                    .expect("tpl bucket query");
+                assert_eq!(
+                    got_tpl.len(),
+                    tpl.depth_cells[bucket].total,
+                    "template {} mismatch for depth bucket {bucket}",
+                    tpl.id
+                );
+                assert!(got_tpl.iter().all(|p| p.role_tag == tpl.id));
+            }
+        }
+
+        // Verify exact bucket memberships.
+        let d0 = store
+            .list_pages_for_depth_bucket(run_id, Some(0), None, 50)
+            .expect("d0");
+        assert_eq!(d0.len(), 1);
+        assert_eq!(d0[0].url, "https://arch.test/");
+        assert_eq!(d0[0].role_tag, "CORE (/)");
+
+        // D1 has /guides/b (1 issue, 240ms), /products/p1 (0 issues, 310ms), /guides/a (0 issues, 120ms).
+        // Sort order must be: issues_count DESC, response_time_ms DESC, url ASC.
+        let d1 = store
+            .list_pages_for_depth_bucket(run_id, Some(1), None, 50)
+            .expect("d1");
+        assert_eq!(
+            d1.iter().map(|p| p.url.as_str()).collect::<Vec<_>>(),
+            vec![
+                "https://arch.test/guides/b",
+                "https://arch.test/products/p1",
+                "https://arch.test/guides/a",
+            ]
+        );
+
+        let d2 = store
+            .list_pages_for_depth_bucket(run_id, Some(2), None, 50)
+            .expect("d2");
+        assert_eq!(d2.len(), 1);
+        assert_eq!(d2[0].url, "https://arch.test/products/p2");
+        assert_eq!(d2[0].depth, 2);
+
+        let shelf = store
+            .list_pages_for_depth_bucket(run_id, Some(5), None, 50)
+            .expect("shelf");
+        assert_eq!(shelf.len(), 2);
+        // Broken (1 issue) sorts before unlinked orphan (0 issues).
+        assert_eq!(shelf[0].url, "https://arch.test/products/broken");
+        assert_eq!(shelf[1].url, "https://arch.test/products/sitemap-orphan");
+        assert_eq!(shelf[1].role_tag, "/products/*");
+
+        // Depth None returns all 9 pages across all buckets, respecting limit.
+        let all = store
+            .list_pages_for_depth_bucket(run_id, None, None, 100)
+            .expect("all");
+        assert_eq!(all.len(), 9);
+        let limited = store
+            .list_pages_for_depth_bucket(run_id, None, None, 2)
+            .expect("limited");
+        assert_eq!(limited.len(), 2);
+    }
+
+    #[test]
+    fn list_corridor_links_resolves_statuses_and_prioritizes_broken_redirected_editorial() {
+        let mut store = CrawlStore::open_in_memory().expect("mem");
+        let run_id = store.create_run("https://corridor.test/").expect("run");
+
+        let mut guide = sample_page("https://corridor.test/guides/main", 200, Some("Guide"), vec![]);
+        guide.depth = 1;
+        guide.links = vec![
+            ExtractedLink {
+                target_url: "https://corridor.test/products/ok".into(),
+                anchor_text: "Footer ok".into(),
+                rel: String::new(),
+                is_internal: true,
+                in_boilerplate_landmark: true,
+            },
+            ExtractedLink {
+                target_url: "https://corridor.test/products/ok".into(),
+                anchor_text: "Editorial ok".into(),
+                rel: String::new(),
+                is_internal: true,
+                in_boilerplate_landmark: false,
+            },
+            ExtractedLink {
+                target_url: "https://corridor.test/products/moved".into(),
+                anchor_text: "Nav redirect".into(),
+                rel: String::new(),
+                is_internal: true,
+                in_boilerplate_landmark: true,
+            },
+            ExtractedLink {
+                target_url: "https://corridor.test/products/moved".into(),
+                anchor_text: "Editorial redirect".into(),
+                rel: String::new(),
+                is_internal: true,
+                in_boilerplate_landmark: false,
+            },
+            ExtractedLink {
+                target_url: "https://corridor.test/products/missing".into(),
+                anchor_text: "Footer 404".into(),
+                rel: String::new(),
+                is_internal: true,
+                in_boilerplate_landmark: true,
+            },
+            ExtractedLink {
+                target_url: "https://corridor.test/products/missing".into(),
+                anchor_text: "Editorial 404".into(),
+                rel: String::new(),
+                is_internal: true,
+                in_boilerplate_landmark: false,
+            },
+            ExtractedLink {
+                target_url: "https://corridor.test/products/probed-uncrawled".into(),
+                anchor_text: "Probed editorial 404".into(),
+                rel: String::new(),
+                is_internal: true,
+                in_boilerplate_landmark: false,
+            },
+            // Non-matching template and external link must be excluded.
+            ExtractedLink {
+                target_url: "https://corridor.test/blog/other".into(),
+                anchor_text: "Blog post".into(),
+                rel: String::new(),
+                is_internal: true,
+                in_boilerplate_landmark: false,
+            },
+            ExtractedLink {
+                target_url: "https://external.test/products/ext".into(),
+                anchor_text: "External".into(),
+                rel: "noopener".into(),
+                is_internal: false,
+                in_boilerplate_landmark: false,
+            },
+        ];
+        let guide_id = store.record_page(run_id, &guide).expect("guide");
+
+        let mut ok_prod = sample_page("https://corridor.test/products/ok", 200, Some("OK"), vec![]);
+        ok_prod.links.clear();
+        let ok_id = store.record_page(run_id, &ok_prod).expect("ok");
+
+        let mut moved_prod =
+            sample_page("https://corridor.test/products/moved", 200, Some("Moved"), vec![]);
+        moved_prod.final_url = "https://corridor.test/products/ok".into();
+        moved_prod.redirect_chain = vec![RedirectHop {
+            url: "https://corridor.test/products/moved".into(),
+            status_code: 301,
+        }];
+        moved_prod.links.clear();
+        let moved_id = store.record_page(run_id, &moved_prod).expect("moved");
+
+        let mut missing_prod =
+            sample_page("https://corridor.test/products/missing", 404, None, vec![]);
+        missing_prod.links.clear();
+        let missing_id = store.record_page(run_id, &missing_prod).expect("missing");
+
+        store
+            .upsert_link_probes(
+                run_id,
+                &[LinkProbeResult {
+                    url: "https://corridor.test/products/probed-uncrawled".into(),
+                    status_code: 404,
+                    initial_status_code: None,
+                    redirect_hops: 0,
+                    final_url: None,
+                    error_message: None,
+                    checked_at_unix_ms: 1_765_000_000_000,
+                }],
+            )
+            .expect("probes");
+
+        let links = store
+            .list_corridor_links(run_id, "/guides/*", "/products/*", 50)
+            .expect("corridor links");
+        assert_eq!(links.len(), 7);
+        assert!(links.iter().all(|l| l.source_page_id == guide_id));
+
+        // Broken editorial (crawled + probed) come first, then broken boilerplate,
+        // then redirected editorial, redirected boilerplate, healthy editorial, healthy boilerplate.
+        assert_eq!(links[0].anchor_text, "Editorial 404");
+        assert_eq!(links[0].target_page_id, Some(missing_id));
+        assert!(links[0].target_status.is_broken());
+        assert_eq!(links[0].target_status.source, Some(LinkStatusSource::CrawledRun));
+
+        assert_eq!(links[1].anchor_text, "Probed editorial 404");
+        assert_eq!(links[1].target_page_id, None);
+        assert!(links[1].target_status.is_broken());
+        assert_eq!(links[1].target_status.source, Some(LinkStatusSource::HeadProbe));
+        assert_eq!(links[1].target_status.status_code, Some(404));
+
+        assert_eq!(links[2].anchor_text, "Footer 404");
+        assert!(links[2].in_boilerplate_landmark);
+        assert!(links[2].target_status.is_broken());
+
+        assert_eq!(links[3].anchor_text, "Editorial redirect");
+        assert_eq!(links[3].target_page_id, Some(moved_id));
+        assert!(!links[3].in_boilerplate_landmark);
+        assert!(links[3].target_status.is_redirect());
+        assert_eq!(links[3].target_status.short_label(), "301 -> 200");
+
+        assert_eq!(links[4].anchor_text, "Nav redirect");
+        assert!(links[4].in_boilerplate_landmark);
+        assert!(links[4].target_status.is_redirect());
+
+        assert_eq!(links[5].anchor_text, "Editorial ok");
+        assert_eq!(links[5].target_page_id, Some(ok_id));
+        assert!(!links[5].in_boilerplate_landmark);
+        assert_eq!(links[5].target_status.status_code, Some(200));
+
+        assert_eq!(links[6].anchor_text, "Footer ok");
+        assert!(links[6].in_boilerplate_landmark);
+
+        // Respects limit.
+        let top2 = store
+            .list_corridor_links(run_id, "/guides/*", "/products/*", 2)
+            .expect("top2");
+        assert_eq!(top2.len(), 2);
+        assert_eq!(top2[0].anchor_text, "Editorial 404");
+    }
+
+    #[test]
+    fn page_query_filters_outliers_signals_and_preserves_json_compat() {
+        // Legacy JSON without the 4 new optional fields deserializes cleanly.
+        let legacy_json = r#"{
+            "search": "",
+            "filter": "all",
+            "sort": "id",
+            "descending": false,
+            "offset": 0,
+            "limit": 25
+        }"#;
+        let decoded: PageQuery = serde_json::from_str(legacy_json).expect("legacy json");
+        assert_eq!(decoded.min_ttfb_ms, None);
+        assert_eq!(decoded.max_word_count, None);
+        assert!(!decoded.only_missing_alt);
+        assert!(!decoded.only_redirects);
+
+        let mut store = CrawlStore::open_in_memory().expect("mem");
+        let run_id = store.create_run("https://signals.test/").expect("run");
+
+        let mut fast_long = sample_page("https://signals.test/articles/deep", 200, Some("Deep"), vec![]);
+        fast_long.response_time_ms = 140;
+        fast_long.word_count = 1400;
+        fast_long.images_missing_alt = 0;
+
+        let mut slow_thin_alt = sample_page(
+            "https://signals.test/articles/slow-thin",
+            200,
+            Some("Slow Thin"),
+            vec![PageIssue {
+                code: "images_missing_alt".into(),
+                severity: IssueSeverity::Info,
+                message: "2 images missing alt".into(),
+            }],
+        );
+        slow_thin_alt.response_time_ms = 920;
+        slow_thin_alt.word_count = 180;
+        slow_thin_alt.images_missing_alt = 2;
+
+        let mut alt_col_only =
+            sample_page("https://signals.test/products/no-alt", 200, Some("No Alt"), vec![]);
+        alt_col_only.response_time_ms = 420;
+        alt_col_only.word_count = 600;
+        alt_col_only.images_missing_alt = 1;
+
+        let mut redirected =
+            sample_page("https://signals.test/promo/old", 200, Some("Promo"), vec![]);
+        redirected.final_url = "https://signals.test/promo/new".into();
+        redirected.redirect_chain = vec![RedirectHop {
+            url: "https://signals.test/promo/old".into(),
+            status_code: 301,
+        }];
+        redirected.response_time_ms = 850;
+        redirected.word_count = 290;
+
+        store.record_page(run_id, &fast_long).expect("p1");
+        store.record_page(run_id, &slow_thin_alt).expect("p2");
+        store.record_page(run_id, &alt_col_only).expect("p3");
+        store.record_page(run_id, &redirected).expect("p4");
+
+        // min_ttfb_ms >= 800 matches slow_thin_alt (920ms) and redirected (850ms).
+        let slow = store
+            .query_pages(
+                run_id,
+                &PageQuery {
+                    min_ttfb_ms: Some(800),
+                    sort: SortColumn::ResponseTime,
+                    descending: true,
+                    limit: 50,
+                    ..Default::default()
+                },
+            )
+            .expect("slow");
+        assert_eq!(slow.total_matching, 2);
+        assert_eq!(slow.rows[0].url, "https://signals.test/articles/slow-thin");
+        assert_eq!(slow.rows[1].url, "https://signals.test/promo/old");
+
+        // max_word_count <= 300 matches slow_thin_alt (180) and redirected (290).
+        let thin = store
+            .query_pages(
+                run_id,
+                &PageQuery {
+                    max_word_count: Some(300),
+                    limit: 50,
+                    ..Default::default()
+                },
+            )
+            .expect("thin");
+        assert_eq!(thin.total_matching, 2);
+
+        // only_missing_alt matches both slow_thin_alt and alt_col_only.
+        let missing_alt = store
+            .query_pages(
+                run_id,
+                &PageQuery {
+                    only_missing_alt: true,
+                    limit: 50,
+                    ..Default::default()
+                },
+            )
+            .expect("missing alt");
+        assert_eq!(missing_alt.total_matching, 2);
+
+        // only_redirects matches redirected.
+        let redirs = store
+            .query_pages(
+                run_id,
+                &PageQuery {
+                    only_redirects: true,
+                    limit: 50,
+                    ..Default::default()
+                },
+            )
+            .expect("redirects");
+        assert_eq!(redirs.total_matching, 1);
+        assert_eq!(redirs.rows[0].url, "https://signals.test/promo/old");
+
+        // Composable with template_id filter.
+        let scoped_slow = store
+            .query_pages(
+                run_id,
+                &PageQuery {
+                    template_id: Some("/articles/*".into()),
+                    min_ttfb_ms: Some(800),
+                    max_word_count: Some(300),
+                    only_missing_alt: true,
+                    limit: 50,
+                    ..Default::default()
+                },
+            )
+            .expect("scoped slow");
+        assert_eq!(scoped_slow.total_matching, 1);
+        assert_eq!(
+            scoped_slow.rows[0].url,
+            "https://signals.test/articles/slow-thin"
+        );
+
+        // list_all_pages_for_export returns full page set up to limit (and empty for limit 0).
+        assert!(
+            store
+                .list_all_pages_for_export(run_id, 0)
+                .expect("zero export")
+                .is_empty()
+        );
+        let exported = store
+            .list_all_pages_for_export(run_id, 10_000)
+            .expect("export all");
+        assert_eq!(exported.len(), 4);
     }
 }

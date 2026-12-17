@@ -1,5 +1,6 @@
 pub mod activity;
 pub mod digest;
+pub mod report_builder;
 pub mod theme;
 pub mod workspace;
 
@@ -31,15 +32,19 @@ pub use crawl_engine::{
     analyze_structured_data_html, detect_chrome_binary, diff_structured_data,
 };
 pub use crawl_store::{
-    AnomalyBucket, BridgeSimulation, CannibalizationArc, ChangeDirection, CrawlDiff, DEPTH_LABELS,
-    DepthCell, DepthFlowEdge, InlinkRef, LatencyHistogram, LinkCorridor, LinkStatusInfo,
-    LinkStatusSource, PageChangeItem, PageHistoryReport, PageInspectorData, PageQuery, PageRow,
-    PageRunDelta, PageRunSnapshot, PageSlice, PageTransitionEvent, PathHop, ProofKind, RootCause,
-    RunRecord, RunSilhouette, RunSummary, SamplePageSummary, SemanticBridge, SortColumn,
-    SoundingReport, StatusChange, StatusFilter, TemplateColumn, TemplateContract, TitleChange,
-    UrlOverlayRecord, VerdictSummary, VerdictTone, VerifyReport, VerifyUrlOutcome,
+    AnomalyBucket, BridgeSimulation, CannibalizationArc, ChangeDirection, CorridorLinkSample,
+    CrawlDiff, DEPTH_LABELS, DepthCell, DepthFlowEdge, InlinkRef, LatencyHistogram, LinkCorridor,
+    LinkStatusInfo, LinkStatusSource, PageChangeItem, PageHistoryReport, PageInspectorData,
+    PageQuery, PageRow, PageRunDelta, PageRunSnapshot, PageSlice, PageTransitionEvent, PathHop,
+    ProofKind, RootCause, RunRecord, RunSilhouette, RunSummary, SamplePageSummary, SemanticBridge,
+    SortColumn, SoundingReport, StatusChange, StatusFilter, TemplateColumn, TemplateContract,
+    TitleChange, UrlOverlayRecord, VerdictSummary, VerdictTone, VerifyReport, VerifyUrlOutcome,
     WordDepthBreakdown, classify_url_template, format_relative_unix_ms, format_unix_ms_short,
     human_issue_label,
+};
+pub use crawl_export::{
+    CellValue, ExportError, ExportFormat, ExportSheet, ExportWorkbook, ReportDocument,
+    ReportOptions, ReportScope, ReportSection, ReportTone, is_pdf_export_available,
 };
 pub use crawl_sync::{
     CloudConnectionState, CompleteSliceRequest, CrawlSliceLease, HttpSyncClient,
@@ -50,9 +55,13 @@ pub use activity::{ActivityEntry, ActivityLevel, ActivityLog, MAX_ACTIVITY_ENTRI
 pub use digest::{
     CalloutAction, CalloutEvidenceItem, CheckStatus, ContractCheck, PageCallout, PageDigest,
 };
+pub use report_builder::{
+    ChartExportKind, ReportExportResult, ReportRequest, ReportTarget, build_chart_sheet,
+    build_report_document,
+};
 pub use theme::{InkwakePalette, Rgba8};
 pub use workspace::{
-    MAX_JUMP_HISTORY, MAX_WORKSPACE_TABS, OpenBehavior, OpenHint, PageComparisonDelta,
+    CrawlHub, MAX_JUMP_HISTORY, MAX_WORKSPACE_TABS, OpenBehavior, OpenHint, PageComparisonDelta,
     PageSection, PaneSlot, StructuralCrumb, WorkspaceRoute, WorkspaceState, WorkspaceTab,
     short_host_label, short_url_path,
 };
@@ -97,6 +106,8 @@ pub enum AppError {
     Crawl(#[from] crawl_engine::CrawlError),
     #[error("sync error: {0}")]
     Sync(#[from] crawl_sync::SyncError),
+    #[error("export failed: {0}")]
+    Export(#[from] crawl_export::ExportError),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("a crawl is already running")]
@@ -961,6 +972,155 @@ impl AppHandle {
         Ok(store.export_csv(run_id, file)?)
     }
 
+    /// Build a typed tabular `ExportSheet` for a chart, table, or page detail section.
+    pub fn build_chart_sheet(
+        &self,
+        run_id: i64,
+        kind: &ChartExportKind,
+    ) -> Result<ExportSheet, AppError> {
+        let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+        report_builder::build_chart_sheet(&store, run_id, kind)
+    }
+
+    /// Export any `ChartExportKind` dataset directly to `path` in `format`.
+    pub fn export_chart(
+        &self,
+        run_id: i64,
+        kind: &ChartExportKind,
+        format: ExportFormat,
+        path: impl AsRef<Path>,
+    ) -> Result<ReportExportResult, AppError> {
+        let sheet = self.build_chart_sheet(run_id, kind)?;
+        let out_path = path.as_ref().to_path_buf();
+        let rows_exported = sheet.rows.len();
+        let bytes_written = crawl_export::write_sheet_to_path(&sheet, format, &out_path)?;
+        Ok(ReportExportResult {
+            bytes_written,
+            rows_exported,
+            format,
+            path: out_path,
+        })
+    }
+
+    /// Build a composable, cross-filtered `ReportDocument` for a site, template, or single page.
+    pub fn build_report_document(
+        &self,
+        run_id: i64,
+        req: &ReportRequest,
+    ) -> Result<ReportDocument, AppError> {
+        let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+        report_builder::build_report_document(&store, run_id, req)
+    }
+
+    /// Export a shareable report document in HTML, PDF, XLSX, TXT, CSV, or JSON format.
+    pub fn export_report(
+        &self,
+        run_id: i64,
+        req: &ReportRequest,
+        format: ExportFormat,
+        opts: &ReportOptions,
+        path: impl AsRef<Path>,
+    ) -> Result<ReportExportResult, AppError> {
+        let out_path = path.as_ref().to_path_buf();
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+
+        if format == ExportFormat::Csv {
+            let sheet = match &req.target {
+                ReportTarget::Site => self.build_chart_sheet(
+                    run_id,
+                    &ChartExportKind::UrlLedger {
+                        template_scope: None,
+                        issue_scope: None,
+                    },
+                )?,
+                ReportTarget::Template { template_id } => self.build_chart_sheet(
+                    run_id,
+                    &ChartExportKind::UrlLedger {
+                        template_scope: Some(template_id.clone()),
+                        issue_scope: None,
+                    },
+                )?,
+                ReportTarget::Page { page_id } => {
+                    let outlinks = self.build_chart_sheet(
+                        run_id,
+                        &ChartExportKind::PageOutlinks { page_id: *page_id },
+                    )?;
+                    if !outlinks.rows.is_empty() {
+                        outlinks
+                    } else {
+                        let sections = self.build_chart_sheet(
+                            run_id,
+                            &ChartExportKind::PageContentSections { page_id: *page_id },
+                        )?;
+                        if !sections.rows.is_empty() {
+                            sections
+                        } else {
+                            outlinks
+                        }
+                    }
+                }
+            };
+            let csv = crawl_export::export_sheet_csv(&sheet);
+            let bytes = csv.as_bytes();
+            fs::write(&out_path, bytes)?;
+            return Ok(ReportExportResult {
+                bytes_written: bytes.len(),
+                rows_exported: sheet.rows.len(),
+                format,
+                path: out_path,
+            });
+        }
+
+        let doc = self.build_report_document(run_id, req)?;
+        let (bytes_written, rows_exported) = match format {
+            ExportFormat::Html => {
+                let written = crawl_export::write_report_html(&doc, opts, &out_path)?;
+                (written, report_builder::count_report_rows(&doc))
+            }
+            ExportFormat::Pdf => {
+                let written = crawl_export::render_report_pdf(&doc, opts, &out_path)?;
+                (written, report_builder::count_report_rows(&doc))
+            }
+            ExportFormat::Xlsx => {
+                let workbook = crawl_export::report_to_workbook(&doc);
+                let rows = workbook.sheets.iter().map(|s| s.rows.len()).sum();
+                let bytes = crawl_export::export_workbook_xlsx(&workbook)?;
+                fs::write(&out_path, &bytes)?;
+                (bytes.len(), rows)
+            }
+            ExportFormat::Txt => {
+                let txt = crawl_export::report_to_txt(&doc);
+                let bytes = txt.as_bytes();
+                fs::write(&out_path, bytes)?;
+                (bytes.len(), report_builder::count_report_rows(&doc))
+            }
+            ExportFormat::Json => {
+                let json = serde_json::to_string_pretty(&doc).map_err(ExportError::Json)?;
+                let bytes = json.as_bytes();
+                fs::write(&out_path, bytes)?;
+                (bytes.len(), report_builder::count_report_rows(&doc))
+            }
+            ExportFormat::Csv => unreachable!("CSV handled above"),
+        };
+
+        Ok(ReportExportResult {
+            bytes_written,
+            rows_exported,
+            format,
+            path: out_path,
+        })
+    }
+
+    /// Whether a local Chrome or Chromium binary is available for PDF report rendering.
+    #[must_use]
+    pub fn is_pdf_export_available() -> bool {
+        crawl_export::is_pdf_export_available()
+    }
+
     /// Add a Mid-Flight Weir pattern so the active crawl skips matching URLs immediately.
     pub fn add_live_weir(&self, pattern: impl Into<String>) {
         let pat = pattern.into();
@@ -981,6 +1141,40 @@ impl AppHandle {
     ) -> Result<SoundingReport, AppError> {
         let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
         Ok(store.sounding_report(run_id, compare_run_id)?)
+    }
+
+    /// Exact BFS click-depth bucket drill-down matching `sounding_report` depth buckets identically.
+    pub fn pages_for_depth_bucket(
+        &self,
+        run_id: i64,
+        depth_bucket: Option<usize>,
+        template_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SamplePageSummary>, AppError> {
+        let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+        Ok(store.list_pages_for_depth_bucket(run_id, depth_bucket, template_id, limit)?)
+    }
+
+    /// Exact internal link corridor drill-down between `from_template` and `to_template`.
+    pub fn corridor_links(
+        &self,
+        run_id: i64,
+        from_template: &str,
+        to_template: &str,
+        limit: usize,
+    ) -> Result<Vec<CorridorLinkSample>, AppError> {
+        let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+        Ok(store.list_corridor_links(run_id, from_template, to_template, limit)?)
+    }
+
+    /// List up to `limit` pages for `run_id` (capped at 25,000) for uncapped drill-downs and exports.
+    pub fn list_all_pages_for_export(
+        &self,
+        run_id: i64,
+        limit: usize,
+    ) -> Result<Vec<PageRow>, AppError> {
+        let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+        Ok(store.list_all_pages_for_export(run_id, limit)?)
     }
 
     /// Miniature cross-section silhouettes for Cold-Start recent sites and Timeline ticks.
@@ -3699,5 +3893,58 @@ mod tests {
             .expect("probed external");
         assert_eq!(hist_ext.source, Some(LinkStatusSource::HeadProbe));
         assert_eq!(hist_ext.short_label(), "301 -> 200");
+    }
+
+    #[test]
+    fn app_handle_drill_down_depth_buckets_corridors_and_export_match_sounding() {
+        // 1. Healthy skewed catalog demo (includes flat-root /:slug mode, D0..D4+, and SHELF unlinked).
+        let cat_app = AppHandle::open_in_memory().expect("cat app");
+        let cat_run = cat_app.seed_healthy_skewed_demo_run().expect("catalog demo");
+        let cat_report = cat_app.sounding_report(cat_run, None).expect("cat report");
+
+        for bucket in 0..6 {
+            let expected: usize = cat_report
+                .templates
+                .iter()
+                .map(|t| t.depth_cells[bucket].total)
+                .sum();
+            let got = cat_app
+                .pages_for_depth_bucket(cat_run, Some(bucket), None, 500)
+                .expect("bucket");
+            assert_eq!(got.len(), expected, "bucket {bucket} mismatch on catalog demo");
+        }
+        let slug_d1 = cat_app
+            .pages_for_depth_bucket(cat_run, Some(1), Some("/:slug"), 100)
+            .expect("slug d1");
+        assert_eq!(slug_d1.len(), 4);
+        assert!(slug_d1.iter().all(|p| p.role_tag == "/:slug"));
+
+        let slug_to_sw = cat_app
+            .corridor_links(cat_run, "/:slug", "/software/*", 100)
+            .expect("slug corridor");
+        assert_eq!(slug_to_sw.len(), 10);
+        assert!(slug_to_sw.iter().all(|l| l.target_page_id.is_some()));
+
+        // 2. Sounding shop demo: corridors resolve 301->200 and 404 targets cleanly.
+        let shop_app = AppHandle::open_in_memory().expect("shop app");
+        let shop_run = shop_app.seed_sounding_demo_run(false).expect("shop demo");
+        let prod_to_blog = shop_app
+            .corridor_links(shop_run, "/products/*", "/blog/*", 50)
+            .expect("prod to blog");
+        assert_eq!(prod_to_blog.len(), 1);
+        assert!(prod_to_blog[0].target_status.is_broken());
+        assert_eq!(prod_to_blog[0].target_status.short_label(), "404");
+
+        let prod_to_promo = shop_app
+            .corridor_links(shop_run, "/products/*", "/promo/*", 50)
+            .expect("prod to promo");
+        assert_eq!(prod_to_promo.len(), 1);
+        assert!(prod_to_promo[0].target_status.is_redirect());
+        assert_eq!(prod_to_promo[0].target_status.short_label(), "301 -> 200");
+
+        let exported = shop_app
+            .list_all_pages_for_export(shop_run, 10_000)
+            .expect("export");
+        assert_eq!(exported.len(), 20);
     }
 }

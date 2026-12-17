@@ -1,0 +1,12 @@
+[package]
+name = "crawl-export"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+crawl-engine = { path = "../crawl-engine" }
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

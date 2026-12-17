@@ -2,14 +2,15 @@ use std::borrow::Cow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crawl_app_api::{
-    ActivityLevel, CloudConnectionState, CrawlPreset, InkwakePalette, IssueSeverity, OpenBehavior,
-    OpenHint, PageComparisonDelta, PageRow, PaneSlot, Rgba8, RootCause, SortColumn, VerdictTone,
-    WorkspaceRoute, format_relative_unix_ms, format_unix_ms_short, short_host_label,
-    short_url_path,
+    ActivityLevel, ChartExportKind, CloudConnectionState, CrawlHub, CrawlPreset, InkwakePalette,
+    IssueSeverity, OpenBehavior, OpenHint, PageComparisonDelta, PageRow, PaneSlot, Rgba8,
+    RootCause, SortColumn, VerdictTone, WorkspaceRoute, format_relative_unix_ms,
+    format_unix_ms_short, short_host_label, short_url_path,
 };
 use rune::tok::{radius, type_};
 use rune::{Color, Cursor, El, GrowthSpec, TextEdit, col, el, row, spacer, text, text_input};
 
+use crate::export_ui;
 use crate::theme::{
     LayoutTier, SCROLLBAR_GUTTER, TY_BRAND, TY_CARD_TITLE, TY_EYEBROW, TY_HERO, TY_LABEL,
     TY_MONO_SM, ViewportLayout, action_button, brand_emblem_tile, calm_heading, card_col,
@@ -340,6 +341,9 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
     )
     .on_press(|s: &mut State| s.open_crawls_hub());
 
+    let export_btn = nav_ctrl_btn("top-export-report-btn", "Export")
+        .on_press(|s: &mut State| s.open_export_report_for_active_pane());
+
     if desktop_bar {
         row()
             .key("top-bar")
@@ -355,6 +359,7 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
             .child(spacer())
             .child(crawl_cta)
             .child(new_btn)
+            .child(export_btn)
             .child(cloud_btn)
     } else {
         col()
@@ -377,6 +382,7 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                             .gap(6.0)
                             .center_y()
                             .child(new_btn)
+                            .child(export_btn)
                             .child(cloud_btn),
                     ),
             )
@@ -523,6 +529,7 @@ pub fn workspace_tab_bar(
 
         let dot_rgb = match &tab.route {
             WorkspaceRoute::Overview => p.sea,
+            WorkspaceRoute::Hub { .. } => p.sea,
             WorkspaceRoute::Template { .. } => p.gold,
             WorkspaceRoute::Page { status_code, .. } => {
                 if *status_code >= 400 {
@@ -1661,43 +1668,81 @@ pub fn verdict_proof_rail(s: &State, p: InkwakePalette, vp: ViewportLayout, pane
         .iter()
         .any(|c| c.severity != IssueSeverity::Info);
 
-    let header = row()
-        .key("rail-tabs")
+    let issues_hub_chip = el()
+        .key("card-open-hub-issues")
+        .role("button")
+        .label("Open Issues Hub")
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .h(22.0)
+        .px(7.5)
+        .center()
+        .radius(6.0)
+        .fill(rgba(p.sea_soft))
+        .border(1.0, with_alpha(p.sea, 0.45))
+        .hover_fill(with_alpha(p.sea, 0.22))
+        .on_press(move |s: &mut State| {
+            s.open_hub_in_pane(pane, CrawlHub::Issues, None, OpenHint::Auto);
+        })
+        .child(text("Issues Hub ->").font(TY_MONO_SM).color(rgba(p.sea)));
+
+    let header = col()
         .w_full()
         .gap(6.0)
-        .center_y()
-        .justify_between()
-        .child(if has_urgent {
-            section_heading("Root Causes & X-Ray", p)
-        } else {
-            calm_heading("Root Causes & X-Ray", p)
-        })
         .child(
-            el().px(7.0)
-                .py(2.0)
-                .radius(999.0)
-                .fill(if has_urgent {
-                    rgba(p.coral_soft)
+            row()
+                .key("rail-tabs")
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .justify_between()
+                .child(if has_urgent {
+                    section_heading("Root Causes & X-Ray", p)
                 } else {
-                    rgba(p.sunk)
+                    calm_heading("Root Causes & X-Ray", p)
                 })
-                .border(
-                    1.0,
-                    if has_urgent {
-                        with_alpha(p.coral, 0.55)
-                    } else {
-                        with_alpha(p.line, 0.22)
-                    },
-                )
                 .child(
-                    text(count_lbl)
-                        .font(TY_MONO_SM)
-                        .color(if has_urgent {
-                            rgba(p.coral)
+                    el().px(7.0)
+                        .py(2.0)
+                        .radius(999.0)
+                        .fill(if has_urgent {
+                            rgba(p.coral_soft)
                         } else {
-                            rgba(p.muted)
-                        }),
+                            rgba(p.sunk)
+                        })
+                        .border(
+                            1.0,
+                            if has_urgent {
+                                with_alpha(p.coral, 0.55)
+                            } else {
+                                with_alpha(p.line, 0.22)
+                            },
+                        )
+                        .child(
+                            text(count_lbl)
+                                .font(TY_MONO_SM)
+                                .color(if has_urgent {
+                                    rgba(p.coral)
+                                } else {
+                                    rgba(p.muted)
+                                }),
+                        ),
                 ),
+        )
+        .child(
+            row()
+                .key("rail-hub-actions")
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .justify_between()
+                .child(export_ui::chart_export_bar(
+                    "exp-ov-causes",
+                    ChartExportKind::RootCauses,
+                    p,
+                ))
+                .child(issues_hub_chip),
         );
 
     let mut card = card_col("verdict-proof-rail", s.dark, p)
@@ -2672,6 +2717,14 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette) -> Option<El> {
                     .gap(8.0)
                     .center_y()
                     .child(dock_header)
+                    .child(export_ui::chart_export_bar(
+                        "exp-ledger",
+                        ChartExportKind::UrlLedger {
+                            template_scope: s.ledger_template_scope.clone(),
+                            issue_scope: s.ledger_issue_scope.clone(),
+                        },
+                        p,
+                    ))
                     .child(
                         text_input(&s.search_input, type_::BODY)
                             .single_line()
@@ -2868,12 +2921,18 @@ pub fn optical_bezel(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
             .h(26.0)
             .px(8.0)
             .on_press(|s: &mut State| s.export_current_csv()),
+        )
+        .child(
+            action_button("bezel-export-report-btn", "Report", false, p)
+                .h(26.0)
+                .px(8.0)
+                .on_press(|s: &mut State| s.open_export_report_for_active_pane()),
         );
 
     let bezel_bg = with_alpha(p.sunk, if s.dark { 0.72 } else { 0.78 });
     let bezel_border = with_alpha(p.line, if s.dark { 0.24 } else { 0.15 });
 
-    if vp.width >= 880.0 {
+    if vp.width >= 960.0 {
         row()
             .key("optical-bezel")
             .w_full()

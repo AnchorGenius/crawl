@@ -305,10 +305,12 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "crawl-engine",
+ "crawl-export",
  "crawl-store",
  "crawl-sync",
  "flate2",
  "serde",
+ "serde_json",
  "thiserror",
  "tokio",
 ]
@@ -338,6 +340,17 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "crawl-export"
+version = "0.1.0"
+dependencies = [
+ "crawl-engine",
+ "flate2",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

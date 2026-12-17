@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 
 use crawl_app_api::{
-    ChunkFitness, ContentAnalysis, ContentLint, ContentLintSeverity, ContentSection,
-    InkwakePalette, OpenHint, PageInspectorData, PaneSlot, SectionLink, TermSignal,
+    ChartExportKind, ChunkFitness, ContentAnalysis, ContentLint, ContentLintSeverity,
+    ContentSection, InkwakePalette, OpenHint, PageInspectorData, PaneSlot, SectionLink, TermSignal,
     short_host_label, short_url_path,
 };
 use rune::shape::{LineCap, Shape};
 use rune::{Color, Cursor, El, canvas_with, col, el, row, spacer, text};
 
+use crate::export_ui;
 use crate::theme::{
     TY_BODY, TY_EYEBROW, TY_HERO, TY_LABEL, TY_MONO_SM, ViewportLayout, calm_heading, card_col,
     icon_link, link_status_badge, pane_scroll_key, rgba, vscroll_keyed, with_alpha,
@@ -46,7 +47,7 @@ pub fn detail_content_structure_view(
                 .w_full()
                 .gap(vp.gap())
                 .child(
-                    content_flow_minimap_card(s, ca, p, vp)
+                    content_flow_minimap_card(s, detail.row.id, ca, p, vp)
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0),
@@ -60,7 +61,7 @@ pub fn detail_content_structure_view(
         );
     } else {
         stack = stack
-            .child(content_flow_minimap_card(s, ca, p, vp))
+            .child(content_flow_minimap_card(s, detail.row.id, ca, p, vp))
             .child(content_linked_targets_card(s, detail, ca, pane, p, vp));
     }
 
@@ -423,6 +424,7 @@ fn content_metrics_strip(
 /// painted sea-blue link dots so operators spot content balance and link deserts in 0.5s.
 fn content_flow_minimap_card(
     s: &State,
+    page_id: i64,
     ca: &ContentAnalysis,
     p: InkwakePalette,
     vp: ViewportLayout,
@@ -580,15 +582,12 @@ fn content_flow_minimap_card(
                 ),
         );
 
-    let mut header = row()
-        .w_full()
-        .center_y()
-        .justify_between()
-        .gap(8.0)
-        .child(calm_heading("Document Flow & Link Map", p));
-    if vp.width >= 1120.0 {
-        header = header.child(legend);
-    }
+    let export_bar = export_ui::chart_export_bar(
+        "exp-page-content",
+        ChartExportKind::PageContentSections { page_id },
+        p,
+    );
+    let inline_legend = vp.width >= 1420.0;
 
     let mut ticks = row().w_full().gap(5.0).center_y();
     let max_ticks = if vp.width >= 1120.0 { 6 } else { 5 };
@@ -638,13 +637,35 @@ fn content_flow_minimap_card(
         );
     }
 
-    card_col("content-flow-minimap", s.dark, p)
+    let mut card = card_col("content-flow-minimap", s.dark, p)
         .w_full()
         .padding(14.0)
-        .gap(8.0)
-        .child(header)
-        .child(minimap_canvas)
-        .child(ticks)
+        .gap(8.0);
+    if inline_legend {
+        card = card.child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(8.0)
+                .child(calm_heading("Document Flow & Link Map", p))
+                .child(row().gap(10.0).center_y().child(legend).child(export_bar)),
+        );
+    } else {
+        card = card
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(8.0)
+                    .child(calm_heading("Document Flow & Link Map", p))
+                    .child(export_bar),
+            )
+            .child(legend);
+    }
+
+    card.child(minimap_canvas).child(ticks)
 }
 
 struct AggregatedLinkTarget {

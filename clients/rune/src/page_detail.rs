@@ -2,17 +2,18 @@ use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crawl_app_api::{
-    CalloutEvidenceItem, ChangeDirection, CheckStatus, CloudConnectionState, ContentAnalysis,
-    InkwakePalette, LinkStatusInfo, OpenHint, PageChangeItem, PageDigest, PageHistoryReport,
-    PageInspectorData, PageRunDelta, PageRunSnapshot, PageSection, PaneSlot, PathHop, Rgba8,
-    SchemaDiff, SchemaDiffKind, SectionDiff, SectionDiffKind, StructuredDataAnalysis, VerdictTone,
-    WorkspaceRoute, format_relative_unix_ms, format_unix_ms_short, short_host_label,
-    short_url_path,
+    CalloutEvidenceItem, ChangeDirection, ChartExportKind, CheckStatus, CloudConnectionState,
+    ContentAnalysis, InkwakePalette, LinkStatusInfo, OpenHint, PageChangeItem, PageDigest,
+    PageHistoryReport, PageInspectorData, PageRunDelta, PageRunSnapshot, PageSection, PaneSlot,
+    PathHop, ReportTarget, Rgba8, SchemaDiff, SchemaDiffKind, SectionDiff, SectionDiffKind,
+    StructuredDataAnalysis, VerdictTone, WorkspaceRoute, format_relative_unix_ms,
+    format_unix_ms_short, short_host_label, short_url_path,
 };
 use rune::shape::{LineCap, Shape};
 use rune::{Color, Cursor, El, canvas_with, col, el, row, spacer, text};
 
 use crate::content_view;
+use crate::export_ui;
 use crate::panels;
 use crate::schema_view;
 use crate::theme::{
@@ -408,25 +409,34 @@ fn detail_top_nav(
         );
     }
 
-    right = right.child(
-        action_button(
-            "detail-reverify-url",
-            if s.verify_in_progress {
-                "Fetching..."
-            } else if vp.is_compact() {
-                "Re-fetch"
-            } else {
-                "Re-fetch Live"
-            },
-            !s.workspace.is_split(),
+    right = right
+        .child(export_ui::report_export_button(
+            "detail-export-report",
+            "Export",
+            Some(ReportTarget::Page {
+                page_id: detail.row.id,
+            }),
             p,
-        )
-        .h(24.0)
-        .px(10.0)
-        .on_press(move |s: &mut State| {
-            s.reverify_single_page(url_verify.clone());
-        }),
-    );
+        ))
+        .child(
+            action_button(
+                "detail-reverify-url",
+                if s.verify_in_progress {
+                    "Fetching..."
+                } else if vp.is_compact() {
+                    "Re-fetch"
+                } else {
+                    "Re-fetch Live"
+                },
+                !s.workspace.is_split(),
+                p,
+            )
+            .h(24.0)
+            .px(10.0)
+            .on_press(move |s: &mut State| {
+                s.reverify_single_page(url_verify.clone());
+            }),
+        );
 
     panels::structural_path_bar(s, route, via_url, pane, p, vp, right)
 }
@@ -3360,6 +3370,14 @@ fn detail_full_history_view(
         );
     }
 
+    header_right = header_right.child(export_ui::chart_export_bar(
+        "exp-page-history",
+        ChartExportKind::PageHistory {
+            page_id: detail.row.id,
+        },
+        p,
+    ));
+
     let mut content = col().w_full().gap(12.0);
 
     if snaps.is_empty() {
@@ -4009,16 +4027,29 @@ fn detail_full_inlinks_view(
                 .w_full()
                 .center_y()
                 .justify_between()
+                .gap(10.0)
                 .child(calm_heading(
                     format!("Incoming Internal Links ({})", detail.inlinks.len()),
                     p,
                 ))
                 .child(
-                    text(format!(
-                        "{content_count} editorial content · {nav_count} nav/chrome"
-                    ))
-                    .font(TY_MONO_SM)
-                    .color(rgba(p.sea)),
+                    row()
+                        .gap(10.0)
+                        .center_y()
+                        .child(
+                            text(format!(
+                                "{content_count} editorial content · {nav_count} nav/chrome"
+                            ))
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.sea)),
+                        )
+                        .child(export_ui::chart_export_bar(
+                            "exp-page-inlinks",
+                            ChartExportKind::PageInlinks {
+                                page_id: detail.row.id,
+                            },
+                            p,
+                        )),
                 ),
         )
         .child(
@@ -4390,7 +4421,7 @@ fn detail_full_outlinks_view(
                 ))
                 .child(
                     row()
-                        .gap(10.0)
+                        .gap(8.0)
                         .center_y()
                         .child(
                             text(format!(
@@ -4399,7 +4430,14 @@ fn detail_full_outlinks_view(
                             .font(TY_MONO_SM)
                             .color(rgba(p.sea)),
                         )
-                        .child(probe_btn),
+                        .child(probe_btn)
+                        .child(export_ui::chart_export_bar(
+                            "exp-page-outlinks",
+                            ChartExportKind::PageOutlinks {
+                                page_id: detail.row.id,
+                            },
+                            p,
+                        )),
                 ),
         )
         .child(filter_bar)

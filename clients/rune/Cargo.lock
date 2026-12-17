@@ -789,9 +789,11 @@ name = "crawl-app-api"
 version = "0.1.0"
 dependencies = [
  "crawl-engine",
+ "crawl-export",
  "crawl-store",
  "crawl-sync",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -811,6 +813,17 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "crawl-export"
+version = "0.1.0"
+dependencies = [
+ "crawl-engine",
+ "flate2",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

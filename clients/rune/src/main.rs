@@ -14,6 +14,8 @@
 
 mod canvas;
 mod content_view;
+mod export_ui;
+mod hubs;
 mod page_detail;
 mod panels;
 mod schema_view;
@@ -26,12 +28,14 @@ use std::thread;
 
 use crawl_app_api::{
     ActivityLevel, ActivityLog, AppEvent, AppHandle, BridgeSimulation, CalloutAction,
-    CloudSyncConfig, Command, ContentAnalysis, CrawlConfig, CrawlPreset, InkwakePalette,
-    LinkStatusInfo, OpenHint, PageComparisonDelta, PageHistoryReport, PageInspectorData, PageQuery,
-    PageSection, PageSlice, PaneSlot, PathHop, RunRecord, RunSilhouette, SortColumn,
-    SoundingReport, StatusFilter, StructuredDataAnalysis, TemplateContentBlueprint,
-    TemplatePageOutlier, TemplateSchemaBlueprint, TemplateSectionConsensus, VerifyReport,
-    WorkspaceRoute, WorkspaceState, classify_url_template, detect_chrome_binary, short_host_label,
+    ChartExportKind, CloudSyncConfig, Command, ContentAnalysis, CorridorLinkSample, CrawlConfig,
+    CrawlHub, CrawlPreset, ExportFormat, InkwakePalette, IssueSeverity, LinkStatusInfo, OpenHint,
+    PageComparisonDelta, PageHistoryReport, PageInspectorData, PageQuery, PageRow, PageSection,
+    PageSlice, PaneSlot, PathHop, ReportExportResult, ReportOptions, ReportRequest, ReportTarget,
+    RunRecord, RunSilhouette, SamplePageSummary, SortColumn, SoundingReport, StatusFilter,
+    StructuredDataAnalysis, TemplateContentBlueprint, TemplatePageOutlier, TemplateSchemaBlueprint,
+    TemplateSectionConsensus, VerifyReport, WorkspaceRoute, WorkspaceState, classify_url_template,
+    detect_chrome_binary, is_pdf_export_available, short_host_label,
 };
 use rune::{App, AppSpec, Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row, spacer};
 
@@ -44,6 +48,50 @@ pub struct CachedPageDetail {
     pub history: PageHistoryReport,
     pub content: Option<ContentAnalysis>,
     pub structured: Option<StructuredDataAnalysis>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TemplateSortCol {
+    #[default]
+    Pages,
+    Health,
+    Depth,
+    Ttfb,
+    Words,
+    Issues,
+    Schema,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutliersHubMode {
+    #[default]
+    Slow,
+    Deep,
+    Broken,
+    Redirects,
+    Thin,
+    MissingAlt,
+}
+
+#[derive(Clone, Debug)]
+enum PendingExportJob {
+    Chart {
+        run_id: i64,
+        kind: ChartExportKind,
+        format: ExportFormat,
+    },
+    Report {
+        run_id: i64,
+        req: ReportRequest,
+        format: ExportFormat,
+        opts: ReportOptions,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct ExportPickOutcome {
+    job: PendingExportJob,
+    path: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -189,8 +237,34 @@ pub struct State {
     pub cloud_org_input: TextEdit,
     pub cloud_token_input: TextEdit,
 
-    // Settings Modal, Status Area & Non-Blocking CSV Save Picker
+    // Settings Modal, Export Modal, Status Area & Non-Blocking Pickers
     pub settings_modal_open: bool,
+    pub export_modal_open: bool,
+    pub export_report_format: ExportFormat,
+    pub export_report_req: ReportRequest,
+    pub export_report_watermark: bool,
+    pub export_in_progress: bool,
+    pub pdf_available: bool,
+    pub last_export_path: Option<PathBuf>,
+    export_pick_tx: Sender<ExportPickOutcome>,
+    export_pick_rx: Receiver<ExportPickOutcome>,
+    pub export_picker_open: bool,
+    export_done_tx: Sender<Result<ReportExportResult, String>>,
+    export_done_rx: Receiver<Result<ReportExportResult, String>>,
+
+    // Level-1 Drill-Down Hub State
+    pub hub_arch_depth: Option<usize>,
+    pub hub_arch_template: Option<String>,
+    pub hub_arch_pages: Vec<SamplePageSummary>,
+    pub hub_templates_sort: TemplateSortCol,
+    pub hub_templates_desc: bool,
+    pub hub_issues_severity: Option<IssueSeverity>,
+    pub hub_outliers_mode: OutliersHubMode,
+    pub hub_outliers_rows: Vec<PageRow>,
+    pub hub_outliers_total: usize,
+    pub hub_signals_corridor: Option<(String, String)>,
+    pub hub_signals_corridor_links: Vec<CorridorLinkSample>,
+
     pub activity: ActivityLog,
     pub activity_drawer_open: bool,
     csv_pick_tx: Sender<(i64, Option<PathBuf>)>,
@@ -230,6 +304,8 @@ impl State {
 
         let chrome_available = detect_chrome_binary().is_some();
         let (csv_pick_tx, csv_pick_rx) = mpsc::channel();
+        let (export_pick_tx, export_pick_rx) = mpsc::channel();
+        let (export_done_tx, export_done_rx) = mpsc::channel();
         let mut activity = ActivityLog::new();
         activity.push(
             ActivityLevel::Info,
@@ -302,6 +378,29 @@ impl State {
             cloud_org_input,
             cloud_token_input: TextEdit::default(),
             settings_modal_open: false,
+            export_modal_open: false,
+            export_report_format: ExportFormat::Html,
+            export_report_req: ReportRequest::site(),
+            export_report_watermark: true,
+            export_in_progress: false,
+            pdf_available: is_pdf_export_available(),
+            last_export_path: None,
+            export_pick_tx,
+            export_pick_rx,
+            export_picker_open: false,
+            export_done_tx,
+            export_done_rx,
+            hub_arch_depth: None,
+            hub_arch_template: None,
+            hub_arch_pages: Vec::new(),
+            hub_templates_sort: TemplateSortCol::Pages,
+            hub_templates_desc: true,
+            hub_issues_severity: None,
+            hub_outliers_mode: OutliersHubMode::Slow,
+            hub_outliers_rows: Vec::new(),
+            hub_outliers_total: 0,
+            hub_signals_corridor: None,
+            hub_signals_corridor_links: Vec::new(),
             activity,
             activity_drawer_open: false,
             csv_pick_tx,
@@ -861,6 +960,13 @@ impl State {
             self.template_schema_blueprints.clear();
             self.reset_schema_ui_state();
             self.outlink_filter = OutlinkFilter::All;
+            self.hub_arch_depth = None;
+            self.hub_arch_template = None;
+            self.hub_arch_pages.clear();
+            self.hub_outliers_rows.clear();
+            self.hub_outliers_total = 0;
+            self.hub_signals_corridor = None;
+            self.hub_signals_corridor_links.clear();
             self.workspace.reset_to_overview();
             return;
         };
@@ -886,6 +992,17 @@ impl State {
         }
 
         self.refresh_ledger();
+
+        let open_hubs: Vec<CrawlHub> = [PaneSlot::Primary, PaneSlot::Secondary]
+            .into_iter()
+            .filter_map(|slot| match self.workspace.pane_route(slot) {
+                Some(WorkspaceRoute::Hub { hub, .. }) => Some(*hub),
+                _ => None,
+            })
+            .collect();
+        for hub in open_hubs {
+            self.refresh_hub_data(hub);
+        }
     }
 
     pub fn refresh_ledger(&mut self) {
@@ -901,6 +1018,7 @@ impl State {
             limit: 25_000,
             template_id: self.ledger_template_scope.clone(),
             issue_code: self.ledger_issue_scope.clone(),
+            ..PageQuery::default()
         };
         if let Ok(slice) = self.app.query_rows(run_id, &query) {
             self.slice = slice;
@@ -1013,6 +1131,14 @@ impl State {
         self.template_schema_blueprints.clear();
         self.reset_schema_ui_state();
         self.outlink_filter = OutlinkFilter::All;
+        self.hub_arch_depth = None;
+        self.hub_arch_template = None;
+        self.hub_arch_pages.clear();
+        self.hub_issues_severity = None;
+        self.hub_outliers_rows.clear();
+        self.hub_outliers_total = 0;
+        self.hub_signals_corridor = None;
+        self.hub_signals_corridor_links.clear();
         self.ledger_template_scope = None;
         self.ledger_issue_scope = None;
         self.bridge_sim = None;
@@ -1346,6 +1472,11 @@ impl State {
                 self.selected_page_id = Some(page_id);
                 self.ensure_page_loaded(page_id);
             }
+            Some(WorkspaceRoute::Hub { hub, focus }) => {
+                self.expanded_callouts.clear();
+                self.apply_hub_focus(hub, focus.as_deref());
+                self.refresh_hub_data(hub);
+            }
             Some(WorkspaceRoute::Template { template_id }) => {
                 self.expanded_callouts.clear();
                 self.sync_template_scope(&template_id);
@@ -1379,12 +1510,20 @@ impl State {
             WorkspaceRoute::Template { template_id } => Some(template_id.clone()),
             _ => None,
         };
+        let hub_sync = match &target {
+            WorkspaceRoute::Hub { hub, focus } => Some((*hub, focus.clone())),
+            _ => None,
+        };
         if target.page_id() != self.selected_page_id {
             self.expanded_callouts.clear();
         }
         self.workspace.navigate_to_crumb(pane, target);
         if let Some(tid) = tpl_sync {
             self.sync_template_scope(&tid);
+        }
+        if let Some((hub, focus)) = hub_sync {
+            self.apply_hub_focus(hub, focus.as_deref());
+            self.refresh_hub_data(hub);
         }
     }
 
@@ -1398,6 +1537,11 @@ impl State {
                     }
                     self.selected_page_id = Some(page_id);
                     self.ensure_page_loaded(page_id);
+                }
+                WorkspaceRoute::Hub { hub, focus } => {
+                    self.expanded_callouts.clear();
+                    self.apply_hub_focus(hub, focus.as_deref());
+                    self.refresh_hub_data(hub);
                 }
                 WorkspaceRoute::Template { template_id } => {
                     self.expanded_callouts.clear();
@@ -1519,7 +1663,9 @@ impl State {
 
     fn pick_split_fallback_route(&mut self, current: &WorkspaceRoute) -> Option<WorkspaceRoute> {
         let pick_pid: Option<i64> = match current {
-            WorkspaceRoute::Overview | WorkspaceRoute::Ledger { .. } => self
+            WorkspaceRoute::Overview
+            | WorkspaceRoute::Hub { .. }
+            | WorkspaceRoute::Ledger { .. } => self
                 .sounding
                 .problem_pages
                 .first()
@@ -1793,6 +1939,375 @@ impl State {
         }
     }
 
+    pub fn open_hub_in_pane(
+        &mut self,
+        pane: PaneSlot,
+        hub: CrawlHub,
+        focus: Option<String>,
+        hint: OpenHint,
+    ) {
+        self.cold_start_mode = false;
+        self.apply_hub_focus(hub, focus.as_deref());
+        self.workspace
+            .open_from_pane(pane, WorkspaceRoute::Hub { hub, focus }, hint);
+        self.refresh_hub_data(hub);
+    }
+
+    fn apply_hub_focus(&mut self, hub: CrawlHub, focus: Option<&str>) {
+        let Some(f) = focus else {
+            return;
+        };
+        match hub {
+            CrawlHub::Architecture => {
+                self.hub_arch_template = None;
+                self.hub_arch_depth = match f {
+                    "D0" | "0" => Some(0),
+                    "D1" | "1" => Some(1),
+                    "D2" | "2" => Some(2),
+                    "D3" | "3" => Some(3),
+                    "D4+" | "4" => Some(4),
+                    "SHELF" | "5" => Some(5),
+                    "all" | "ALL" => None,
+                    _ => self.hub_arch_depth,
+                };
+            }
+            CrawlHub::Outliers => {
+                self.hub_outliers_mode = match f {
+                    "slow" => OutliersHubMode::Slow,
+                    "deep" => OutliersHubMode::Deep,
+                    "broken" => OutliersHubMode::Broken,
+                    "redirects" => OutliersHubMode::Redirects,
+                    "thin" => OutliersHubMode::Thin,
+                    "alt" | "missing_alt" => OutliersHubMode::MissingAlt,
+                    _ => self.hub_outliers_mode,
+                };
+            }
+            CrawlHub::Issues => {
+                if self.sounding.root_causes.iter().any(|c| c.id == f) {
+                    self.selected_cause_id = Some(f.to_owned());
+                }
+            }
+            CrawlHub::Signals => {
+                if let Some((from_t, to_t)) = f.split_once(" -> ") {
+                    self.hub_signals_corridor = Some((from_t.to_owned(), to_t.to_owned()));
+                }
+            }
+            CrawlHub::Templates => {}
+        }
+    }
+
+    pub fn refresh_hub_data(&mut self, hub: CrawlHub) {
+        let Some(run_id) = self.active_run_id else {
+            return;
+        };
+        match hub {
+            CrawlHub::Architecture => {
+                if let Ok(pages) = self.app.pages_for_depth_bucket(
+                    run_id,
+                    self.hub_arch_depth,
+                    self.hub_arch_template.as_deref(),
+                    300,
+                ) {
+                    self.hub_arch_pages = pages;
+                }
+            }
+            CrawlHub::Outliers => {
+                let mut q = PageQuery {
+                    limit: 250,
+                    ..PageQuery::default()
+                };
+                match self.hub_outliers_mode {
+                    OutliersHubMode::Slow => {
+                        q.sort = SortColumn::ResponseTime;
+                        q.descending = true;
+                        q.min_ttfb_ms = Some(400);
+                    }
+                    OutliersHubMode::Deep => {
+                        q.sort = SortColumn::Depth;
+                        q.descending = true;
+                    }
+                    OutliersHubMode::Broken => {
+                        q.filter = StatusFilter::ClientError4xx;
+                        q.sort = SortColumn::Status;
+                        q.descending = true;
+                    }
+                    OutliersHubMode::Redirects => {
+                        q.only_redirects = true;
+                        q.sort = SortColumn::Status;
+                        q.descending = false;
+                    }
+                    OutliersHubMode::Thin => {
+                        q.filter = StatusFilter::Ok2xx;
+                        q.max_word_count = Some(300);
+                        q.sort = SortColumn::WordCount;
+                        q.descending = false;
+                    }
+                    OutliersHubMode::MissingAlt => {
+                        q.only_missing_alt = true;
+                        q.sort = SortColumn::Issues;
+                        q.descending = true;
+                    }
+                }
+                if let Ok(slice) = self.app.query_rows(run_id, &q) {
+                    if self.hub_outliers_mode == OutliersHubMode::Slow && slice.rows.is_empty() {
+                        q.min_ttfb_ms = None;
+                        if let Ok(fallback) = self.app.query_rows(run_id, &q) {
+                            self.hub_outliers_total = fallback.total_matching;
+                            self.hub_outliers_rows = fallback.rows;
+                        }
+                    } else if self.hub_outliers_mode == OutliersHubMode::Broken {
+                        let mut rows = slice.rows;
+                        let mut total = slice.total_matching;
+                        let q5 = PageQuery {
+                            filter: StatusFilter::ServerError5xx,
+                            sort: SortColumn::Status,
+                            descending: true,
+                            limit: 100,
+                            ..PageQuery::default()
+                        };
+                        if let Ok(s5) = self.app.query_rows(run_id, &q5) {
+                            total += s5.total_matching;
+                            rows.extend(s5.rows);
+                        }
+                        self.hub_outliers_total = total;
+                        self.hub_outliers_rows = rows;
+                    } else {
+                        self.hub_outliers_total = slice.total_matching;
+                        self.hub_outliers_rows = slice.rows;
+                    }
+                }
+            }
+            CrawlHub::Signals => {
+                if self.hub_signals_corridor.is_none()
+                    && let Some(first) = self.sounding.corridors.first()
+                {
+                    self.hub_signals_corridor =
+                        Some((first.from_template.clone(), first.to_template.clone()));
+                }
+                if let Some((from_t, to_t)) = self.hub_signals_corridor.clone()
+                    && let Ok(links) = self.app.corridor_links(run_id, &from_t, &to_t, 120)
+                {
+                    self.hub_signals_corridor_links = links;
+                }
+            }
+            CrawlHub::Templates | CrawlHub::Issues => {}
+        }
+    }
+
+    pub fn set_hub_arch_filter(&mut self, depth: Option<usize>, template_id: Option<String>) {
+        self.hub_arch_depth = depth;
+        self.hub_arch_template = template_id;
+        self.refresh_hub_data(CrawlHub::Architecture);
+    }
+
+    pub fn set_hub_templates_sort(&mut self, col: TemplateSortCol) {
+        if self.hub_templates_sort == col {
+            self.hub_templates_desc = !self.hub_templates_desc;
+        } else {
+            self.hub_templates_sort = col;
+            self.hub_templates_desc = true;
+        }
+    }
+
+    pub fn set_hub_outliers_mode(&mut self, mode: OutliersHubMode) {
+        self.hub_outliers_mode = mode;
+        self.refresh_hub_data(CrawlHub::Outliers);
+    }
+
+    pub fn select_hub_corridor(&mut self, from_tpl: String, to_tpl: String) {
+        self.hub_signals_corridor = Some((from_tpl, to_tpl));
+        self.refresh_hub_data(CrawlHub::Signals);
+    }
+
+    pub fn open_export_report_modal(&mut self, target: ReportTarget) {
+        self.pdf_available = is_pdf_export_available();
+        self.export_report_req.target = target;
+        self.export_modal_open = true;
+    }
+
+    pub fn open_export_report_for_active_pane(&mut self) {
+        let pane = self.workspace.focused_pane;
+        let target = match self.workspace.pane_route(pane) {
+            Some(WorkspaceRoute::Page { page_id, .. }) => ReportTarget::Page { page_id: *page_id },
+            Some(WorkspaceRoute::Template { template_id }) => ReportTarget::Template {
+                template_id: template_id.clone(),
+            },
+            _ => ReportTarget::Site,
+        };
+        self.open_export_report_modal(target);
+    }
+
+    pub fn trigger_chart_export(&mut self, kind: ChartExportKind, format: ExportFormat) {
+        if self.export_picker_open || self.export_in_progress {
+            return;
+        }
+        let Some(run_id) = self.active_run_id else {
+            self.record_activity(ActivityLevel::Warning, "No crawl run open to export.", None);
+            return;
+        };
+        let host = self
+            .active_run()
+            .map(|r| short_host_label(&r.start_url))
+            .unwrap_or_else(|| "site".into())
+            .replace([':', '/', '\\', ' '], "-");
+        let slug = kind.suggested_slug();
+        let ext = format.extension();
+        let default_name = format!("anchorgenius-{host}-run-{run_id}-{slug}.{ext}");
+        let title = format!("Export {} ({})", kind.display_label(), format.label());
+        let filter_label = format!("{} File", format.label());
+
+        self.export_picker_open = true;
+        self.record_activity(
+            ActivityLevel::Working,
+            format!("Choose save location for {} ({})...", kind.display_label(), format.label()),
+            Some(default_name.clone()),
+        );
+
+        let tx = self.export_pick_tx.clone();
+        let job = PendingExportJob::Chart {
+            run_id,
+            kind,
+            format,
+        };
+        thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .set_title(&title)
+                .set_file_name(&default_name)
+                .add_filter(&filter_label, &[ext])
+                .save_file();
+            let _ = tx.send(ExportPickOutcome { job, path: picked });
+        });
+    }
+
+    pub fn trigger_report_export(&mut self) {
+        if self.export_picker_open || self.export_in_progress {
+            return;
+        }
+        let Some(run_id) = self.active_run_id else {
+            self.record_activity(ActivityLevel::Warning, "No crawl run open to export.", None);
+            return;
+        };
+        let format = self.export_report_format;
+        let req = self.export_report_req.clone();
+        let opts = ReportOptions {
+            include_watermark: self.export_report_watermark,
+            default_dark: self.dark,
+            generated_at_label: String::new(),
+        };
+        let host = self
+            .active_run()
+            .map(|r| short_host_label(&r.start_url))
+            .unwrap_or_else(|| "site".into())
+            .replace([':', '/', '\\', ' '], "-");
+        let scope_slug = match &req.target {
+            ReportTarget::Site => "site-report".to_owned(),
+            ReportTarget::Template { template_id } => format!(
+                "template-{}",
+                template_id
+                    .trim_matches('/')
+                    .replace(['/', '*', ':', ' ', '(', ')'], "-")
+            ),
+            ReportTarget::Page { page_id } => format!("page-{page_id}"),
+        };
+        let ext = format.extension();
+        let default_name = format!("anchorgenius-{host}-run-{run_id}-{scope_slug}.{ext}");
+        let title = format!("Export AnchorGenius Report ({})", format.label());
+        let filter_label = format!("{} Report", format.label());
+
+        self.export_modal_open = false;
+        self.export_picker_open = true;
+        self.record_activity(
+            ActivityLevel::Working,
+            format!("Choose save location for {} report...", format.label()),
+            Some(default_name.clone()),
+        );
+
+        let tx = self.export_pick_tx.clone();
+        let job = PendingExportJob::Report {
+            run_id,
+            req,
+            format,
+            opts,
+        };
+        thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .set_title(&title)
+                .set_file_name(&default_name)
+                .add_filter(&filter_label, &[ext])
+                .save_file();
+            let _ = tx.send(ExportPickOutcome { job, path: picked });
+        });
+    }
+
+    fn run_export_job(&mut self, job: PendingExportJob, path: PathBuf) {
+        self.export_in_progress = true;
+        let path_display = path.display().to_string();
+        let label = match &job {
+            PendingExportJob::Chart { kind, format, .. } => {
+                format!("Exporting {} ({})...", kind.display_label(), format.label())
+            }
+            PendingExportJob::Report { format, .. } => {
+                format!("Generating {} report...", format.label())
+            }
+        };
+        self.record_activity(ActivityLevel::Working, label, Some(path_display));
+
+        let app = self.app.clone();
+        let tx = self.export_done_tx.clone();
+        thread::spawn(move || {
+            let res = match job {
+                PendingExportJob::Chart {
+                    run_id,
+                    kind,
+                    format,
+                } => app
+                    .export_chart(run_id, &kind, format, &path)
+                    .map_err(|e| e.to_string()),
+                PendingExportJob::Report {
+                    run_id,
+                    req,
+                    format,
+                    opts,
+                } => app
+                    .export_report(run_id, &req, format, &opts, &path)
+                    .map_err(|e| e.to_string()),
+            };
+            let _ = tx.send(res);
+        });
+    }
+
+    pub fn open_last_export_externally(&mut self) {
+        let Some(path) = self.last_export_path.clone() else {
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        let cmd = "open";
+        #[cfg(target_os = "windows")]
+        let cmd = "cmd";
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let cmd = "xdg-open";
+
+        #[cfg(target_os = "windows")]
+        let res = std::process::Command::new(cmd)
+            .args(["/C", "start", "", &path.display().to_string()])
+            .spawn();
+        #[cfg(not(target_os = "windows"))]
+        let res = std::process::Command::new(cmd).arg(&path).spawn();
+
+        match res {
+            Ok(_) => self.record_activity(
+                ActivityLevel::Info,
+                format!("Opened {}.", path.file_name().and_then(|n| n.to_str()).unwrap_or("export")),
+                Some(path.display().to_string()),
+            ),
+            Err(err) => self.record_activity(
+                ActivityLevel::Warning,
+                format!("Could not open exported file: {err}"),
+                Some(path.display().to_string()),
+            ),
+        }
+    }
+
     pub fn submit_cloud_sync(&mut self) {
         self.error_line = None;
         let Some(run_id) = self.active_run_id else {
@@ -1912,6 +2427,40 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
             s.export_csv_to_path(run_id, path);
         } else {
             s.record_activity(ActivityLevel::Info, "CSV export cancelled.", None);
+        }
+    }
+
+    while let Ok(outcome) = s.export_pick_rx.try_recv() {
+        dirty = true;
+        s.export_picker_open = false;
+        if let Some(path) = outcome.path {
+            s.run_export_job(outcome.job, path);
+        } else {
+            s.record_activity(ActivityLevel::Info, "Export cancelled.", None);
+        }
+    }
+
+    while let Ok(res) = s.export_done_rx.try_recv() {
+        dirty = true;
+        s.export_in_progress = false;
+        match res {
+            Ok(done) => {
+                let kb = (done.bytes_written as f64 / 1024.0).max(0.1);
+                s.last_export_path = Some(done.path.clone());
+                s.record_activity(
+                    ActivityLevel::Success,
+                    format!(
+                        "Exported {} ({:.1} KB, {} rows).",
+                        done.format.label(),
+                        kb,
+                        done.rows_exported
+                    ),
+                    Some(done.path.display().to_string()),
+                );
+            }
+            Err(err) => {
+                s.record_activity(ActivityLevel::Error, format!("Export failed: {err}"), None);
+            }
         }
     }
 
@@ -2121,6 +2670,9 @@ fn render_pane(
                     )
             }
         }
+        WorkspaceRoute::Hub { hub, focus } => {
+            hubs::render_hub_pane(s, *hub, focus.as_deref(), &route, p, pane_vp, pane)
+        }
         WorkspaceRoute::Template { template_id } => {
             if let Some(tpl) = s.sounding.templates.iter().find(|t| t.id == *template_id) {
                 canvas::template_cutaway_pane(s, tpl, &route, p, pane_vp, pane)
@@ -2212,6 +2764,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     // Compact profile pill lives in the workspace tab bar whenever we are not showing the full config ribbon.
     let show_compact_cfg_in_tabs = split_active || !matches!(single_route, WorkspaceRoute::Overview);
+    let show_section_switcher = !is_cold && !matches!(single_route, WorkspaceRoute::Page { .. });
 
     let avail_w = (vp.width - vp.shell_pad() * 2.0).max(320.0);
     let max_measure = if split_active {
@@ -2260,26 +2813,39 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
         let either_is_overview = matches!(
             s.workspace.pane_route(PaneSlot::Primary),
-            Some(WorkspaceRoute::Overview | WorkspaceRoute::Template { .. })
+            Some(
+                WorkspaceRoute::Overview
+                    | WorkspaceRoute::Hub { .. }
+                    | WorkspaceRoute::Template { .. }
+            )
         ) || matches!(
             s.workspace.pane_route(PaneSlot::Secondary),
-            Some(WorkspaceRoute::Overview | WorkspaceRoute::Template { .. })
+            Some(
+                WorkspaceRoute::Overview
+                    | WorkspaceRoute::Hub { .. }
+                    | WorkspaceRoute::Template { .. }
+            )
         );
         if either_is_overview {
             inner = inner.child(panels::optical_bezel(s, p, split_vp));
         }
     } else {
+        let switcher_h = if show_section_switcher { 32.0 } else { 0.0 };
         let drawer_h = if s.activity_drawer_open { 180.0 } else { 0.0 }
             + if s.ledger_open { 215.0 } else { 0.0 };
-        let single_vp =
-            ViewportLayout::from_size((content_w, (vp.height - 38.0 - drawer_h).max(320.0)));
+        let single_vp = ViewportLayout::from_size((
+            content_w,
+            (vp.height - 38.0 - switcher_h - drawer_h).max(320.0),
+        ));
         inner = inner.child(render_pane(s, p, active_pane, single_vp, false));
         if let Some(drawer) = panels::scoped_ledger_drawer(s, p) {
             inner = inner.child(drawer);
         }
         if matches!(
             single_route,
-            WorkspaceRoute::Overview | WorkspaceRoute::Template { .. }
+            WorkspaceRoute::Overview
+                | WorkspaceRoute::Hub { .. }
+                | WorkspaceRoute::Template { .. }
         ) {
             inner = inner.child(panels::optical_bezel(s, p, single_vp));
         }
@@ -2318,6 +2884,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             vp,
             show_compact_cfg_in_tabs,
         ));
+        if show_section_switcher {
+            shell = shell.child(hubs::crawl_section_switcher(s, p, vp, active_pane));
+        }
     }
     shell = shell.child(workspace);
     if let Some(act_drawer) = panels::activity_log_drawer(s, p, vp) {
@@ -2335,12 +2904,20 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.settings_modal_open {
         root = root.child(panels::settings_modal(s, p, vp));
     }
+    if s.export_modal_open {
+        root = root.child(export_ui::export_report_modal(s, p, vp));
+    }
     root
 }
 
 fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.mods.alt && !ev.mods.ctrl && !ev.mods.logo && !ev.mods.cmd && !ev.mods.shift {
-        if s.cold_start_mode || s.config_modal_open || s.connect_modal_open || s.settings_modal_open {
+        if s.cold_start_mode
+            || s.config_modal_open
+            || s.connect_modal_open
+            || s.settings_modal_open
+            || s.export_modal_open
+        {
             return false;
         }
         let pane = s.workspace.focused_pane;
@@ -2364,6 +2941,61 @@ fn spec() -> AppSpec<State> {
         scenes: &[
             ("seeded", |s| *s = State::seeded_sounding(false, false)),
             ("dark", |s| *s = State::seeded_sounding(true, false)),
+            ("hub-arch", |s| {
+                let mut st = State::seeded_sounding(false, false);
+                st.open_hub_in_pane(
+                    PaneSlot::Primary,
+                    CrawlHub::Architecture,
+                    None,
+                    OpenHint::ReplacePane,
+                );
+                *s = st;
+            }),
+            ("hub-templates", |s| {
+                let mut st = State::seeded_sounding(false, false);
+                st.open_hub_in_pane(
+                    PaneSlot::Primary,
+                    CrawlHub::Templates,
+                    None,
+                    OpenHint::ReplacePane,
+                );
+                *s = st;
+            }),
+            ("hub-issues", |s| {
+                let mut st = State::seeded_sounding(false, false);
+                st.open_hub_in_pane(
+                    PaneSlot::Primary,
+                    CrawlHub::Issues,
+                    None,
+                    OpenHint::ReplacePane,
+                );
+                *s = st;
+            }),
+            ("hub-outliers", |s| {
+                let mut st = State::seeded_sounding(false, false);
+                st.open_hub_in_pane(
+                    PaneSlot::Primary,
+                    CrawlHub::Outliers,
+                    None,
+                    OpenHint::ReplacePane,
+                );
+                *s = st;
+            }),
+            ("hub-signals", |s| {
+                let mut st = State::seeded_sounding(false, false);
+                st.open_hub_in_pane(
+                    PaneSlot::Primary,
+                    CrawlHub::Signals,
+                    None,
+                    OpenHint::ReplacePane,
+                );
+                *s = st;
+            }),
+            ("export-modal", |s| {
+                let mut st = State::seeded_sounding(false, false);
+                st.open_export_report_modal(ReportTarget::Site);
+                *s = st;
+            }),
             ("healthy-skewed", |s| *s = State::seeded_healthy_skewed(false)),
             ("page-detail", |s| *s = State::seeded_page_detail(false, true)),
             ("page-detail-expanded", |s| {
@@ -4446,5 +5078,264 @@ mod tests {
             rt.state.workspace.pane_route(PaneSlot::Primary),
             Some(WorkspaceRoute::Template { .. })
         ));
+    }
+
+    #[test]
+    fn site_summary_cards_and_section_switcher_drill_into_all_five_hubs() {
+        let click = |rt: &mut Runtime<State>, key: &str| {
+            let (x, y) = rt
+                .find(key)
+                .unwrap_or_else(|| panic!("expected element with key `{key}`"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+        };
+
+        let mut rt = Runtime::new(
+            State::seeded_sounding(false, false),
+            view,
+            (1440.0, 960.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+
+        // Overview renders the slim crawl section switcher, all 5 card drill-downs, and per-chart export bars.
+        assert!(rt.find("crawl-section-switcher").is_some());
+        for key in [
+            "card-open-hub-arch",
+            "card-open-hub-templates",
+            "card-open-hub-issues",
+            "card-open-hub-outliers",
+            "card-open-hub-signals",
+            "exp-ov-depth-csv",
+            "exp-ov-depth-xlsx",
+            "exp-ov-depth-txt",
+            "exp-ov-templates-csv",
+            "exp-ov-templates-xlsx",
+            "exp-ov-templates-txt",
+            "exp-ov-causes-csv",
+            "exp-ov-causes-xlsx",
+            "exp-ov-causes-txt",
+            "exp-ov-outliers-csv",
+            "exp-ov-outliers-xlsx",
+            "exp-ov-outliers-txt",
+            "exp-ov-signals-csv",
+            "exp-ov-signals-xlsx",
+            "exp-ov-signals-txt",
+            "top-export-report-btn",
+            "bezel-export-report-btn",
+        ] {
+            assert!(rt.find(key).is_some(), "expected `{key}` on Site Summary");
+        }
+
+        // 1. Click card-open-hub-arch -> opens Architecture Hub and filters URLs when clicking a matrix cell.
+        click(&mut rt, "card-open-hub-arch");
+        assert!(matches!(
+            rt.state.workspace.focused_route(),
+            WorkspaceRoute::Hub {
+                hub: CrawlHub::Architecture,
+                ..
+            }
+        ));
+        assert!(rt.find("hub-arch-matrix-card").is_some());
+        assert!(rt.find("hub-arch-urls-card").is_some());
+        let all_arch_count = rt.state.hub_arch_pages.len();
+        assert!(all_arch_count > 0, "expected seeded architecture pages");
+
+        let (target_tidx, target_d, expected_cell_count) = rt
+            .state
+            .sounding
+            .templates
+            .iter()
+            .enumerate()
+            .find_map(|(tidx, tpl)| {
+                tpl.depth_cells
+                    .iter()
+                    .enumerate()
+                    .find(|(_, c)| c.total > 0 && c.total < all_arch_count)
+                    .map(|(d, c)| (tidx, d, c.total))
+            })
+            .expect("non-empty depth matrix cell");
+        click(&mut rt, &format!("arch-cell-{target_tidx}-{target_d}"));
+        assert_eq!(rt.state.hub_arch_depth, Some(target_d));
+        assert_eq!(
+            rt.state.hub_arch_template.as_deref(),
+            Some(rt.state.sounding.templates[target_tidx].id.as_str())
+        );
+        assert_eq!(rt.state.hub_arch_pages.len(), expected_cell_count);
+        assert!(rt.find("hub-arch-urls-card").is_some());
+
+        // 2. Switch to Templates Hub via section switcher and test sorting.
+        click(&mut rt, "nav-sec-templates");
+        assert!(matches!(
+            rt.state.workspace.focused_route(),
+            WorkspaceRoute::Hub {
+                hub: CrawlHub::Templates,
+                ..
+            }
+        ));
+        assert!(rt.find("hub-templates-table-card").is_some());
+        assert_eq!(rt.state.hub_templates_sort, TemplateSortCol::Pages);
+        click(&mut rt, "tpl-sort-depth");
+        assert_eq!(rt.state.hub_templates_sort, TemplateSortCol::Depth);
+        assert!(rt.state.hub_templates_desc);
+        click(&mut rt, "tpl-sort-depth");
+        assert!(!rt.state.hub_templates_desc);
+
+        // 3. Switch to Issues Hub via section switcher and test severity filtering.
+        click(&mut rt, "nav-sec-issues");
+        assert!(matches!(
+            rt.state.workspace.focused_route(),
+            WorkspaceRoute::Hub {
+                hub: CrawlHub::Issues,
+                ..
+            }
+        ));
+        assert!(rt.find("hub-issues-toolbar").is_some());
+        assert!(rt.find("hub-issues-list-card").is_some());
+        click(&mut rt, "issues-filter-critical");
+        assert_eq!(rt.state.hub_issues_severity, Some(IssueSeverity::Critical));
+        click(&mut rt, "issues-filter-all");
+        assert_eq!(rt.state.hub_issues_severity, None);
+
+        // 4. Switch to Outliers Hub via section switcher and test mode switching.
+        click(&mut rt, "nav-sec-outliers");
+        assert!(matches!(
+            rt.state.workspace.focused_route(),
+            WorkspaceRoute::Hub {
+                hub: CrawlHub::Outliers,
+                ..
+            }
+        ));
+        assert!(rt.find("hub-outliers-table-card").is_some());
+        click(&mut rt, "outliers-mode-deep");
+        assert_eq!(rt.state.hub_outliers_mode, OutliersHubMode::Deep);
+        click(&mut rt, "outliers-mode-broken");
+        assert_eq!(rt.state.hub_outliers_mode, OutliersHubMode::Broken);
+
+        // 5. Switch to Signals Hub via section switcher and test corridor selection.
+        click(&mut rt, "nav-sec-signals");
+        assert!(matches!(
+            rt.state.workspace.focused_route(),
+            WorkspaceRoute::Hub {
+                hub: CrawlHub::Signals,
+                ..
+            }
+        ));
+        assert!(rt.find("hub-signals-ttfb-card").is_some());
+        assert!(rt.find("hub-signals-corridors-card").is_some());
+        if rt.state.sounding.corridors.len() >= 2 {
+            let expected = (
+                rt.state.sounding.corridors[1].from_template.clone(),
+                rt.state.sounding.corridors[1].to_template.clone(),
+            );
+            click(&mut rt, "signals-corridor-row-1");
+            assert_eq!(rt.state.hub_signals_corridor, Some(expected));
+        }
+
+        // Return to Site Summary via switcher and verify clicking a depth axis label opens Architecture Hub pre-focused.
+        click(&mut rt, "nav-sec-summary");
+        assert_eq!(rt.state.workspace.focused_route(), &WorkspaceRoute::Overview);
+        click(&mut rt, "depth-lbl-1");
+        assert!(matches!(
+            rt.state.workspace.focused_route(),
+            WorkspaceRoute::Hub {
+                hub: CrawlHub::Architecture,
+                focus: Some(f),
+            } if f == "D1"
+        ));
+        assert_eq!(rt.state.hub_arch_depth, Some(1));
+    }
+
+    #[test]
+    fn export_report_modal_opens_from_top_bar_and_page_detail_with_scoped_targets() {
+        let click = |rt: &mut Runtime<State>, key: &str| {
+            let (x, y) = rt
+                .find(key)
+                .unwrap_or_else(|| panic!("expected element with key `{key}`"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+        };
+
+        let mut rt = Runtime::new(
+            State::seeded_sounding(false, false),
+            view,
+            (1440.0, 960.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+
+        // 1. Open Shareable Report Export Modal from Top Brand Bar on Site Summary -> Site target.
+        click(&mut rt, "top-export-report-btn");
+        assert!(rt.state.export_modal_open);
+        assert!(rt.find("export-report-modal").is_some());
+        assert_eq!(rt.state.export_report_req.target, ReportTarget::Site);
+        assert_eq!(rt.state.export_report_format, ExportFormat::Html);
+
+        // Toggle formats: PDF -> XLSX -> HTML
+        click(&mut rt, "export-fmt-pdf");
+        assert_eq!(rt.state.export_report_format, ExportFormat::Pdf);
+        click(&mut rt, "export-fmt-xlsx");
+        assert_eq!(rt.state.export_report_format, ExportFormat::Xlsx);
+        click(&mut rt, "export-fmt-html");
+        assert_eq!(rt.state.export_report_format, ExportFormat::Html);
+
+        // Toggle section checkboxes and watermark
+        assert!(rt.state.export_report_req.include_architecture);
+        assert!(rt.state.export_report_req.include_signals);
+        assert!(rt.state.export_report_watermark);
+        click(&mut rt, "export-sec-arch");
+        assert!(!rt.state.export_report_req.include_architecture);
+        click(&mut rt, "export-sec-signals");
+        assert!(!rt.state.export_report_req.include_signals);
+        click(&mut rt, "export-toggle-watermark");
+        assert!(!rt.state.export_report_watermark);
+
+        // Close modal
+        click(&mut rt, "export-modal-close");
+        assert!(!rt.state.export_modal_open);
+
+        // 2. Open a Page Detail -> section switcher hides cleanly, detail-export-report scopes to Page target.
+        let page_id = rt.state.slice.rows[0].id;
+        rt.update(|s, tx| {
+            s.open_page_in_pane(PaneSlot::Primary, page_id, OpenHint::Auto);
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("page-detail-view").is_some());
+        assert!(
+            rt.find("crawl-section-switcher").is_none(),
+            "crawl section switcher stays hidden on Page Detail"
+        );
+        assert!(rt.find("detail-export-report").is_some());
+
+        click(&mut rt, "detail-export-report");
+        assert!(rt.state.export_modal_open);
+        assert_eq!(
+            rt.state.export_report_req.target,
+            ReportTarget::Page { page_id }
+        );
+        click(&mut rt, "export-modal-close");
+        assert!(!rt.state.export_modal_open);
+
+        // 3. Switch to Outgoing Links tab -> verify exp-page-outlinks-xlsx is mounted.
+        click(&mut rt, "detail-tab-outlinks");
+        assert!(rt.find("detail-full-outlinks-card").is_some());
+        assert!(rt.find("exp-page-outlinks-csv").is_some());
+        assert!(rt.find("exp-page-outlinks-xlsx").is_some());
+        assert!(rt.find("exp-page-outlinks-txt").is_some());
+
+        // Also check Incoming Links and History export bars mount cleanly.
+        click(&mut rt, "detail-tab-inlinks");
+        assert!(rt.find("exp-page-inlinks-xlsx").is_some());
+        click(&mut rt, "detail-tab-history");
+        assert!(rt.find("exp-page-history-xlsx").is_some());
     }
 }

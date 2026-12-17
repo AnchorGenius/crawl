@@ -1,12 +1,12 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use crawl_app_api::{
-    AppError, AppHandle, CrawlConfig, HttpSyncClient, PageQuery, SortColumn, StatusFilter,
-    SyncError,
+    AppError, AppHandle, CrawlConfig, ExportFormat, HttpSyncClient, PageQuery, ReportOptions,
+    ReportRequest, SortColumn, StatusFilter, SyncError,
 };
 
 #[derive(Parser)]
@@ -40,6 +40,45 @@ impl From<FilterArg> for StatusFilter {
             FilterArg::Server5xx => StatusFilter::ServerError5xx,
             FilterArg::Issues => StatusFilter::WithIssues,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ExportFormatArg {
+    Csv,
+    Xlsx,
+    Txt,
+    Json,
+    Html,
+    Pdf,
+}
+
+impl From<ExportFormatArg> for ExportFormat {
+    fn from(v: ExportFormatArg) -> Self {
+        match v {
+            ExportFormatArg::Csv => ExportFormat::Csv,
+            ExportFormatArg::Xlsx => ExportFormat::Xlsx,
+            ExportFormatArg::Txt => ExportFormat::Txt,
+            ExportFormatArg::Json => ExportFormat::Json,
+            ExportFormatArg::Html => ExportFormat::Html,
+            ExportFormatArg::Pdf => ExportFormat::Pdf,
+        }
+    }
+}
+
+fn infer_export_format(path: &Path) -> ExportFormat {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("html" | "htm") => ExportFormat::Html,
+        Some("pdf") => ExportFormat::Pdf,
+        Some("xlsx") => ExportFormat::Xlsx,
+        Some("txt" | "md") => ExportFormat::Txt,
+        Some("json") => ExportFormat::Json,
+        _ => ExportFormat::Csv,
     }
 }
 
@@ -77,12 +116,24 @@ enum CliCommand {
         #[arg(long, default_value_t = 40)]
         limit: usize,
     },
-    /// Export a crawl run to CSV.
+    /// Export a crawl run or shareable report (csv, xlsx, txt, json, html, pdf).
     Export {
         #[arg(long)]
         run: Option<i64>,
         #[arg(long)]
         out: PathBuf,
+        /// Export format (inferred from --out extension if omitted).
+        #[arg(long, value_enum)]
+        format: Option<ExportFormatArg>,
+        /// Optional template scope (e.g. "/software/*") for scoped reports.
+        #[arg(long)]
+        template: Option<String>,
+        /// Optional single page URL for a single-page audit report.
+        #[arg(long)]
+        page_url: Option<String>,
+        /// Omit the small AnchorGenius watermark footer in HTML/PDF reports.
+        #[arg(long)]
+        no_watermark: bool,
     },
     /// Compare two crawl runs locally.
     Diff {
@@ -229,10 +280,51 @@ fn main() -> Result<()> {
                 );
             }
         }
-        CliCommand::Export { run, out } => {
+        CliCommand::Export {
+            run,
+            out,
+            format,
+            template,
+            page_url,
+            no_watermark,
+        } => {
+            if template.is_some() && page_url.is_some() {
+                bail!("pass either --template or --page-url, not both");
+            }
             let run_id = resolve_run_id(&app, run)?;
-            let rows = app.export_csv(run_id, &out)?;
-            println!("Exported {rows} rows from run #{run_id} to {}.", out.display());
+            let resolved_format = format
+                .map(ExportFormat::from)
+                .unwrap_or_else(|| infer_export_format(&out));
+
+            if resolved_format == ExportFormat::Csv && template.is_none() && page_url.is_none() {
+                let rows = app.export_csv(run_id, &out)?;
+                println!(
+                    "Exported {rows} rows from run #{run_id} to {}.",
+                    out.display()
+                );
+            } else {
+                let req = if let Some(url) = page_url {
+                    let page_id = app
+                        .find_page_id_by_url(run_id, &url)?
+                        .with_context(|| format!("page URL '{url}' not found in run #{run_id}"))?;
+                    ReportRequest::page(page_id)
+                } else if let Some(tpl) = template {
+                    ReportRequest::template(tpl)
+                } else {
+                    ReportRequest::site()
+                };
+                let opts = ReportOptions {
+                    include_watermark: !no_watermark,
+                    ..ReportOptions::default()
+                };
+                let res = app.export_report(run_id, &req, resolved_format, &opts, &out)?;
+                println!(
+                    "Exported {} report ({} bytes) to {}.",
+                    res.format.label(),
+                    res.bytes_written,
+                    res.path.display()
+                );
+            }
         }
         CliCommand::Diff {
             base_run_id,
@@ -425,5 +517,94 @@ mod tests {
             CliCommand::Run { render_js, .. } => assert!(render_js),
             _ => panic!("expected run command"),
         }
+    }
+
+    #[test]
+    fn parses_export_subcommand_backward_compat_and_report_flags() {
+        let legacy =
+            Cli::try_parse_from(["ag-crawl", "export", "--out", "crawl.csv"]).expect("legacy csv");
+        match legacy.command {
+            CliCommand::Export {
+                run,
+                out,
+                format,
+                template,
+                page_url,
+                no_watermark,
+            } => {
+                assert_eq!(run, None);
+                assert_eq!(out, PathBuf::from("crawl.csv"));
+                assert_eq!(format, None);
+                assert_eq!(template, None);
+                assert_eq!(page_url, None);
+                assert!(!no_watermark);
+            }
+            _ => panic!("expected export command"),
+        }
+
+        let report = Cli::try_parse_from([
+            "ag-crawl",
+            "export",
+            "--run",
+            "3",
+            "--out",
+            "audit.html",
+            "--template",
+            "/software/*",
+            "--no-watermark",
+        ])
+        .expect("template html export");
+        match report.command {
+            CliCommand::Export {
+                run,
+                out,
+                format,
+                template,
+                page_url,
+                no_watermark,
+            } => {
+                assert_eq!(run, Some(3));
+                assert_eq!(out, PathBuf::from("audit.html"));
+                assert_eq!(format, None);
+                assert_eq!(template.as_deref(), Some("/software/*"));
+                assert_eq!(page_url, None);
+                assert!(no_watermark);
+            }
+            _ => panic!("expected export command"),
+        }
+
+        let page_pdf = Cli::try_parse_from([
+            "ag-crawl",
+            "export",
+            "--out",
+            "page-audit",
+            "--format",
+            "pdf",
+            "--page-url",
+            "https://example.test/",
+        ])
+        .expect("page pdf export");
+        match page_pdf.command {
+            CliCommand::Export {
+                format, page_url, ..
+            } => {
+                assert_eq!(format, Some(ExportFormatArg::Pdf));
+                assert_eq!(page_url.as_deref(), Some("https://example.test/"));
+            }
+            _ => panic!("expected export command"),
+        }
+    }
+
+    #[test]
+    fn infers_export_format_from_extension() {
+        assert_eq!(infer_export_format(Path::new("out.html")), ExportFormat::Html);
+        assert_eq!(infer_export_format(Path::new("out.HTM")), ExportFormat::Html);
+        assert_eq!(infer_export_format(Path::new("out.pdf")), ExportFormat::Pdf);
+        assert_eq!(infer_export_format(Path::new("out.xlsx")), ExportFormat::Xlsx);
+        assert_eq!(infer_export_format(Path::new("out.txt")), ExportFormat::Txt);
+        assert_eq!(infer_export_format(Path::new("out.md")), ExportFormat::Txt);
+        assert_eq!(infer_export_format(Path::new("out.json")), ExportFormat::Json);
+        assert_eq!(infer_export_format(Path::new("out.csv")), ExportFormat::Csv);
+        assert_eq!(infer_export_format(Path::new("out")), ExportFormat::Csv);
     }
 }

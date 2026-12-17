@@ -6,9 +6,11 @@ license.workspace = true
 
 [dependencies]
 crawl-engine = { path = "../crawl-engine" }
+crawl-export = { path = "../crawl-export" }
 crawl-store = { path = "../crawl-store" }
 crawl-sync = { path = "../crawl-sync" }
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 

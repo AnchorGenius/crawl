@@ -140,6 +140,17 @@ pub struct LinkCorridor {
     pub has_redirects: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorridorLinkSample {
+    pub source_page_id: i64,
+    pub source_url: String,
+    pub target_url: String,
+    pub target_page_id: Option<i64>,
+    pub anchor_text: String,
+    pub in_boilerplate_landmark: bool,
+    pub target_status: crate::LinkStatusInfo,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProofKind {
@@ -381,7 +392,12 @@ pub fn url_matches_template(url: &str, template_id: &str, flat_root_mode: bool) 
     if template_id == "Sitewide" {
         return true;
     }
-    let (raw, _, _) = classify_url_template(url);
+    let (resolved, _, _) = resolve_raw_template(url, flat_root_mode);
+    resolved == template_id
+}
+
+fn resolve_raw_template(url: &str, flat_root_mode: bool) -> (String, bool, String) {
+    let (raw, is_trap, weir) = classify_url_template(url);
     let resolved = if raw == "__ROOT_SINGLE__" {
         if flat_root_mode {
             "/:slug".to_owned()
@@ -391,7 +407,127 @@ pub fn url_matches_template(url: &str, template_id: &str, flat_root_mode: bool) 
     } else {
         raw
     };
-    resolved == template_id
+    (resolved, is_trap, weir)
+}
+
+fn page_depth_bucket(p: &ScanPage) -> usize {
+    if p.status_code >= 400 || p.is_unlinked {
+        5 // SHELF (broken 4xx/5xx or sitemap-only unlinked pages)
+    } else {
+        (p.depth as usize).min(4)
+    }
+}
+
+struct TemplateAssignment {
+    flat_root: bool,
+    page_template: Vec<String>,
+    final_groups: Vec<(String, bool, String, Vec<usize>)>,
+    other_label: Option<String>,
+    other_raw_templates: HashSet<String>,
+}
+
+impl TemplateAssignment {
+    fn page_matches_template(&self, page_idx: usize, url: &str, template_id: &str) -> bool {
+        if template_id == "Sitewide" {
+            return true;
+        }
+        if self
+            .page_template
+            .get(page_idx)
+            .is_some_and(|t| t == template_id)
+        {
+            return true;
+        }
+        url_matches_template(url, template_id, self.flat_root)
+    }
+
+    fn uncrawled_url_matches_template(&self, url: &str, template_id: &str) -> bool {
+        if template_id == "Sitewide" {
+            return true;
+        }
+        let (raw_tpl, _, _) = resolve_raw_template(url, self.flat_root);
+        if raw_tpl == template_id {
+            return true;
+        }
+        self.other_label.as_deref() == Some(template_id)
+            && self.other_raw_templates.contains(&raw_tpl)
+    }
+}
+
+fn assign_templates_for_urls<'a>(urls: impl Iterator<Item = &'a str>) -> TemplateAssignment {
+    let url_list: Vec<&'a str> = urls.collect();
+    let single_count = url_list
+        .iter()
+        .filter(|u| classify_url_template(u).0 == "__ROOT_SINGLE__")
+        .count();
+    let flat_root = single_count > 12;
+
+    // 1. Assign every page to its deterministic template group.
+    let mut raw_groups: HashMap<String, (bool, String, Vec<usize>)> = HashMap::new();
+    for (idx, url) in url_list.iter().enumerate() {
+        let (id, is_trap, weir) = resolve_raw_template(url, flat_root);
+        raw_groups
+            .entry(id)
+            .or_insert_with(|| (is_trap, weir, Vec::new()))
+            .2
+            .push(idx);
+    }
+
+    // Keep at most 7 primary template columns so the Sounding Canvas stays calm and scannable.
+    let mut ordered_keys: Vec<(String, usize, bool)> = raw_groups
+        .iter()
+        .map(|(k, (trap, _, idxs))| (k.clone(), idxs.len(), *trap))
+        .collect();
+    ordered_keys.sort_by(|a, b| {
+        let a_core = a.0 == "CORE (/)";
+        let b_core = b.0 == "CORE (/)";
+        b_core
+            .cmp(&a_core)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut page_template: Vec<String> = vec![String::new(); url_list.len()];
+    let mut final_groups: Vec<(String, bool, String, Vec<usize>)> = Vec::new();
+    let mut other_indices: Vec<usize> = Vec::new();
+    let mut other_raw_templates: HashSet<String> = HashSet::new();
+    let mut other_count = 0usize;
+
+    for (pos, (key, _, _)) in ordered_keys.into_iter().enumerate() {
+        let (is_trap, weir, idxs) = raw_groups.remove(&key).unwrap_or_default();
+        if pos < 6 || (is_trap && pos < 7) {
+            for &i in &idxs {
+                page_template[i] = key.clone();
+            }
+            final_groups.push((key, is_trap, weir, idxs));
+        } else {
+            other_count += 1;
+            other_raw_templates.insert(key);
+            other_indices.extend(idxs);
+        }
+    }
+
+    let mut other_label = None;
+    if !other_indices.is_empty() {
+        let label = if other_count == 1 {
+            "Other (1 path)".to_owned()
+        } else {
+            format!("Other ({other_count} paths)")
+        };
+        for &i in &other_indices {
+            page_template[i] = label.clone();
+        }
+        other_label = Some(label.clone());
+        final_groups.push((label, false, "/".to_owned(), other_indices));
+    }
+
+    TemplateAssignment {
+        flat_root,
+        page_template,
+        final_groups,
+        other_label,
+        other_raw_templates,
+    }
 }
 
 pub fn human_issue_label(code: &str) -> String {
@@ -635,74 +771,11 @@ pub fn build_sounding_report(
         _ => HashSet::new(),
     };
 
-    let single_count = pages
-        .iter()
-        .filter(|p| classify_url_template(&p.url).0 == "__ROOT_SINGLE__")
-        .count();
-    let flat_root = single_count > 12;
-
-    // 1. Assign every page to its deterministic template group.
-    let mut raw_groups: HashMap<String, (bool, String, Vec<usize>)> = HashMap::new();
-    for (idx, p) in pages.iter().enumerate() {
-        let (raw_id, is_trap, weir) = classify_url_template(&p.url);
-        let id = if raw_id == "__ROOT_SINGLE__" {
-            if flat_root {
-                "/:slug".to_owned()
-            } else {
-                "CORE (/)".to_owned()
-            }
-        } else {
-            raw_id
-        };
-        raw_groups
-            .entry(id)
-            .or_insert_with(|| (is_trap, weir, Vec::new()))
-            .2
-            .push(idx);
-    }
-
-    // Keep at most 7 primary template columns so the Sounding Canvas stays calm and scannable.
-    let mut ordered_keys: Vec<(String, usize, bool)> = raw_groups
-        .iter()
-        .map(|(k, (trap, _, idxs))| (k.clone(), idxs.len(), *trap))
-        .collect();
-    ordered_keys.sort_by(|a, b| {
-        let a_core = a.0 == "CORE (/)";
-        let b_core = b.0 == "CORE (/)";
-        b_core
-            .cmp(&a_core)
-            .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| a.0.cmp(&b.0))
-    });
-
-    let mut page_template: Vec<String> = vec![String::new(); pages.len()];
-    let mut final_groups: Vec<(String, bool, String, Vec<usize>)> = Vec::new();
-    let mut other_indices: Vec<usize> = Vec::new();
-    let mut other_count = 0usize;
-
-    for (pos, (key, _, _)) in ordered_keys.into_iter().enumerate() {
-        let (is_trap, weir, idxs) = raw_groups.remove(&key).unwrap_or_default();
-        if pos < 6 || (is_trap && pos < 7) {
-            for &i in &idxs {
-                page_template[i] = key.clone();
-            }
-            final_groups.push((key, is_trap, weir, idxs));
-        } else {
-            other_count += 1;
-            other_indices.extend(idxs);
-        }
-    }
-    if !other_indices.is_empty() {
-        let label = if other_count == 1 {
-            "Other (1 path)".to_owned()
-        } else {
-            format!("Other ({other_count} paths)")
-        };
-        for &i in &other_indices {
-            page_template[i] = label.clone();
-        }
-        final_groups.push((label, false, "/".to_owned(), other_indices));
-    }
+    let TemplateAssignment {
+        page_template,
+        final_groups,
+        ..
+    } = assign_templates_for_urls(pages.iter().map(|p| p.url.as_str()));
 
     let total_pages = pages.len();
     let total_gsc_clicks: u64 = pages
@@ -766,11 +839,7 @@ pub fn build_sounding_report(
 
             let is_err = p.status_code >= 400;
             let is_redir = p.redirect_hops > 0 || (300..400).contains(&p.status_code);
-            let bucket = if is_err || p.is_unlinked {
-                5 // SHELF (broken 4xx/5xx or sitemap-only unlinked pages)
-            } else {
-                (p.depth as usize).min(4)
-            };
+            let bucket = page_depth_bucket(p);
 
             let cell = &mut depth_cells[bucket];
             cell.total += 1;
@@ -1492,11 +1561,7 @@ pub fn build_sounding_report(
         };
         let parent = &pages[parent_idx];
         let from_b = (parent.depth as usize).min(4);
-        let to_b = if p.status_code >= 400 || p.is_unlinked {
-            5
-        } else {
-            (p.depth as usize).min(4)
-        };
+        let to_b = page_depth_bucket(p);
         if to_b <= from_b {
             continue;
         }
@@ -2089,4 +2154,310 @@ pub fn simulate_link_bridge(
         old_avg_depth: old_sum as f32 / count,
         new_avg_depth: new_sum as f32 / count,
     })
+}
+
+/// List pages belonging to an exact BFS click-depth bucket (`0..=3` = D0..D3, `4` = D4+,
+/// `5` = SHELF for unlinked or 4xx/5xx pages) and optional template ID.
+///
+/// Uses the exact same `apply_true_bfs_depths` and template assignment as `build_sounding_report`
+/// so bucket counts and membership match the Architecture chart 100% identically.
+pub fn list_pages_for_depth_bucket(
+    conn: &Connection,
+    run_id: i64,
+    depth_bucket: Option<usize>,
+    template_id: Option<&str>,
+    limit: usize,
+) -> Result<Vec<SamplePageSummary>, StoreError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut pages = load_scan_pages(conn, run_id)?;
+    if pages.is_empty() {
+        return Ok(Vec::new());
+    }
+    apply_true_bfs_depths(conn, run_id, &mut pages)?;
+
+    let assignment = assign_templates_for_urls(pages.iter().map(|p| p.url.as_str()));
+    let tpl_filter = template_id
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && *t != "Sitewide");
+
+    let mut matched: Vec<usize> = (0..pages.len())
+        .filter(|&idx| {
+            let p = &pages[idx];
+            if let Some(target_bucket) = depth_bucket
+                && page_depth_bucket(p) != target_bucket
+            {
+                return false;
+            }
+            if let Some(tpl) = tpl_filter
+                && !assignment.page_matches_template(idx, &p.url, tpl)
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
+
+    matched.sort_by(|&a, &b| {
+        pages[b]
+            .issues
+            .len()
+            .cmp(&pages[a].issues.len())
+            .then_with(|| pages[b].response_time_ms.cmp(&pages[a].response_time_ms))
+            .then_with(|| pages[a].url.cmp(&pages[b].url))
+    });
+    matched.truncate(limit);
+
+    Ok(matched
+        .into_iter()
+        .map(|idx| {
+            let p = &pages[idx];
+            SamplePageSummary {
+                page_id: p.id,
+                url: p.url.clone(),
+                status_code: p.status_code,
+                depth: p.depth,
+                title: p.title.clone(),
+                h1: p.h1.clone(),
+                canonical_url: p.canonical_url.clone(),
+                word_count: p.word_count,
+                response_time_ms: p.response_time_ms,
+                redirect_hops: p.redirect_hops,
+                issues_count: p.issues.len(),
+                gsc_clicks_28d: p.overlay.as_ref().and_then(|o| o.gsc_clicks_28d),
+                role_tag: assignment.page_template[idx].clone(),
+            }
+        })
+        .collect())
+}
+
+struct CorridorPageRow {
+    id: i64,
+    url: String,
+    final_url: String,
+    status_code: i64,
+    redirect_hops: i64,
+    redirect_chain_json: String,
+}
+
+/// List internal links flowing from `from_template` to `to_template` in `run_id`, resolving
+/// `target_page_id` and `target_status` from `pages` (and `link_probes` when uncrawled).
+///
+/// Prioritizes broken and redirected editorial links first, then editorial links before
+/// boilerplate landmark links, up to `limit` rows.
+pub fn list_corridor_links(
+    conn: &Connection,
+    run_id: i64,
+    from_template: &str,
+    to_template: &str,
+    limit: usize,
+) -> Result<Vec<CorridorLinkSample>, StoreError> {
+    let from_tpl = from_template.trim();
+    let to_tpl = to_template.trim();
+    if limit == 0 || from_tpl.is_empty() || to_tpl.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut page_stmt = conn.prepare(
+        "SELECT id, url, final_url, status_code, redirect_hops, redirect_chain_json
+         FROM pages
+         WHERE run_id = ?1
+         ORDER BY id ASC",
+    )?;
+    let pages = page_stmt
+        .query_map(params![run_id], |r| {
+            Ok(CorridorPageRow {
+                id: r.get(0)?,
+                url: r.get(1)?,
+                final_url: r.get(2)?,
+                status_code: r.get(3)?,
+                redirect_hops: r.get(4)?,
+                redirect_chain_json: r.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if pages.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let assignment = assign_templates_for_urls(pages.iter().map(|p| p.url.as_str()));
+
+    let mut page_id_to_idx: HashMap<i64, usize> = HashMap::with_capacity(pages.len());
+    let mut url_to_idx: HashMap<&str, usize> = HashMap::with_capacity(pages.len());
+    let mut norm_url_to_idx: HashMap<String, usize> = HashMap::with_capacity(pages.len());
+    let mut final_url_to_idx: HashMap<&str, usize> = HashMap::with_capacity(pages.len());
+    let mut norm_final_url_to_idx: HashMap<String, usize> = HashMap::with_capacity(pages.len());
+
+    for (idx, p) in pages.iter().enumerate() {
+        page_id_to_idx.insert(p.id, idx);
+        url_to_idx.entry(p.url.as_str()).or_insert(idx);
+        norm_url_to_idx
+            .entry(p.url.trim_end_matches('/').to_owned())
+            .or_insert(idx);
+        final_url_to_idx.entry(p.final_url.as_str()).or_insert(idx);
+        norm_final_url_to_idx
+            .entry(p.final_url.trim_end_matches('/').to_owned())
+            .or_insert(idx);
+    }
+
+    let mut probe_stmt = conn.prepare(
+        "SELECT url, status_code, initial_status_code, redirect_hops, final_url, error_message
+         FROM link_probes
+         WHERE run_id = ?1
+         ORDER BY id DESC",
+    )?;
+    let mut probe_by_url: HashMap<String, crate::LinkStatusInfo> = HashMap::new();
+    let mut probe_by_norm: HashMap<String, crate::LinkStatusInfo> = HashMap::new();
+    let probe_rows = probe_stmt.query_map(params![run_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, Option<i64>>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<String>>(5)?,
+        ))
+    })?;
+    for row in probe_rows {
+        let (url, code, init_code, hops, final_url, err_msg) = row?;
+        let trimmed = url.trim().to_owned();
+        let norm = trimmed.trim_end_matches('/').to_owned();
+        let info = crate::status_from_probe_row(
+            code,
+            init_code,
+            hops,
+            final_url,
+            err_msg,
+            crate::LinkStatusSource::HeadProbe,
+        );
+        probe_by_url.entry(trimmed).or_insert_with(|| info.clone());
+        probe_by_norm.entry(norm).or_insert(info);
+    }
+
+    let mut link_stmt = conn.prepare(
+        "SELECT source_page_id, source_url, target_url, anchor_text, in_boilerplate_landmark
+         FROM links
+         WHERE run_id = ?1 AND is_internal = 1",
+    )?;
+    let link_rows = link_stmt.query_map(params![run_id], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)? != 0,
+        ))
+    })?;
+
+    let mut samples = Vec::new();
+    for row in link_rows {
+        let (source_page_id, link_source_url, target_url, anchor_text, in_boilerplate_landmark) =
+            row?;
+
+        let source_url = if let Some(&src_idx) = page_id_to_idx.get(&source_page_id) {
+            if !assignment.page_matches_template(src_idx, &pages[src_idx].url, from_tpl) {
+                continue;
+            }
+            pages[src_idx].url.clone()
+        } else {
+            if !assignment.uncrawled_url_matches_template(&link_source_url, from_tpl) {
+                continue;
+            }
+            link_source_url
+        };
+
+        let trimmed_tgt = target_url.trim();
+        if trimmed_tgt.is_empty() {
+            continue;
+        }
+        let norm_tgt = trimmed_tgt.trim_end_matches('/');
+
+        let matched_target = url_to_idx
+            .get(trimmed_tgt)
+            .copied()
+            .map(|idx| (idx, true))
+            .or_else(|| norm_url_to_idx.get(norm_tgt).copied().map(|idx| (idx, true)))
+            .or_else(|| {
+                final_url_to_idx
+                    .get(trimmed_tgt)
+                    .copied()
+                    .map(|idx| (idx, false))
+            })
+            .or_else(|| {
+                norm_final_url_to_idx
+                    .get(norm_tgt)
+                    .copied()
+                    .map(|idx| (idx, false))
+            });
+
+        let (target_page_id, target_status) = if let Some((tgt_idx, matched_by_url)) =
+            matched_target
+        {
+            let tp = &pages[tgt_idx];
+            let target_matches = if matched_by_url {
+                assignment.page_matches_template(tgt_idx, &tp.url, to_tpl)
+            } else {
+                assignment.uncrawled_url_matches_template(trimmed_tgt, to_tpl)
+            };
+            if !target_matches {
+                continue;
+            }
+            let status = crate::status_from_page_row(
+                tp.status_code,
+                tp.redirect_hops,
+                &tp.redirect_chain_json,
+                &tp.url,
+                &tp.final_url,
+                matched_by_url,
+                crate::LinkStatusSource::CrawledRun,
+            );
+            (Some(tp.id), status)
+        } else {
+            if !assignment.uncrawled_url_matches_template(trimmed_tgt, to_tpl) {
+                continue;
+            }
+            let status = probe_by_url
+                .get(trimmed_tgt)
+                .or_else(|| probe_by_norm.get(norm_tgt))
+                .cloned()
+                .unwrap_or_default();
+            (None, status)
+        };
+
+        samples.push(CorridorLinkSample {
+            source_page_id,
+            source_url,
+            target_url,
+            target_page_id,
+            anchor_text,
+            in_boilerplate_landmark,
+            target_status,
+        });
+    }
+
+    samples.sort_by(|a, b| {
+        let rank = |s: &CorridorLinkSample| -> u8 {
+            if s.target_status.is_broken() {
+                if s.in_boilerplate_landmark { 1 } else { 0 }
+            } else if s.target_status.is_redirect() {
+                if s.in_boilerplate_landmark { 3 } else { 2 }
+            } else if !s.in_boilerplate_landmark {
+                if !s.target_status.is_known() { 4 } else { 5 }
+            } else if !s.target_status.is_known() {
+                6
+            } else {
+                7
+            }
+        };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.source_url.cmp(&b.source_url))
+            .then_with(|| a.target_url.cmp(&b.target_url))
+            .then_with(|| a.anchor_text.cmp(&b.anchor_text))
+            .then_with(|| a.source_page_id.cmp(&b.source_page_id))
+    });
+    samples.truncate(limit);
+    Ok(samples)
 }

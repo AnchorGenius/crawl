@@ -1,10 +1,12 @@
 use crawl_app_api::{
-    InkwakePalette, JsonLdBlock, PageInspectorData, PaneSlot, RichResultEligibility, SchemaEntity,
-    SchemaEntityStatus, SchemaFinding, SchemaParityCheck, SchemaPropStatus, SchemaProperty,
-    SchemaSeverity, SchemaSyntax, SchemaValueKind, StructuredDataAnalysis, short_host_label,
+    ChartExportKind, InkwakePalette, JsonLdBlock, PageInspectorData, PaneSlot,
+    RichResultEligibility, SchemaEntity, SchemaEntityStatus, SchemaFinding, SchemaParityCheck,
+    SchemaPropStatus, SchemaProperty, SchemaSeverity, SchemaSyntax, SchemaValueKind,
+    StructuredDataAnalysis, short_host_label,
 };
 use rune::{Color, Cursor, El, col, el, row, spacer, text};
 
+use crate::export_ui;
 use crate::theme::{
     TY_BODY, TY_EYEBROW, TY_HERO, TY_LABEL, TY_MONO, TY_MONO_SM, ViewportLayout, action_button,
     calm_heading, card_col, pane_scroll_key, rgba, vscroll_keyed, with_alpha,
@@ -66,7 +68,7 @@ pub fn detail_schema_view(
     stack = stack.child(findings_card(s, sd, p));
 
     // Row 4: Entity Graph & Property Inspector
-    stack = stack.child(entity_graph_card(s, sd, p, vp));
+    stack = stack.child(entity_graph_card(s, detail.row.id, sd, p, vp));
 
     // Row 5: Bottom 2-Column Technical Strip (Raw JSON-LD Blocks + Discovery & International)
     if !vp.is_compact() {
@@ -1397,6 +1399,7 @@ fn entity_matches_filter(ent: &SchemaEntity, filter: SchemaEntityFilter) -> bool
 /// Row 4: Interactive Collapsible Entity Graph & Property Inspector.
 fn entity_graph_card(
     s: &State,
+    page_id: i64,
     sd: &StructuredDataAnalysis,
     p: InkwakePalette,
     vp: ViewportLayout,
@@ -1587,7 +1590,13 @@ fn entity_graph_card(
             )
     };
 
-    let header = if vp.width >= 960.0 {
+    let export_bar = export_ui::chart_export_bar(
+        "exp-page-schema",
+        ChartExportKind::PageSchemaEntities { page_id },
+        p,
+    );
+
+    let header = if vp.width >= 1120.0 {
         row()
             .w_full()
             .center_y()
@@ -1597,15 +1606,23 @@ fn entity_graph_card(
                 format!("Entity Graph & Property Inspector ({total_n})"),
                 p,
             ))
-            .child(controls)
+            .child(row().gap(6.0).center_y().child(controls).child(export_bar))
     } else {
         col()
             .w_full()
             .gap(7.0)
-            .child(calm_heading(
-                format!("Entity Graph & Property Inspector ({total_n})"),
-                p,
-            ))
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(8.0)
+                    .child(calm_heading(
+                        format!("Entity Graph & Property Inspector ({total_n})"),
+                        p,
+                    ))
+                    .child(export_bar),
+            )
             .child(controls)
     };
 

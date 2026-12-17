@@ -2,15 +2,16 @@ use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crawl_app_api::{
-    CloudConnectionState, CrawlPreset, DEPTH_LABELS, InkwakePalette, IssueSeverity, OpenHint,
-    PageSection, PaneSlot, SamplePageSummary, TemplateColumn, TemplateContentBlueprint,
-    TemplateSchemaBlueprint, WorkspaceRoute, format_relative_unix_ms, format_unix_ms_short,
-    short_host_label, short_url_path,
+    ChartExportKind, CloudConnectionState, CrawlHub, CrawlPreset, DEPTH_LABELS, InkwakePalette,
+    IssueSeverity, OpenHint, PageSection, PaneSlot, ReportTarget, SamplePageSummary,
+    TemplateColumn, TemplateContentBlueprint, TemplateSchemaBlueprint, WorkspaceRoute,
+    format_relative_unix_ms, format_unix_ms_short, short_host_label, short_url_path,
 };
 use rune::shape::{LineCap, Shape, StrokeStyle};
 use rune::tok::{radius, type_};
 use rune::{Cursor, El, canvas_with, col, el, row, spacer, text, text_input};
 
+use crate::export_ui;
 use crate::panels;
 use crate::theme::{
     LayoutTier, TY_BRAND, TY_CARD_TITLE, TY_EYEBROW, TY_LABEL, TY_MONO, TY_MONO_SM, ViewportLayout,
@@ -19,6 +20,23 @@ use crate::theme::{
     template_palette_rgba8, vscroll_keyed, with_alpha,
 };
 use crate::{OpticalLens, OutlierTab, State};
+
+fn hub_drill_chip(key: &'static str, label: &'static str, p: InkwakePalette) -> El {
+    el().key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .h(22.0)
+        .px(7.5)
+        .center()
+        .radius(6.0)
+        .fill(rgba(p.sea_soft))
+        .border(1.0, with_alpha(p.sea, 0.45))
+        .hover_fill(with_alpha(p.sea, 0.22))
+        .child(text(label).font(TY_MONO_SM).color(rgba(p.sea)))
+}
 
 fn rounded_rect_svg(x: f32, y: f32, w: f32, h: f32, r: f32) -> String {
     let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
@@ -653,7 +671,7 @@ fn depth_architecture_card(
         ),
     };
 
-    let mut head = row()
+    let head = row()
         .key("sounding-canvas-head")
         .w_full()
         .center_y()
@@ -664,17 +682,35 @@ fn depth_architecture_card(
                 .gap(2.0)
                 .grow(1.0)
                 .shrink()
-                .child(section_heading(card_title, p))
+                .min_w(0.0)
+                .child(row().w_full().child(section_heading(card_title, p)))
                 .child(
                     text(card_sub)
                         .font(TY_MONO_SM)
                         .color(rgba(p.muted))
                         .truncate(),
                 ),
+        )
+        .child(
+            row()
+                .gap(5.0)
+                .center_y()
+                .child(export_ui::chart_export_bar(
+                    "exp-ov-depth",
+                    ChartExportKind::ClickDepth,
+                    p,
+                ))
+                .child(
+                    hub_drill_chip("card-open-hub-arch", "Explore ->", p).on_press(
+                        move |s: &mut State| {
+                            s.open_hub_in_pane(pane, CrawlHub::Architecture, None, OpenHint::Auto);
+                        },
+                    ),
+                ),
         );
 
-    if hydration_mode {
-        head = head.child(
+    let mode_ctrl: Option<El> = if hydration_mode {
+        Some(
             row()
                 .key("hydration-curtain-controls")
                 .gap(4.0)
@@ -700,10 +736,10 @@ fn depth_architecture_card(
                             s.hydration_wipe = (s.hydration_wipe + 0.12).clamp(0.15, 0.85);
                         }),
                 ),
-        );
+        )
     } else if flow_mode && report.templates.len() >= 2 {
         let active_sim = s.bridge_sim.is_some();
-        head = head.child(
+        Some(
             pill(
                 "what-if-bridge-btn",
                 if active_sim {
@@ -716,12 +752,17 @@ fn depth_architecture_card(
                 p.gold_soft,
                 p,
             )
+            .h(22.0)
             .on_press(|s: &mut State| s.toggle_what_if_bridge()),
-        );
-    }
+        )
+    } else {
+        None
+    };
 
     // Inline clickable Template Legend Strip (caps chips cleanly so legend never overflows narrow widths)
-    let max_legend = if vp.is_compact() || (vp.tier == LayoutTier::Medium && vp.width < 920.0) {
+    let max_legend = if mode_ctrl.is_some() {
+        2
+    } else if vp.is_compact() || (vp.tier == LayoutTier::Medium && vp.width < 920.0) {
         3
     } else if vp.tier == LayoutTier::Desktop {
         4
@@ -781,6 +822,9 @@ fn depth_architecture_card(
                 ),
         );
     }
+    if let Some(ctrl) = mode_ctrl {
+        legend = legend.child(spacer()).child(ctrl);
+    }
 
     let mut active_cols: Vec<usize> = (0..6)
         .filter(|&b| report.templates.iter().any(|t| t.depth_cells[b].total > 0))
@@ -791,7 +835,15 @@ fn depth_architecture_card(
     let total_site_pages = report.verdict.total_pages.max(1);
 
     let chart_body = if flow_mode {
-        sankey_flow_river_body(s, &active_cols, tpl_colors, gold_target.as_ref(), demand_mode, p)
+        sankey_flow_river_body(
+            s,
+            &active_cols,
+            tpl_colors,
+            gold_target.as_ref(),
+            demand_mode,
+            pane,
+            p,
+        )
     } else {
         stacked_depth_columns_body(
             s,
@@ -802,19 +854,21 @@ fn depth_architecture_card(
             demand_mode,
             hydration_mode,
             bridges_mode,
+            pane,
             p,
             vp,
         )
     };
 
+    let tight_v = vp.height < 720.0;
     let mut card = hero_card_col("sounding-canvas-pane", s.dark, p)
         .grow(1.32)
         .shrink()
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
-        .padding(vp.card_pad())
-        .gap(8.0)
+        .padding(if tight_v { 10.0 } else { vp.card_pad() })
+        .gap(if tight_v { 5.0 } else { 8.0 })
         .child(head)
         .child(legend);
 
@@ -862,6 +916,7 @@ fn stacked_depth_columns_body(
     demand_mode: bool,
     hydration_mode: bool,
     bridges_mode: bool,
+    pane: PaneSlot,
     p: InkwakePalette,
     vp: ViewportLayout,
 ) -> El {
@@ -1084,7 +1139,7 @@ fn stacked_depth_columns_body(
     })
     .w_full()
     .grow(1.0)
-    .min_h(56.0);
+    .min_h(34.0);
 
     // Top row of bold tabular counts cleanly centered above EVERY column
     let mut top_counts = row().w_full().px(12.0);
@@ -1109,13 +1164,29 @@ fn stacked_depth_columns_body(
         } else {
             format!("{share_pct:.0}%")
         };
+        let top_focus = DEPTH_LABELS[b].to_owned();
         top_counts = top_counts.child(
             col()
+                .key(format!("depth-top-{b}"))
+                .role("button")
+                .label(format!("Inspect {} in Architecture Hub", DEPTH_LABELS[b]))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
                 .center()
-                .gap(1.0)
+                .gap(0.0)
+                .radius(5.0)
+                .hover_fill(rgba(p.sunk))
+                .on_press(move |s: &mut State| {
+                    s.open_hub_in_pane(
+                        pane,
+                        CrawlHub::Architecture,
+                        Some(top_focus.clone()),
+                        OpenHint::Auto,
+                    );
+                })
                 .child(
                     text(primary)
                         .font(TY_CARD_TITLE)
@@ -1133,14 +1204,10 @@ fn stacked_depth_columns_body(
         );
     }
 
-    // Bottom interactive axis labels (click any depth column to open scoped URLs!)
+    // Bottom interactive axis labels (click any depth column to open Architecture Hub focused on that bucket!)
     let mut bottom_axis = row().w_full().px(12.0);
     for &(b, _, _, _) in &col_metrics {
-        let dom_tpl = report
-            .templates
-            .iter()
-            .max_by_key(|t| t.depth_cells[b].total)
-            .map(|t| t.id.clone());
+        let depth_focus = DEPTH_LABELS[b].to_owned();
         let is_shelf = b == 5;
         let has_err = is_shelf
             && report
@@ -1150,20 +1217,23 @@ fn stacked_depth_columns_body(
         bottom_axis = bottom_axis.child(
             el().key(format!("depth-lbl-{b}"))
                 .role("button")
-                .label(format!("Inspect {}", DEPTH_LABELS[b]))
+                .label(format!("Inspect {} in Architecture Hub", DEPTH_LABELS[b]))
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
-                .py(3.0)
+                .py(1.5)
                 .center()
                 .radius(5.0)
                 .hover_fill(rgba(p.sunk))
                 .on_press(move |s: &mut State| {
-                    if let Some(tid) = dom_tpl.clone() {
-                        s.open_scoped_ledger(Some(tid), None);
-                    }
+                    s.open_hub_in_pane(
+                        pane,
+                        CrawlHub::Architecture,
+                        Some(depth_focus.clone()),
+                        OpenHint::Auto,
+                    );
                 })
                 .child(
                     text(DEPTH_LABELS[b])
@@ -1191,12 +1261,14 @@ fn stacked_depth_columns_body(
 }
 
 /// Horizontal GPU Sankey Flow River rendered cleanly when `Flow` optical lens is selected.
+#[allow(clippy::too_many_arguments)]
 fn sankey_flow_river_body(
     s: &State,
     active_cols: &[usize],
     tpl_colors: &[crawl_app_api::Rgba8],
     gold_target: Option<&(String, usize)>,
     demand_mode: bool,
+    pane: PaneSlot,
     p: InkwakePalette,
 ) -> El {
     let report = &s.sounding;
@@ -1433,10 +1505,30 @@ fn sankey_flow_river_body(
 
     let mut axis = row().w_full().px(14.0).justify_between();
     for &b in active_cols {
+        let depth_focus = DEPTH_LABELS[b].to_owned();
         axis = axis.child(
-            text(DEPTH_LABELS[b])
-                .font(TY_EYEBROW)
-                .color(if b == 5 { rgba(p.ink2) } else { rgba(p.muted) }),
+            el().key(format!("depth-flow-lbl-{b}"))
+                .role("button")
+                .label(format!("Inspect {} in Architecture Hub", DEPTH_LABELS[b]))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(5.0)
+                .py(2.0)
+                .radius(4.0)
+                .hover_fill(rgba(p.sunk))
+                .on_press(move |s: &mut State| {
+                    s.open_hub_in_pane(
+                        pane,
+                        CrawlHub::Architecture,
+                        Some(depth_focus.clone()),
+                        OpenHint::Auto,
+                    );
+                })
+                .child(
+                    text(DEPTH_LABELS[b])
+                        .font(TY_EYEBROW)
+                        .color(if b == 5 { rgba(p.ink2) } else { rgba(p.muted) }),
+                ),
         );
     }
 
@@ -1564,8 +1656,8 @@ fn templates_breakdown_card(
                 .cursor(Cursor::Pointer)
                 .w_full()
                 .px(6.0)
-                .py(5.0)
-                .gap(3.5)
+                .py(3.5)
+                .gap(2.5)
                 .radius(6.0)
                 .hover_fill(rgba(p.sunk))
                 .on_press(move |s: &mut State| {
@@ -1590,23 +1682,70 @@ fn templates_breakdown_card(
         );
     }
 
+    let tpl_controls = row()
+        .gap(5.0)
+        .center_y()
+        .child(export_ui::chart_export_bar(
+            "exp-ov-templates",
+            ChartExportKind::Templates,
+            p,
+        ))
+        .child(
+            hub_drill_chip("card-open-hub-templates", "All ->", p).on_press(
+                move |s: &mut State| {
+                    s.open_hub_in_pane(pane, CrawlHub::Templates, None, OpenHint::Auto);
+                },
+            ),
+        );
+
+    let tpl_header = if vp.width >= 1100.0 || vp.is_compact() {
+        row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .justify_between()
+            .child(calm_heading("Templates & Sections", p))
+            .child(tpl_controls)
+    } else {
+        col()
+            .w_full()
+            .gap(5.0)
+            .child(calm_heading("Templates & Sections", p))
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .child(export_ui::chart_export_bar(
+                        "exp-ov-templates",
+                        ChartExportKind::Templates,
+                        p,
+                    ))
+                    .child(
+                        hub_drill_chip("card-open-hub-templates", "All ->", p).on_press(
+                            move |s: &mut State| {
+                                s.open_hub_in_pane(
+                                    pane,
+                                    CrawlHub::Templates,
+                                    None,
+                                    OpenHint::Auto,
+                                );
+                            },
+                        ),
+                    ),
+            )
+    };
+
+    let tight_v = vp.height < 720.0;
     card_col("telemetry-templates-card", s.dark, p)
         .grow(1.0)
         .shrink()
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
-        .padding(vp.card_pad())
-        .gap(10.0)
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .justify_between()
-                .child(calm_heading("Templates & Sections", p))
-                .child(text("Cutaway").font(TY_MONO_SM).color(rgba(p.muted))),
-        )
+        .padding(if tight_v { 10.0 } else { vp.card_pad() })
+        .gap(if tight_v { 6.0 } else { 8.0 })
+        .child(tpl_header)
         .child(vscroll_keyed(
             list.pr(4.0).grow(1.0).shrink().min_h(0.0),
             pane_scroll_key("templates-list-scroll", pane),
@@ -1637,15 +1776,50 @@ fn outliers_attention_card(
         .on_press(move |s: &mut State| s.outlier_tab = tab)
     };
 
-    let header = row()
+    let (outlier_kind, outlier_focus) = match s.outlier_tab {
+        OutlierTab::Slowest => (ChartExportKind::OutliersSlow, "slow"),
+        OutlierTab::DeepOrUnlinked => (ChartExportKind::OutliersDeep, "deep"),
+        OutlierTab::Problems => (ChartExportKind::OutliersIssues, "broken"),
+    };
+
+    let header = col()
         .w_full()
-        .center_y()
-        .justify_between()
         .gap(6.0)
-        .child(calm_heading("Attention & Outliers", p))
         .child(
             row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(6.0)
+                .child(calm_heading("Attention & Outliers", p))
+                .child(
+                    row()
+                        .gap(5.0)
+                        .center_y()
+                        .child(export_ui::chart_export_bar(
+                            "exp-ov-outliers",
+                            outlier_kind,
+                            p,
+                        ))
+                        .child(
+                            hub_drill_chip("card-open-hub-outliers", "Triage Hub ->", p).on_press(
+                                move |s: &mut State| {
+                                    s.open_hub_in_pane(
+                                        pane,
+                                        CrawlHub::Outliers,
+                                        Some(outlier_focus.to_owned()),
+                                        OpenHint::Auto,
+                                    );
+                                },
+                            ),
+                        ),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
                 .gap(4.0)
+                .center_y()
                 .child(tab_btn(
                     "outlier-tab-slow",
                     format!("Slow ({})", report.slowest_pages.len()),
@@ -1806,14 +1980,15 @@ fn outliers_attention_card(
         }
     }
 
+    let tight_v = vp.height < 720.0;
     card_col("outliers-attention-card", s.dark, p)
         .grow(1.32)
         .shrink()
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
-        .padding(vp.card_pad())
-        .gap(10.0)
+        .padding(if tight_v { 10.0 } else { vp.card_pad() })
+        .gap(if tight_v { 6.0 } else { 8.0 })
         .child(header)
         .child(vscroll_keyed(
             list.pr(4.0).grow(1.0).shrink().min_h(0.0),
@@ -1927,12 +2102,12 @@ fn speed_and_corridors_card(
         if idx > 0 {
             corridors_list = corridors_list.child(el().w_full().h(1.0).fill(divider));
         }
-        let tid = cor.to_template.clone();
+        let corridor_focus = format!("{} -> {}", cor.from_template, cor.to_template);
         corridors_list = corridors_list.child(
             row()
-                .key(format!("corridor-row-{idx}"))
+                .key(format!("ov-corridor-{idx}"))
                 .role("button")
-                .label(format!("Inspect {}", cor.to_template))
+                .label(format!("Inspect corridor {corridor_focus}"))
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .w_full()
@@ -1944,7 +2119,12 @@ fn speed_and_corridors_card(
                 .radius(5.0)
                 .hover_fill(rgba(p.sunk))
                 .on_press(move |s: &mut State| {
-                    s.open_template_in_pane(pane, tid.clone(), OpenHint::Auto);
+                    s.open_hub_in_pane(
+                        pane,
+                        CrawlHub::Signals,
+                        Some(corridor_focus.clone()),
+                        OpenHint::Auto,
+                    );
                 })
                 .child(
                     text(format!("{} -> {}", cor.from_template, cor.to_template))
@@ -1966,30 +2146,11 @@ fn speed_and_corridors_card(
         );
     }
 
-    card_col("telemetry-speed-card", s.dark, p)
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .h_full()
-        .min_h(0.0)
-        .padding(vp.card_pad())
-        .gap(4.0)
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .justify_between()
-                .child(calm_heading("TTFB & Link Signals", p))
-                .child(
-                    text(format!(
-                        "p50 {} · p95 {}ms",
-                        report.latency_histogram.p50_ms, report.latency_histogram.p95_ms
-                    ))
-                    .font(TY_MONO_SM)
-                    .color(rgba(p.sea)),
-                ),
-        )
+    let tight_v = vp.height < 720.0;
+    let speed_body = col()
+        .w_full()
+        .pr(4.0)
+        .gap(if tight_v { 3.0 } else { 4.0 })
         .child(bucket_counts_row)
         .child(hist_canvas)
         .child(
@@ -2025,7 +2186,7 @@ fn speed_and_corridors_card(
         .child(
             row()
                 .w_full()
-                .pt(3.0)
+                .pt(2.0)
                 .gap(6.0)
                 .center_y()
                 .justify_between()
@@ -2050,7 +2211,7 @@ fn speed_and_corridors_card(
         .child(
             row()
                 .w_full()
-                .pt(3.0)
+                .pt(2.0)
                 .gap(6.0)
                 .center_y()
                 .justify_between()
@@ -2068,8 +2229,63 @@ fn speed_and_corridors_card(
                         .color(rgba(p.muted)),
                 ),
         )
+        .child(corridors_list);
+
+    card_col("telemetry-speed-card", s.dark, p)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .padding(if tight_v { 10.0 } else { vp.card_pad() })
+        .gap(if tight_v { 5.0 } else { 6.0 })
+        .child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .justify_between()
+                        .child(calm_heading("TTFB & Link Signals", p))
+                        .child(
+                            text(format!(
+                                "p50 {} · p95 {}ms",
+                                report.latency_histogram.p50_ms, report.latency_histogram.p95_ms
+                            ))
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.sea)),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .justify_between()
+                        .child(export_ui::chart_export_bar(
+                            "exp-ov-signals",
+                            ChartExportKind::LatencyHistogram,
+                            p,
+                        ))
+                        .child(
+                            hub_drill_chip("card-open-hub-signals", "Signals Hub ->", p).on_press(
+                                move |s: &mut State| {
+                                    s.open_hub_in_pane(
+                                        pane,
+                                        CrawlHub::Signals,
+                                        None,
+                                        OpenHint::Auto,
+                                    );
+                                },
+                            ),
+                        ),
+                ),
+        )
         .child(vscroll_keyed(
-            corridors_list.pr(4.0).grow(1.0).shrink().min_h(26.0),
+            speed_body.grow(1.0).shrink().min_h(0.0),
             pane_scroll_key("corridors-list-scroll", pane),
             p,
         ))
@@ -2357,12 +2573,21 @@ pub fn template_cutaway_pane(
                 .on_press(move |s: &mut State| s.open_page_in_pane(pane, spid, OpenHint::InSplit)),
         );
     }
-    right_actions = right_actions.child(
-        action_button("cutaway-weir", "Exclude (Weir)", false, p)
-            .h(24.0)
-            .px(9.0)
-            .on_press(move |s: &mut State| s.drop_weir(weir_pat.clone())),
-    );
+    right_actions = right_actions
+        .child(export_ui::report_export_button(
+            "cutaway-export-report",
+            "Export Report",
+            Some(ReportTarget::Template {
+                template_id: tpl.id.clone(),
+            }),
+            p,
+        ))
+        .child(
+            action_button("cutaway-weir", "Exclude (Weir)", false, p)
+                .h(24.0)
+                .px(9.0)
+                .on_press(move |s: &mut State| s.drop_weir(weir_pat.clone())),
+        );
 
     let path_bar = panels::structural_path_bar(s, route, None, pane, p, vp, right_actions);
 
@@ -2477,32 +2702,33 @@ fn template_content_blueprint_card(
         with_alpha(p.muted, 0.72)
     };
 
-    let header = if vp.is_compact() {
-        col()
-            .w_full()
-            .gap(3.0)
-            .child(calm_heading("Template Content Blueprint", p))
-            .child(
-                text(summary_txt)
-                    .font(TY_MONO_SM)
-                    .color(summary_fg)
-                    .w_full()
-                    .wrap(),
-            )
-    } else {
-        row()
-            .w_full()
-            .center_y()
-            .justify_between()
-            .gap(8.0)
-            .child(calm_heading("Template Content Blueprint", p))
-            .child(
-                text(summary_txt)
-                    .font(TY_MONO_SM)
-                    .color(summary_fg)
-                    .truncate(),
-            )
-    };
+    let export_bar = export_ui::chart_export_bar(
+        "exp-tpl-content",
+        ChartExportKind::TemplateContentBlueprint {
+            template_id: bp.template_id.clone(),
+        },
+        p,
+    );
+
+    let header = col()
+        .w_full()
+        .gap(3.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(8.0)
+                .child(calm_heading("Template Content Blueprint", p))
+                .child(export_bar),
+        )
+        .child(
+            text(summary_txt)
+                .font(TY_MONO_SM)
+                .color(summary_fg)
+                .w_full()
+                .wrap(),
+        );
 
     let mut card = card_col("cutaway-content-blueprint", s.dark, p)
         .w_full()
@@ -2704,11 +2930,19 @@ fn template_schema_blueprint_card(
                 ),
         );
     }
-    right_badges = right_badges.child(
-        text(format!("{}/100 avg", sbp.avg_health_score))
-            .font(TY_MONO_SM)
-            .color(health_fg),
-    );
+    right_badges = right_badges
+        .child(
+            text(format!("{}/100 avg", sbp.avg_health_score))
+                .font(TY_MONO_SM)
+                .color(health_fg),
+        )
+        .child(export_ui::chart_export_bar(
+            "exp-tpl-schema",
+            ChartExportKind::TemplateSchemaBlueprint {
+                template_id: sbp.template_id.clone(),
+            },
+            p,
+        ));
 
     let header = if vp.is_compact() {
         col()

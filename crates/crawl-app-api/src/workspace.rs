@@ -20,13 +20,62 @@ pub enum PageSection {
     History,
 }
 
+/// Top-level drill-down hub destinations anchored beneath `Overview`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrawlHub {
+    Architecture,
+    Templates,
+    Issues,
+    Outliers,
+    Signals,
+}
+
+impl CrawlHub {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Architecture => "Architecture & Depth",
+            Self::Templates => "Templates",
+            Self::Issues => "Issues & Causes",
+            Self::Outliers => "Outliers & Triage",
+            Self::Signals => "Performance & Links",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Architecture => "Architecture",
+            Self::Templates => "Templates",
+            Self::Issues => "Issues",
+            Self::Outliers => "Outliers",
+            Self::Signals => "Signals",
+        }
+    }
+
+    pub const fn all() -> [Self; 5] {
+        [
+            Self::Architecture,
+            Self::Templates,
+            Self::Issues,
+            Self::Outliers,
+            Self::Signals,
+        ]
+    }
+}
+
 /// Structural navigation destination inside AnchorGenius Crawl.
 ///
-/// Follows a fixed site hierarchy (`Overview -> Template -> Page`, `Overview -> [Template ->] Ledger`)
-/// while also supporting IDE-style `Alt+Left` / `Alt+Right` per-pane jump history.
+/// Follows a fixed site hierarchy (`Overview -> Hub`, `Overview -> Template -> Page`,
+/// `Overview -> [Template ->] Ledger`) while also supporting IDE-style `Alt+Left` / `Alt+Right`
+/// per-pane jump history.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkspaceRoute {
     Overview,
+    Hub {
+        hub: CrawlHub,
+        #[serde(default)]
+        focus: Option<String>,
+    },
     Template {
         template_id: String,
     },
@@ -56,10 +105,11 @@ pub struct StructuralCrumb {
 }
 
 impl WorkspaceRoute {
-    /// Stable deduplication key for tab reuse (independent of sub-section or `via_url`).
+    /// Stable deduplication key for tab reuse (independent of sub-section, focus, or `via_url`).
     pub fn identity_key(&self) -> String {
         match self {
             Self::Overview => "overview".to_owned(),
+            Self::Hub { hub, .. } => format!("hub:{hub:?}").to_ascii_lowercase(),
             Self::Template { template_id } => format!("tpl:{template_id}"),
             Self::Page { page_id, .. } => format!("page:{page_id}"),
             Self::Ledger {
@@ -73,10 +123,11 @@ impl WorkspaceRoute {
         }
     }
 
-    /// Structural hierarchy depth (`0 = Overview`, `1 = Template / Sitewide Ledger`, `2 = Page / Scoped Ledger`).
+    /// Structural hierarchy depth (`0 = Overview`, `1 = Hub / Template / Sitewide Ledger`, `2 = Page / Scoped Ledger`).
     pub const fn level(&self) -> u8 {
         match self {
             Self::Overview => 0,
+            Self::Hub { .. } => 1,
             Self::Template { .. } => 1,
             Self::Ledger { template_scope, .. } => {
                 if template_scope.is_some() {
@@ -91,13 +142,17 @@ impl WorkspaceRoute {
 
     /// True if this route is a container list/overview (used for Master-Detail split routing).
     pub const fn is_container(&self) -> bool {
-        matches!(self, Self::Overview | Self::Template { .. } | Self::Ledger { .. })
+        matches!(
+            self,
+            Self::Overview | Self::Hub { .. } | Self::Template { .. } | Self::Ledger { .. }
+        )
     }
 
     /// Structural parent one level up (`None` only for `Overview`).
     pub fn parent(&self) -> Option<Self> {
         match self {
             Self::Overview => None,
+            Self::Hub { .. } => Some(Self::Overview),
             Self::Template { .. } => Some(Self::Overview),
             Self::Page { template_id, .. } => Some(Self::Template {
                 template_id: template_id.clone(),
@@ -119,6 +174,18 @@ impl WorkspaceRoute {
                 target: Self::Overview,
                 is_current: true,
             }],
+            Self::Hub { hub, .. } => vec![
+                StructuralCrumb {
+                    label: "Site Summary".to_owned(),
+                    target: Self::Overview,
+                    is_current: false,
+                },
+                StructuralCrumb {
+                    label: hub.label().to_owned(),
+                    target: self.clone(),
+                    is_current: true,
+                },
+            ],
             Self::Template { template_id } => vec![
                 StructuralCrumb {
                     label: "Site Summary".to_owned(),
@@ -188,6 +255,7 @@ impl WorkspaceRoute {
     pub fn tab_title(&self) -> String {
         match self {
             Self::Overview => "Site Summary".to_owned(),
+            Self::Hub { hub, .. } => hub.label().to_owned(),
             Self::Template { template_id } => template_id.clone(),
             Self::Page {
                 run_id,
@@ -222,13 +290,20 @@ impl WorkspaceRoute {
         }
     }
 
+    pub const fn hub(&self) -> Option<CrawlHub> {
+        match self {
+            Self::Hub { hub, .. } => Some(*hub),
+            _ => None,
+        }
+    }
+
     pub fn template_id(&self) -> Option<&str> {
         match self {
             Self::Template { template_id } | Self::Page { template_id, .. } => {
                 Some(template_id.as_str())
             }
             Self::Ledger { template_scope, .. } => template_scope.as_deref(),
-            Self::Overview => None,
+            Self::Overview | Self::Hub { .. } => None,
         }
     }
 }
@@ -645,11 +720,14 @@ impl WorkspaceState {
         let key = target.identity_key();
         if let Some(existing) = self
             .tabs
-            .iter()
+            .iter_mut()
             .find(|t| t.route.identity_key() == key)
-            .map(|t| t.id)
         {
-            self.assign_pane_tab(pane, existing);
+            if let WorkspaceRoute::Hub { focus: Some(_), .. } = &target {
+                existing.route = target;
+            }
+            let id = existing.id;
+            self.assign_pane_tab(pane, id);
             self.focused_pane = pane;
             return;
         }
@@ -666,6 +744,18 @@ impl WorkspaceState {
             && let WorkspaceRoute::Page { section, .. } = &mut tab.route
         {
             *section = new_section;
+        }
+    }
+
+    /// Update or clear the active `focus` filter for a `Hub` displayed in `pane`.
+    pub fn set_hub_focus(&mut self, pane: PaneSlot, new_focus: Option<String>) {
+        let Some(tab_id) = self.pane_tab_id(pane) else {
+            return;
+        };
+        if let Some(tab) = self.tab_mut(tab_id)
+            && let WorkspaceRoute::Hub { focus, .. } = &mut tab.route
+        {
+            *focus = new_focus;
         }
     }
 
@@ -794,7 +884,14 @@ impl WorkspaceState {
                 .iter_mut()
                 .find(|t| t.route.identity_key() == key)
             {
-                existing.route = route;
+                match (&existing.route, &route) {
+                    (WorkspaceRoute::Hub { .. }, WorkspaceRoute::Hub { focus: None, .. }) => {
+                        // Keep the open hub's current focus when reopening the hub without a specific focus.
+                    }
+                    _ => {
+                        existing.route = route;
+                    }
+                }
                 return existing.id;
             }
         }
@@ -1125,5 +1222,154 @@ mod tests {
         assert_eq!(delta.ttfb_diff_ms, -258);
         assert_eq!(delta.word_diff, -260);
         assert_eq!(delta.depth_diff, 1);
+    }
+
+    #[test]
+    fn crawl_hub_routes_reuse_tabs_update_focus_walk_up_and_support_master_detail_split() {
+        assert_eq!(CrawlHub::all().len(), 5);
+        assert_eq!(CrawlHub::Architecture.label(), "Architecture & Depth");
+        assert_eq!(CrawlHub::Architecture.short_label(), "Architecture");
+        assert_eq!(CrawlHub::Templates.label(), "Templates");
+        assert_eq!(CrawlHub::Templates.short_label(), "Templates");
+        assert_eq!(CrawlHub::Issues.label(), "Issues & Causes");
+        assert_eq!(CrawlHub::Issues.short_label(), "Issues");
+        assert_eq!(CrawlHub::Outliers.label(), "Outliers & Triage");
+        assert_eq!(CrawlHub::Outliers.short_label(), "Outliers");
+        assert_eq!(CrawlHub::Signals.label(), "Performance & Links");
+        assert_eq!(CrawlHub::Signals.short_label(), "Signals");
+
+        let hub_d1 = WorkspaceRoute::Hub {
+            hub: CrawlHub::Architecture,
+            focus: Some("D1".to_owned()),
+        };
+        assert_eq!(hub_d1.identity_key(), "hub:architecture");
+        assert_eq!(hub_d1.level(), 1);
+        assert!(hub_d1.is_container());
+        assert_eq!(hub_d1.parent(), Some(WorkspaceRoute::Overview));
+        assert_eq!(hub_d1.tab_title(), "Architecture & Depth");
+        assert_eq!(hub_d1.hub(), Some(CrawlHub::Architecture));
+        assert_eq!(hub_d1.page_id(), None);
+        assert_eq!(hub_d1.template_id(), None);
+
+        let path = hub_d1.structural_path();
+        assert_eq!(path.len(), 2);
+        assert_eq!(path[0].label, "Site Summary");
+        assert_eq!(path[0].target, WorkspaceRoute::Overview);
+        assert!(!path[0].is_current);
+        assert_eq!(path[1].label, "Architecture & Depth");
+        assert!(path[1].is_current);
+
+        // Every hub produces a distinct lowercase identity key.
+        assert_eq!(
+            WorkspaceRoute::Hub {
+                hub: CrawlHub::Templates,
+                focus: None,
+            }
+            .identity_key(),
+            "hub:templates"
+        );
+        assert_eq!(
+            WorkspaceRoute::Hub {
+                hub: CrawlHub::Issues,
+                focus: None,
+            }
+            .identity_key(),
+            "hub:issues"
+        );
+        assert_eq!(
+            WorkspaceRoute::Hub {
+                hub: CrawlHub::Outliers,
+                focus: None,
+            }
+            .identity_key(),
+            "hub:outliers"
+        );
+        assert_eq!(
+            WorkspaceRoute::Hub {
+                hub: CrawlHub::Signals,
+                focus: None,
+            }
+            .identity_key(),
+            "hub:signals"
+        );
+
+        let mut ws = WorkspaceState::new();
+        let tab_arch = ws.open_from_pane(PaneSlot::Primary, hub_d1, OpenHint::Auto);
+        assert_eq!(ws.tabs.len(), 2);
+
+        // Reopening Architecture with focus="D2" reuses the existing tab and updates focus in-place.
+        let tab_arch_d2 = ws.open_from_pane(
+            PaneSlot::Primary,
+            WorkspaceRoute::Hub {
+                hub: CrawlHub::Architecture,
+                focus: Some("D2".to_owned()),
+            },
+            OpenHint::Auto,
+        );
+        assert_eq!(tab_arch_d2, tab_arch);
+        assert_eq!(ws.tabs.len(), 2);
+        assert_eq!(
+            ws.pane_route(PaneSlot::Primary),
+            Some(&WorkspaceRoute::Hub {
+                hub: CrawlHub::Architecture,
+                focus: Some("D2".to_owned()),
+            })
+        );
+
+        // Reopening Architecture without an explicit focus preserves the active "D2" focus.
+        let tab_arch_keep = ws.open_from_pane(
+            PaneSlot::Primary,
+            WorkspaceRoute::Hub {
+                hub: CrawlHub::Architecture,
+                focus: None,
+            },
+            OpenHint::Auto,
+        );
+        assert_eq!(tab_arch_keep, tab_arch);
+        assert_eq!(
+            ws.pane_route(PaneSlot::Primary),
+            Some(&WorkspaceRoute::Hub {
+                hub: CrawlHub::Architecture,
+                focus: Some("D2".to_owned()),
+            })
+        );
+
+        // Explicit focus clearing works in-place.
+        ws.set_hub_focus(PaneSlot::Primary, None);
+        assert_eq!(
+            ws.pane_route(PaneSlot::Primary),
+            Some(&WorkspaceRoute::Hub {
+                hub: CrawlHub::Architecture,
+                focus: None,
+            })
+        );
+
+        // Master-Detail split: Hub stays on the left (Primary) while clicked Pages update Secondary.
+        let page_a = sample_page(10, "/software/*", "/software/a");
+        let page_b = sample_page(11, "/software/*", "/software/b");
+        ws.open_from_pane(PaneSlot::Primary, page_a, OpenHint::InSplit);
+        assert!(ws.is_split());
+        assert_eq!(
+            ws.pane_route(PaneSlot::Primary).and_then(WorkspaceRoute::hub),
+            Some(CrawlHub::Architecture)
+        );
+        assert_eq!(
+            ws.pane_route(PaneSlot::Secondary).and_then(WorkspaceRoute::page_id),
+            Some(10)
+        );
+
+        ws.open_from_pane(PaneSlot::Primary, page_b, OpenHint::Auto);
+        assert_eq!(
+            ws.pane_route(PaneSlot::Primary).and_then(WorkspaceRoute::hub),
+            Some(CrawlHub::Architecture)
+        );
+        assert_eq!(
+            ws.pane_route(PaneSlot::Secondary).and_then(WorkspaceRoute::page_id),
+            Some(11)
+        );
+
+        // Going up from a Hub returns cleanly to Overview.
+        assert!(ws.go_up(PaneSlot::Primary));
+        assert_eq!(ws.pane_route(PaneSlot::Primary), Some(&WorkspaceRoute::Overview));
     }
 }

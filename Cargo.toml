@@ -4,6 +4,7 @@ members = [
     "crates/crawl-engine",
     "crates/crawl-store",
     "crates/crawl-sync",
+    "crates/crawl-export",
     "crates/crawl-app-api",
     "crates/crawl-cli",
 ]
