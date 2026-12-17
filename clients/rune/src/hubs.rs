@@ -12,7 +12,7 @@ use crate::theme::{
     link_status_badge, pane_scroll_key, pill, rgba, status_badge, template_palette_rgba8,
     vscroll_keyed, with_alpha,
 };
-use crate::mascot::{self, CaptainPose};
+use crate::mascot::{self, GeniusSlotId, GeniusState};
 use crate::{OutliersHubMode, State, TemplateSortCol, export_ui, panels};
 
 const HUB_TICKET_EXPAND_KEY: usize = 900_001;
@@ -864,8 +864,14 @@ fn render_architecture_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pan
             "No URLs match this depth filter.",
             "Choose another depth bucket or clear the active filter to inspect all crawled URLs.",
             false,
-            mascot::captain_if_enabled(s.show_mascot, CaptainPose::Sleep, s.dark, 44.0)
-                .map(|c| c.key("mascot-arch-urls-empty")),
+            mascot::slot_plate_if_enabled(
+                s.show_mascot,
+                GeniusSlotId::EmptyState,
+                GeniusState::Waiting,
+                s.dark,
+                46.0,
+            )
+            .map(|(_, plate)| plate.key("mascot-arch-urls-empty")),
             p,
         ));
     } else {
@@ -1632,8 +1638,14 @@ fn render_issues_hub(
             "Zero root causes match this severity filter.",
             "Switch to All severities or review the Site X-Ray contract on the right.",
             true,
-            mascot::captain_if_enabled(s.show_mascot, CaptainPose::Sleep, s.dark, 44.0)
-                .map(|c| c.key("mascot-hub-issues-empty")),
+            mascot::slot_plate_if_enabled(
+                s.show_mascot,
+                GeniusSlotId::EmptyState,
+                GeniusState::Clear,
+                s.dark,
+                46.0,
+            )
+            .map(|(_, plate)| plate.key("mascot-hub-issues-empty")),
             p,
         ));
     } else {
@@ -2654,8 +2666,14 @@ fn render_outliers_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: P
             title,
             detail,
             true,
-            mascot::captain_if_enabled(s.show_mascot, CaptainPose::Happy, s.dark, 48.0)
-                .map(|c| c.key("mascot-hub-outliers-empty")),
+            mascot::slot_plate_if_enabled(
+                s.show_mascot,
+                GeniusSlotId::EmptyState,
+                GeniusState::Clear,
+                s.dark,
+                48.0,
+            )
+            .map(|(_, plate)| plate.key("mascot-hub-outliers-empty")),
             p,
         ));
     } else {

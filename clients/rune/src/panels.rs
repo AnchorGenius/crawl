@@ -11,7 +11,7 @@ use rune::tok::{radius, type_};
 use rune::{Color, Cursor, El, GrowthSpec, TextEdit, col, el, row, spacer, text, text_input};
 
 use crate::export_ui;
-use crate::mascot;
+use crate::mascot::{self, GeniusSlotId};
 use crate::theme::{
     LayoutTier, SCROLLBAR_GUTTER, TY_BRAND, TY_CARD_TITLE, TY_EYEBROW, TY_HERO, TY_LABEL,
     TY_MONO_SM, ViewportLayout, action_button, brand_emblem_tile, calm_heading, card_col,
@@ -1335,6 +1335,50 @@ pub fn executive_scoreboard(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
         with_alpha(p.ink, 0.055)
     };
 
+    let watch_state = mascot::watch_status_state(
+        v.tone,
+        s.running,
+        s.sync_in_progress,
+        v.total_pages,
+    );
+    let watch_resolved = mascot::resolve_slot(GeniusSlotId::WatchStatus, watch_state);
+    let mut verdict_copy = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(3.0)
+        .child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(glint_dot(p))
+                .child(text("SITE HEALTH").font(TY_EYEBROW).color(rgba(p.ink2)))
+                .child(
+                    el().px(6.5)
+                        .py(1.5)
+                        .radius(5.0)
+                        .fill(badge_bg)
+                        .border(1.0, badge_fg)
+                        .child(text(badge_txt).font(TY_EYEBROW).color(badge_fg)),
+                ),
+        )
+        .child(
+            text(v.headline.clone())
+                .font(TY_LABEL)
+                .color(rgba(p.ink))
+                .w_full()
+                .wrap(),
+        );
+    if s.show_mascot {
+        verdict_copy = verdict_copy.child(
+            text(watch_resolved.hint)
+                .font(TY_MONO_SM)
+                .color(rgba(p.muted))
+                .w_full()
+                .truncate(),
+        );
+    }
+
     let mut verdict_zone = row()
         .key("kpi-health-card")
         .grow(if vp.is_side_by_side() { 1.85 } else { 1.0 })
@@ -1346,44 +1390,17 @@ pub fn executive_scoreboard(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
         .center_y()
         .shape_with(move |size, _| screentone_shape(size, tone_dot, 8.0, 1.0))
         .child(health_ring_gauge(v.health_score, v.tone, s.dark, p))
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(4.0)
-                .child(
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(glint_dot(p))
-                        .child(text("SITE HEALTH").font(TY_EYEBROW).color(rgba(p.ink2)))
-                        .child(
-                            el().px(6.5)
-                                .py(1.5)
-                                .radius(5.0)
-                                .fill(badge_bg)
-                                .border(1.0, badge_fg)
-                                .child(text(badge_txt).font(TY_EYEBROW).color(badge_fg)),
-                        ),
-                )
-                .child(
-                    text(v.headline.clone())
-                        .font(TY_LABEL)
-                        .color(rgba(p.ink))
-                        .w_full()
-                        .wrap(),
-                ),
-        );
+        .child(verdict_copy);
     if vp.width >= 520.0
-        && let Some(cap) = mascot::captain_if_enabled(
+        && let Some((_, plate)) = mascot::slot_plate_if_enabled(
             s.show_mascot,
-            mascot::verdict_pose(v.tone, s.running),
+            GeniusSlotId::WatchStatus,
+            watch_state,
             s.dark,
-            if vp.width >= 980.0 { 46.0 } else { 40.0 },
+            if vp.width >= 980.0 { 50.0 } else { 42.0 },
         )
     {
-        verdict_zone = verdict_zone.child(cap.key("mascot-verdict"));
+        verdict_zone = verdict_zone.child(plate.key("mascot-verdict"));
     }
 
     let mut http_bar = row().w_full().h(4.0).radius(2.0).fill(rgba(p.sunk));
@@ -3298,20 +3315,30 @@ pub fn connect_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
             )
     };
 
-    let modal_w = (vp.width - 32.0).clamp(320.0, 520.0);
-    let card = col()
-        .key("connect-modal-card")
-        .w(modal_w)
-        .padding(if vp.is_compact() { 14.0 } else { 20.0 })
-        .gap(12.0)
-        .radius(12.0)
-        .fill(rgba(p.panel))
-        .border(2.0, rgba(p.line))
-        .box_shadow(hard_shadow(4.0, 4.0, ink_shadow_color(s.dark, p)))
+    let connected = !matches!(s.app.cloud_state(), CloudConnectionState::OfflineOss);
+    let welcome_state = mascot::welcome_state(connected);
+    let welcome_resolved = mascot::resolve_slot(GeniusSlotId::Welcome, welcome_state);
+    let mut header_row = row().w_full().gap(12.0).center_y();
+    if !vp.is_compact()
+        && let Some((_, plate)) = mascot::slot_plate_if_enabled(
+            s.show_mascot,
+            GeniusSlotId::Welcome,
+            welcome_state,
+            s.dark,
+            66.0,
+        )
+    {
+        header_row = header_row.child(plate.key("mascot-connect-welcome"));
+    }
+    let mut header_copy = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(5.0)
         .child(
             row()
                 .w_full()
-                .gap(12.0)
+                .gap(8.0)
                 .center_y()
                 .justify_between()
                 .child(
@@ -3337,7 +3364,29 @@ pub fn connect_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                 .color(rgba(p.muted))
                 .w_full()
                 .wrap(),
-        )
+        );
+    if s.show_mascot {
+        header_copy = header_copy.child(
+            text(welcome_resolved.hint)
+                .font(TY_MONO_SM)
+                .color(rgba(p.sea))
+                .w_full()
+                .wrap(),
+        );
+    }
+    header_row = header_row.child(header_copy);
+
+    let modal_w = (vp.width - 32.0).clamp(320.0, 560.0);
+    let card = col()
+        .key("connect-modal-card")
+        .w(modal_w)
+        .padding(if vp.is_compact() { 14.0 } else { 20.0 })
+        .gap(12.0)
+        .radius(12.0)
+        .fill(rgba(p.panel))
+        .border(2.0, rgba(p.line))
+        .box_shadow(hard_shadow(4.0, 4.0, ink_shadow_color(s.dark, p)))
+        .child(header_row)
         .child(field(
             "cloud-url",
             "AnchorGenius API URL",
@@ -3832,12 +3881,12 @@ pub fn settings_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                         .min_w(0.0)
                         .gap(2.0)
                         .child(
-                            text("Captain A2 Mascot")
+                            text("Genius Watch Companion (W1)")
                                 .font(TY_LABEL)
                                 .color(rgba(p.ink)),
                         )
                         .child(
-                            text("Show calm Captain A2 illustrations on welcome, verdict, and empty states.")
+                            text("Show framed sea-glass W1 Genius plates and watch hints on welcome, summary, and empty states.")
                                 .font(TY_MONO_SM)
                                 .color(rgba(p.muted))
                                 .w_full()

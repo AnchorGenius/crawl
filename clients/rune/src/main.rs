@@ -3138,6 +3138,9 @@ fn spec() -> AppSpec<State> {
             ("connect-mcp", |s| {
                 *s = State::seeded_connect_modal(false, UnlockIntent::AskMcp)
             }),
+            ("connect-mcp-dark", |s| {
+                *s = State::seeded_connect_modal(true, UnlockIntent::AskMcp)
+            }),
             ("empty", |s| *s = State::empty()),
         ],
         poll: Some(poll),
@@ -5367,12 +5370,15 @@ mod tests {
     }
 
     #[test]
-    fn captain_a2_mascot_renders_for_light_dark_verdicts_and_respects_toggle() {
-        use crawl_app_api::VerdictTone;
-        use crate::mascot::{CaptainPose, pose_icon, verdict_pose};
+    fn genius_w1_system_renders_plates_slots_states_and_respects_toggle() {
+        use crawl_app_api::{Rgba8, VerdictTone};
+        use crate::mascot::{
+            GENIUS_SLOTS, GeniusPlateKind, GeniusPose, GeniusSlotId, GeniusState, plate_tokens,
+            pose_icon, resolve_slot, watch_status_state, welcome_state,
+        };
 
-        // 1. All 12 concrete-hex SVGs resolve valid positive viewBox dimensions.
-        for pose in CaptainPose::ALL {
+        // 1. All 12 W1 concrete-hex SVGs resolve valid positive viewBox dimensions & hat rules.
+        for pose in GeniusPose::ALL {
             let light_ic = pose_icon(pose, false);
             let dark_ic = pose_icon(pose, true);
             assert_ne!(light_ic.name, dark_ic.name);
@@ -5385,15 +5391,77 @@ mod tests {
             assert!(light_vb[2] > 0.0 && light_vb[3] > 0.0);
             assert!(dark_vb[2] > 0.0 && dark_vb[3] > 0.0);
         }
+        assert!(GeniusPose::Desk.has_hat());
+        assert!(GeniusPose::Calm.has_hat());
+        assert!(GeniusPose::Waist.has_hat());
+        assert!(GeniusPose::Alert.has_hat());
+        assert!(!GeniusPose::Happy.has_hat());
+        assert!(!GeniusPose::Sleep.has_hat());
 
-        // 2. Verdict pose mapping covers running + every VerdictTone.
-        assert_eq!(verdict_pose(VerdictTone::Healthy, true), CaptainPose::Calm);
-        assert_eq!(verdict_pose(VerdictTone::AtRisk, true), CaptainPose::Calm);
-        assert_eq!(verdict_pose(VerdictTone::Healthy, false), CaptainPose::Happy);
-        assert_eq!(verdict_pose(VerdictTone::Caution, false), CaptainPose::Alert);
-        assert_eq!(verdict_pose(VerdictTone::AtRisk, false), CaptainPose::Alert);
+        // 2. Exact four-ink plate tokens match manifest.json (#DDE9F2 light / #316284 moonlit dark).
+        let light_plate = plate_tokens(false);
+        let dark_plate = plate_tokens(true);
+        assert_eq!(light_plate.ground, Rgba8::rgb(0xDD, 0xE9, 0xF2));
+        assert_eq!(dark_plate.ground, Rgba8::rgb(0x31, 0x62, 0x84));
+        assert_eq!(light_plate.ink, Rgba8::rgb(0x0B, 0x1F, 0x3A));
+        assert_eq!(dark_plate.ink, Rgba8::rgb(0x04, 0x0D, 0x17));
 
-        // 3. Cold-start (with silhouettes + empty runs) mounts Waist / Sleep when enabled.
+        // 3. Declarative slot registry maps states -> poses + dry hints faithfully.
+        assert!(GENIUS_SLOTS.len() >= 4);
+        let w_watch = resolve_slot(GeniusSlotId::Welcome, welcome_state(false));
+        assert_eq!(w_watch.pose, GeniusPose::Waist);
+        assert_eq!(w_watch.plate, GeniusPlateKind::BookCover);
+        assert!(w_watch.hint.contains("start the watch"));
+        let w_clear = resolve_slot(GeniusSlotId::Welcome, welcome_state(true));
+        assert_eq!(w_clear.pose, GeniusPose::Happy);
+        assert_eq!(w_clear.hint, "Bridge ready.");
+
+        assert_eq!(
+            resolve_slot(
+                GeniusSlotId::WatchStatus,
+                watch_status_state(VerdictTone::Healthy, true, false, 20)
+            )
+            .pose,
+            GeniusPose::Calm
+        );
+        assert_eq!(
+            resolve_slot(
+                GeniusSlotId::WatchStatus,
+                watch_status_state(VerdictTone::Healthy, false, true, 20)
+            )
+            .pose,
+            GeniusPose::Calm
+        );
+        assert_eq!(
+            resolve_slot(
+                GeniusSlotId::WatchStatus,
+                watch_status_state(VerdictTone::AtRisk, false, false, 20)
+            )
+            .pose,
+            GeniusPose::Alert
+        );
+        assert_eq!(
+            resolve_slot(
+                GeniusSlotId::WatchStatus,
+                watch_status_state(VerdictTone::Healthy, false, false, 20)
+            )
+            .pose,
+            GeniusPose::Happy
+        );
+        assert_eq!(
+            resolve_slot(
+                GeniusSlotId::WatchStatus,
+                watch_status_state(VerdictTone::Healthy, false, false, 0)
+            )
+            .pose,
+            GeniusPose::Sleep
+        );
+        assert_eq!(
+            resolve_slot(GeniusSlotId::ExportDesk, GeniusState::Watching).pose,
+            GeniusPose::Desk
+        );
+
+        // 4. Cold-start, empty runs, and connect modal mount W1 framed plates cleanly.
         let mut cold_rt = Runtime::new(
             State::seeded_cold_start(false),
             view,
@@ -5405,7 +5473,7 @@ mod tests {
         );
         cold_rt.frame(0.0);
         assert!(cold_rt.state.show_mascot);
-        assert!(cold_rt.find("mascot-cold-start-waist").is_some());
+        assert!(cold_rt.find("mascot-cold-start-welcome").is_some());
 
         let mut empty_rt = Runtime::new(
             State::empty(),
@@ -5417,10 +5485,22 @@ mod tests {
             },
         );
         empty_rt.frame(0.0);
-        assert!(empty_rt.find("mascot-cold-start-waist").is_some());
+        assert!(empty_rt.find("mascot-cold-start-welcome").is_some());
         assert!(empty_rt.find("mascot-cold-start-sleep").is_some());
 
-        // 4. Seeded light and dark scenes mount verdict mascot, and Settings toggle hides/restores it.
+        let mut connect_rt = Runtime::new(
+            State::seeded_connect_modal(true, UnlockIntent::AskMcp),
+            view,
+            (1280.0, 820.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        connect_rt.frame(0.0);
+        assert!(connect_rt.find("mascot-connect-welcome").is_some());
+
+        // 5. Seeded light and dark scenes mount verdict plate, and Settings toggle hides/restores it.
         for dark in [false, true] {
             let mut rt = Runtime::new(
                 State::seeded_sounding(dark, false),
@@ -5434,7 +5514,7 @@ mod tests {
             rt.frame(0.0);
             assert!(rt.find("mascot-verdict").is_some());
 
-            // Open Settings modal and toggle Captain A2 Mascot off.
+            // Open Settings modal and toggle Genius Watch Companion off.
             let (sx, sy) = rt.find("open-settings-btn").expect("settings button");
             rt.pointer_down(sx, sy);
             rt.pointer_up(sx, sy);
@@ -5450,7 +5530,7 @@ mod tests {
             assert!(!rt.state.show_mascot);
             assert!(rt.find("mascot-verdict").is_none());
 
-            // Toggle back on and verify mascot returns cleanly.
+            // Toggle back on and verify plate returns cleanly.
             let (tx2, ty2) = rt
                 .find("settings-toggle-mascot")
                 .expect("mascot toggle button");

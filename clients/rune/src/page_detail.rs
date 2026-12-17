@@ -14,7 +14,7 @@ use rune::{Color, Cursor, El, canvas_with, col, el, row, spacer, text};
 
 use crate::content_view;
 use crate::export_ui;
-use crate::mascot::{self, CaptainPose};
+use crate::mascot::{self, GeniusSlotId, GeniusState};
 use crate::panels;
 use crate::schema_view;
 use crate::theme::{
@@ -1358,8 +1358,14 @@ fn detail_attention_card(
             .center_y()
             .radius(8.0)
             .fill(rgba(p.good_soft));
-        if let Some(cap) = mascot::captain_if_enabled(s.show_mascot, CaptainPose::Happy, s.dark, 42.0) {
-            clean_banner = clean_banner.child(cap.key("mascot-detail-all-clear"));
+        if let Some((_, plate)) = mascot::slot_plate_if_enabled(
+            s.show_mascot,
+            GeniusSlotId::EmptyState,
+            GeniusState::Clear,
+            s.dark,
+            44.0,
+        ) {
+            clean_banner = clean_banner.child(plate.key("mascot-detail-all-clear"));
         } else {
             clean_banner = clean_banner.child(el().size(7.0, 7.0).radius(4.0).fill(rgba(p.good)));
         }

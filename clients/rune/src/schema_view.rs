@@ -7,7 +7,7 @@ use crawl_app_api::{
 use rune::{Color, Cursor, El, col, el, row, spacer, text};
 
 use crate::export_ui;
-use crate::mascot::{self, CaptainPose};
+use crate::mascot::{self, GeniusSlotId, GeniusState};
 use crate::theme::{
     TY_BODY, TY_EYEBROW, TY_HERO, TY_LABEL, TY_MONO, TY_MONO_SM, ViewportLayout, action_button,
     calm_heading, card_col, pane_scroll_key, rgba, vscroll_keyed, with_alpha,
@@ -122,8 +122,14 @@ fn empty_schema_state(
     let url_verify = detail.row.url.clone();
 
     let mut empty_body = row().w_full().gap(14.0).center_y();
-    if let Some(cap) = mascot::captain_if_enabled(s.show_mascot, CaptainPose::Sleep, s.dark, 56.0) {
-        empty_body = empty_body.child(cap.key("mascot-schema-empty"));
+    if let Some((_, plate)) = mascot::slot_plate_if_enabled(
+        s.show_mascot,
+        GeniusSlotId::EmptyState,
+        GeniusState::Waiting,
+        s.dark,
+        56.0,
+    ) {
+        empty_body = empty_body.child(plate.key("mascot-schema-empty"));
     }
     empty_body = empty_body.child(
         text(subtitle)
@@ -1255,8 +1261,14 @@ fn findings_card(s: &State, sd: &StructuredDataAnalysis, p: InkwakePalette) -> E
             .radius(8.0)
             .fill(rgba(p.good_soft))
             .border(1.0, with_alpha(p.good, 0.45));
-        if let Some(cap) = mascot::captain_if_enabled(s.show_mascot, CaptainPose::Happy, s.dark, 38.0) {
-            clean_strip = clean_strip.child(cap.key("mascot-schema-clean"));
+        if let Some((_, plate)) = mascot::slot_plate_if_enabled(
+            s.show_mascot,
+            GeniusSlotId::EmptyState,
+            GeniusState::Clear,
+            s.dark,
+            40.0,
+        ) {
+            clean_strip = clean_strip.child(plate.key("mascot-schema-clean"));
         } else {
             clean_strip = clean_strip.child(el().size(7.0, 7.0).radius(4.0).fill(rgba(p.good)));
         }

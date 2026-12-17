@@ -12,7 +12,7 @@ use rune::tok::{radius, type_};
 use rune::{Cursor, El, canvas_with, col, el, row, spacer, text, text_input};
 
 use crate::export_ui;
-use crate::mascot::{self, CaptainPose};
+use crate::mascot::{self, GeniusSlotId, GeniusState};
 use crate::panels;
 use crate::theme::{
     LayoutTier, TY_BRAND, TY_CARD_TITLE, TY_EYEBROW, TY_LABEL, TY_MONO, TY_MONO_SM, ViewportLayout,
@@ -125,60 +125,77 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
     } else {
         with_alpha(p.ink, 0.065)
     };
-    let waist_size = if vp.width >= 980.0 { 108.0 } else { 84.0 };
+    let connected = !matches!(s.app.cloud_state(), crawl_app_api::CloudConnectionState::OfflineOss);
+    let welcome_state = mascot::welcome_state(connected);
+    let welcome_resolved = mascot::resolve_slot(GeniusSlotId::Welcome, welcome_state);
+    let cover_size = if vp.width >= 980.0 { 104.0 } else { 86.0 };
+    let mut intro_copy = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(8.0)
+                .child(
+                    row()
+                        .gap(10.0)
+                        .center_y()
+                        .child(brand_emblem_tile(p))
+                        .child(
+                            text("Start a New Crawl")
+                                .font(TY_BRAND)
+                                .color(rgba(p.ink)),
+                        ),
+                )
+                .child(
+                    el().px(9.0)
+                        .py(3.0)
+                        .radius(999.0)
+                        .fill(rgba(p.gold_soft))
+                        .border(1.5, rgba(p.line))
+                        .child(
+                            text("MIT Open Source · Local-First")
+                                .font(TY_EYEBROW)
+                                .color(rgba(p.ink)),
+                        ),
+                ),
+        )
+        .child(
+            text("Map any site into templates, true BFS click depth, speed outliers, and compressed root causes. Pick a recent crawl below or enter a URL to start fresh.")
+                .font(type_::BODY)
+                .color(rgba(p.ink2))
+                .w_full()
+                .wrap(),
+        );
+    if s.show_mascot {
+        intro_copy = intro_copy.child(
+            text(welcome_resolved.hint)
+                .font(TY_MONO_SM)
+                .color(rgba(p.sea))
+                .w_full()
+                .wrap(),
+        );
+    }
     let mut intro_header = row()
         .key("cold-start-intro-row")
         .w_full()
         .gap(16.0)
         .center_y()
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(10.0)
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .justify_between()
-                        .gap(8.0)
-                        .child(
-                            row()
-                                .gap(10.0)
-                                .center_y()
-                                .child(brand_emblem_tile(p))
-                                .child(
-                                    text("Start a New Crawl")
-                                        .font(TY_BRAND)
-                                        .color(rgba(p.ink)),
-                                ),
-                        )
-                        .child(
-                            el().px(9.0)
-                                .py(3.0)
-                                .radius(999.0)
-                                .fill(rgba(p.gold_soft))
-                                .border(1.5, rgba(p.line))
-                                .child(
-                                    text("MIT Open Source · Local-First")
-                                        .font(TY_EYEBROW)
-                                        .color(rgba(p.ink)),
-                                ),
-                        ),
-                )
-                .child(
-                    text("Map any site into templates, true BFS click depth, speed outliers, and compressed root causes. Pick a recent crawl below or enter a URL to start fresh.")
-                        .font(type_::BODY)
-                        .color(rgba(p.ink2))
-                        .w_full()
-                        .wrap(),
-                ),
-        );
+        .child(intro_copy);
     if vp.width >= 520.0
-        && let Some(cap) = mascot::captain_if_enabled(s.show_mascot, CaptainPose::Waist, s.dark, waist_size)
+        && let Some((_, plate)) = mascot::slot_plate_if_enabled(
+            s.show_mascot,
+            GeniusSlotId::Welcome,
+            welcome_state,
+            s.dark,
+            cover_size,
+        )
     {
-        intro_header = intro_header.child(cap.key("mascot-cold-start-waist"));
+        intro_header = intro_header.child(plate.key("mascot-cold-start-welcome"));
     }
 
     let launch_card = col()
@@ -484,8 +501,14 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
             .radius(10.0)
             .fill(rgba(p.panel))
             .border(1.0, with_alpha(p.line_soft, if s.dark { 0.34 } else { 0.45 }));
-        if let Some(cap) = mascot::captain_if_enabled(s.show_mascot, CaptainPose::Sleep, s.dark, 56.0) {
-            empty_row = empty_row.child(cap.key("mascot-cold-start-sleep"));
+        if let Some((_, plate)) = mascot::slot_plate_if_enabled(
+            s.show_mascot,
+            GeniusSlotId::EmptyState,
+            GeniusState::Waiting,
+            s.dark,
+            56.0,
+        ) {
+            empty_row = empty_row.child(plate.key("mascot-cold-start-sleep"));
         }
         empty_row = empty_row.child(
             col()
