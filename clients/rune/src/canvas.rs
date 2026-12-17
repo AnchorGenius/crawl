@@ -683,7 +683,28 @@ fn depth_architecture_card(
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
-                .child(row().w_full().child(section_heading(card_title, p)))
+                .child(
+                    row().w_full().child(
+                        el().key("card-title-hub-arch")
+                            .role("button")
+                            .label(format!("Open {card_title} Hub"))
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(4.0)
+                            .py(1.5)
+                            .radius(5.0)
+                            .hover_fill(rgba(p.sea_soft))
+                            .on_press(move |s: &mut State| {
+                                s.open_hub_in_pane(
+                                    pane,
+                                    CrawlHub::Architecture,
+                                    None,
+                                    OpenHint::Auto,
+                                );
+                            })
+                            .child(section_heading(card_title, p)),
+                    ),
+                )
                 .child(
                     text(card_sub)
                         .font(TY_MONO_SM)
@@ -1698,19 +1719,35 @@ fn templates_breakdown_card(
             ),
         );
 
+    let tpl_title_btn = || {
+        el().key("card-title-hub-templates")
+            .role("button")
+            .label("Open Templates Directory Hub")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(4.0)
+            .py(1.5)
+            .radius(5.0)
+            .hover_fill(rgba(p.sea_soft))
+            .on_press(move |s: &mut State| {
+                s.open_hub_in_pane(pane, CrawlHub::Templates, None, OpenHint::Auto);
+            })
+            .child(calm_heading("Templates & Sections", p))
+    };
+
     let tpl_header = if vp.width >= 1100.0 || vp.is_compact() {
         row()
             .w_full()
             .gap(6.0)
             .center_y()
             .justify_between()
-            .child(calm_heading("Templates & Sections", p))
+            .child(tpl_title_btn())
             .child(tpl_controls)
     } else {
         col()
             .w_full()
             .gap(5.0)
-            .child(calm_heading("Templates & Sections", p))
+            .child(row().w_full().child(tpl_title_btn()))
             .child(
                 row()
                     .w_full()
@@ -1791,7 +1828,26 @@ fn outliers_attention_card(
                 .center_y()
                 .justify_between()
                 .gap(6.0)
-                .child(calm_heading("Attention & Outliers", p))
+                .child(
+                    el().key("card-title-hub-outliers")
+                        .role("button")
+                        .label("Open Outliers & Triage Hub")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(4.0)
+                        .py(1.5)
+                        .radius(5.0)
+                        .hover_fill(rgba(p.sea_soft))
+                        .on_press(move |s: &mut State| {
+                            s.open_hub_in_pane(
+                                pane,
+                                CrawlHub::Outliers,
+                                Some(outlier_focus.to_owned()),
+                                OpenHint::Auto,
+                            );
+                        })
+                        .child(calm_heading("Attention & Outliers", p)),
+                )
                 .child(
                     row()
                         .gap(5.0)
@@ -2249,7 +2305,26 @@ fn speed_and_corridors_card(
                         .gap(6.0)
                         .center_y()
                         .justify_between()
-                        .child(calm_heading("TTFB & Link Signals", p))
+                        .child(
+                            el().key("card-title-hub-signals")
+                                .role("button")
+                                .label("Open Performance & Link Graph Hub")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(4.0)
+                                .py(1.5)
+                                .radius(5.0)
+                                .hover_fill(rgba(p.sea_soft))
+                                .on_press(move |s: &mut State| {
+                                    s.open_hub_in_pane(
+                                        pane,
+                                        CrawlHub::Signals,
+                                        None,
+                                        OpenHint::Auto,
+                                    );
+                                })
+                                .child(calm_heading("TTFB & Link Signals", p)),
+                        )
                         .child(
                             text(format!(
                                 "p50 {} · p95 {}ms",

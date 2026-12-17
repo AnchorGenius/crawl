@@ -1697,11 +1697,25 @@ pub fn verdict_proof_rail(s: &State, p: InkwakePalette, vp: ViewportLayout, pane
                 .gap(6.0)
                 .center_y()
                 .justify_between()
-                .child(if has_urgent {
-                    section_heading("Root Causes & X-Ray", p)
-                } else {
-                    calm_heading("Root Causes & X-Ray", p)
-                })
+                .child(
+                    el().key("card-title-hub-issues")
+                        .role("button")
+                        .label("Open Issues & Root Causes Hub")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(4.0)
+                        .py(1.5)
+                        .radius(5.0)
+                        .hover_fill(rgba(p.sea_soft))
+                        .on_press(move |s: &mut State| {
+                            s.open_hub_in_pane(pane, CrawlHub::Issues, None, OpenHint::Auto);
+                        })
+                        .child(if has_urgent {
+                            section_heading("Root Causes & X-Ray", p)
+                        } else {
+                            calm_heading("Root Causes & X-Ray", p)
+                        }),
+                )
                 .child(
                     el().px(7.0)
                         .py(2.0)
