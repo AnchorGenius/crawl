@@ -11,6 +11,7 @@ use rune::tok::{radius, type_};
 use rune::{Color, Cursor, El, GrowthSpec, TextEdit, col, el, row, spacer, text, text_input};
 
 use crate::export_ui;
+use crate::mascot;
 use crate::theme::{
     LayoutTier, SCROLLBAR_GUTTER, TY_BRAND, TY_CARD_TITLE, TY_EYEBROW, TY_HERO, TY_LABEL,
     TY_MONO_SM, ViewportLayout, action_button, brand_emblem_tile, calm_heading, card_col,
@@ -1334,7 +1335,7 @@ pub fn executive_scoreboard(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
         with_alpha(p.ink, 0.055)
     };
 
-    let verdict_zone = row()
+    let mut verdict_zone = row()
         .key("kpi-health-card")
         .grow(if vp.is_side_by_side() { 1.85 } else { 1.0 })
         .shrink()
@@ -1374,6 +1375,16 @@ pub fn executive_scoreboard(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
                         .wrap(),
                 ),
         );
+    if vp.width >= 520.0
+        && let Some(cap) = mascot::captain_if_enabled(
+            s.show_mascot,
+            mascot::verdict_pose(v.tone, s.running),
+            s.dark,
+            if vp.width >= 980.0 { 46.0 } else { 40.0 },
+        )
+    {
+        verdict_zone = verdict_zone.child(cap.key("mascot-verdict"));
+    }
 
     let mut http_bar = row().w_full().h(4.0).radius(2.0).fill(rgba(p.sunk));
     if v.status_2xx > 0 {
@@ -3803,6 +3814,51 @@ pub fn settings_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                                 s.workspace.open_behavior = OpenBehavior::InPlace;
                             }),
                         ),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .padding(10.0)
+                .radius(8.0)
+                .fill(rgba(p.sunk))
+                .center_y()
+                .justify_between()
+                .gap(10.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("Captain A2 Mascot")
+                                .font(TY_LABEL)
+                                .color(rgba(p.ink)),
+                        )
+                        .child(
+                            text("Show calm Captain A2 illustrations on welcome, verdict, and empty states.")
+                                .font(TY_MONO_SM)
+                                .color(rgba(p.muted))
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    pill(
+                        "settings-toggle-mascot",
+                        if s.show_mascot { "Shown" } else { "Hidden" },
+                        s.show_mascot,
+                        p.sea,
+                        p.sea_soft,
+                        p,
+                    )
+                    .h(26.0)
+                    .px(12.0)
+                    .press_on_return()
+                    .on_press(|s: &mut State| {
+                        s.show_mascot = !s.show_mascot;
+                    }),
                 ),
         )
         .child(

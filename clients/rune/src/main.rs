@@ -16,6 +16,7 @@ mod canvas;
 mod content_view;
 mod export_ui;
 mod hubs;
+mod mascot;
 mod page_detail;
 mod panels;
 mod schema_view;
@@ -166,6 +167,8 @@ pub struct State {
     pub app: AppHandle,
     events_rx: Receiver<AppEvent>,
     pub dark: bool,
+    pub show_mascot: bool,
+    pub mascot_gallery_preview: bool,
     pub chrome_available: bool,
     pub cold_start_mode: bool,
     pub url_input: TextEdit,
@@ -317,6 +320,8 @@ impl State {
             app,
             events_rx,
             dark: false,
+            show_mascot: true,
+            mascot_gallery_preview: false,
             chrome_available,
             cold_start_mode: true,
             url_input,
@@ -2749,6 +2754,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let p = InkwakePalette::for_mode(s.dark);
     let vp = ViewportLayout::from_size(cx.window_size());
 
+    if s.mascot_gallery_preview {
+        return el()
+            .key("root")
+            .w_full()
+            .h_full()
+            .fill(rgba(p.paper))
+            .child(mascot::mascot_gallery_view(s.dark, p));
+    }
+
     let is_cold = s.cold_start_mode || s.active_run_id.is_none();
     let split_active = !is_cold && s.workspace.is_split() && vp.width >= 1040.0;
     let active_pane = if s.workspace.is_split() {
@@ -3108,6 +3122,19 @@ fn spec() -> AppSpec<State> {
             ("config", |s| *s = State::seeded_config(false)),
             ("hydration", |s| *s = State::seeded_hydration(false)),
             ("cold-start", |s| *s = State::seeded_cold_start(false)),
+            ("cold-start-dark", |s| *s = State::seeded_cold_start(true)),
+            ("mascot-gallery", |s| {
+                let mut st = State::empty();
+                st.dark = false;
+                st.mascot_gallery_preview = true;
+                *s = st;
+            }),
+            ("mascot-gallery-dark", |s| {
+                let mut st = State::empty();
+                st.dark = true;
+                st.mascot_gallery_preview = true;
+                *s = st;
+            }),
             ("connect-mcp", |s| {
                 *s = State::seeded_connect_modal(false, UnlockIntent::AskMcp)
             }),
@@ -5337,5 +5364,101 @@ mod tests {
         assert!(rt.find("exp-page-inlinks-xlsx").is_some());
         click(&mut rt, "detail-tab-history");
         assert!(rt.find("exp-page-history-xlsx").is_some());
+    }
+
+    #[test]
+    fn captain_a2_mascot_renders_for_light_dark_verdicts_and_respects_toggle() {
+        use crawl_app_api::VerdictTone;
+        use crate::mascot::{CaptainPose, pose_icon, verdict_pose};
+
+        // 1. All 12 concrete-hex SVGs resolve valid positive viewBox dimensions.
+        for pose in CaptainPose::ALL {
+            let light_ic = pose_icon(pose, false);
+            let dark_ic = pose_icon(pose, true);
+            assert_ne!(light_ic.name, dark_ic.name);
+            let light_vb = light_ic
+                .view_box()
+                .unwrap_or_else(|| panic!("missing light viewBox for {pose:?}"));
+            let dark_vb = dark_ic
+                .view_box()
+                .unwrap_or_else(|| panic!("missing dark viewBox for {pose:?}"));
+            assert!(light_vb[2] > 0.0 && light_vb[3] > 0.0);
+            assert!(dark_vb[2] > 0.0 && dark_vb[3] > 0.0);
+        }
+
+        // 2. Verdict pose mapping covers running + every VerdictTone.
+        assert_eq!(verdict_pose(VerdictTone::Healthy, true), CaptainPose::Calm);
+        assert_eq!(verdict_pose(VerdictTone::AtRisk, true), CaptainPose::Calm);
+        assert_eq!(verdict_pose(VerdictTone::Healthy, false), CaptainPose::Happy);
+        assert_eq!(verdict_pose(VerdictTone::Caution, false), CaptainPose::Alert);
+        assert_eq!(verdict_pose(VerdictTone::AtRisk, false), CaptainPose::Alert);
+
+        // 3. Cold-start (with silhouettes + empty runs) mounts Waist / Sleep when enabled.
+        let mut cold_rt = Runtime::new(
+            State::seeded_cold_start(false),
+            view,
+            (1280.0, 820.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        cold_rt.frame(0.0);
+        assert!(cold_rt.state.show_mascot);
+        assert!(cold_rt.find("mascot-cold-start-waist").is_some());
+
+        let mut empty_rt = Runtime::new(
+            State::empty(),
+            view,
+            (1280.0, 820.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        empty_rt.frame(0.0);
+        assert!(empty_rt.find("mascot-cold-start-waist").is_some());
+        assert!(empty_rt.find("mascot-cold-start-sleep").is_some());
+
+        // 4. Seeded light and dark scenes mount verdict mascot, and Settings toggle hides/restores it.
+        for dark in [false, true] {
+            let mut rt = Runtime::new(
+                State::seeded_sounding(dark, false),
+                view,
+                (1320.0, 820.0),
+                Env {
+                    system_dark: dark,
+                    scale: 1.0,
+                },
+            );
+            rt.frame(0.0);
+            assert!(rt.find("mascot-verdict").is_some());
+
+            // Open Settings modal and toggle Captain A2 Mascot off.
+            let (sx, sy) = rt.find("open-settings-btn").expect("settings button");
+            rt.pointer_down(sx, sy);
+            rt.pointer_up(sx, sy);
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.settings_modal_open);
+
+            let (tx, ty) = rt
+                .find("settings-toggle-mascot")
+                .expect("mascot toggle button");
+            rt.pointer_down(tx, ty);
+            rt.pointer_up(tx, ty);
+            rt.frame(1.0 / 60.0);
+            assert!(!rt.state.show_mascot);
+            assert!(rt.find("mascot-verdict").is_none());
+
+            // Toggle back on and verify mascot returns cleanly.
+            let (tx2, ty2) = rt
+                .find("settings-toggle-mascot")
+                .expect("mascot toggle button");
+            rt.pointer_down(tx2, ty2);
+            rt.pointer_up(tx2, ty2);
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.show_mascot);
+            assert!(rt.find("mascot-verdict").is_some());
+        }
     }
 }

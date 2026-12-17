@@ -7,6 +7,7 @@ use crawl_app_api::{
 use rune::{Color, Cursor, El, col, el, row, spacer, text};
 
 use crate::export_ui;
+use crate::mascot::{self, CaptainPose};
 use crate::theme::{
     TY_BODY, TY_EYEBROW, TY_HERO, TY_LABEL, TY_MONO, TY_MONO_SM, ViewportLayout, action_button,
     calm_heading, card_col, pane_scroll_key, rgba, vscroll_keyed, with_alpha,
@@ -120,10 +121,24 @@ fn empty_schema_state(
     };
     let url_verify = detail.row.url.clone();
 
+    let mut empty_body = row().w_full().gap(14.0).center_y();
+    if let Some(cap) = mascot::captain_if_enabled(s.show_mascot, CaptainPose::Sleep, s.dark, 56.0) {
+        empty_body = empty_body.child(cap.key("mascot-schema-empty"));
+    }
+    empty_body = empty_body.child(
+        text(subtitle)
+            .font(TY_BODY)
+            .color(with_alpha(p.muted, 0.84))
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .wrap(),
+    );
+
     let card = card_col("detail-schema-empty", s.dark, p)
         .w_full()
         .padding(20.0)
-        .gap(10.0)
+        .gap(12.0)
         .child(
             row()
                 .w_full()
@@ -149,13 +164,7 @@ fn empty_schema_state(
                     }),
                 ),
         )
-        .child(
-            text(subtitle)
-                .font(TY_BODY)
-                .color(with_alpha(p.muted, 0.84))
-                .w_full()
-                .wrap(),
-        );
+        .child(empty_body);
 
     if vp.is_stacked() {
         card
@@ -1236,27 +1245,30 @@ fn findings_card(s: &State, sd: &StructuredDataAnalysis, p: InkwakePalette) -> E
 
     let mut list = col().w_full().gap(6.0);
     if sd.findings.is_empty() {
-        list = list.child(
-            row()
-                .key("schema-findings-clean")
-                .w_full()
-                .px(11.0)
-                .py(9.0)
-                .gap(8.0)
-                .center_y()
-                .radius(8.0)
-                .fill(rgba(p.good_soft))
-                .border(1.0, with_alpha(p.good, 0.45))
-                .child(el().size(7.0, 7.0).radius(4.0).fill(rgba(p.good)))
-                .child(
-                    text("Zero schema, rich result, or parity findings on this snapshot.")
-                        .font(TY_BODY)
-                        .color(rgba(p.good))
-                        .grow(1.0)
-                        .shrink()
-                        .wrap(),
-                ),
+        let mut clean_strip = row()
+            .key("schema-findings-clean")
+            .w_full()
+            .px(11.0)
+            .py(9.0)
+            .gap(10.0)
+            .center_y()
+            .radius(8.0)
+            .fill(rgba(p.good_soft))
+            .border(1.0, with_alpha(p.good, 0.45));
+        if let Some(cap) = mascot::captain_if_enabled(s.show_mascot, CaptainPose::Happy, s.dark, 38.0) {
+            clean_strip = clean_strip.child(cap.key("mascot-schema-clean"));
+        } else {
+            clean_strip = clean_strip.child(el().size(7.0, 7.0).radius(4.0).fill(rgba(p.good)));
+        }
+        clean_strip = clean_strip.child(
+            text("Zero schema, rich result, or parity findings on this snapshot.")
+                .font(TY_BODY)
+                .color(rgba(p.good))
+                .grow(1.0)
+                .shrink()
+                .wrap(),
         );
+        list = list.child(clean_strip);
     } else {
         let mut sorted: Vec<&SchemaFinding> = sd.findings.iter().collect();
         sorted.sort_by_key(|f| match f.severity {

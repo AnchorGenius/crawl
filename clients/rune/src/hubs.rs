@@ -12,6 +12,7 @@ use crate::theme::{
     link_status_badge, pane_scroll_key, pill, rgba, status_badge, template_palette_rgba8,
     vscroll_keyed, with_alpha,
 };
+use crate::mascot::{self, CaptainPose};
 use crate::{OutliersHubMode, State, TemplateSortCol, export_ui, panels};
 
 const HUB_TICKET_EXPAND_KEY: usize = 900_001;
@@ -858,11 +859,13 @@ fn render_architecture_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pan
 
     let mut url_rows = col().w_full().gap(2.0);
     if s.hub_arch_pages.is_empty() {
-        url_rows = url_rows.child(empty_state_card(
+        url_rows = url_rows.child(empty_state_card_with_mascot(
             "arch-urls-empty",
             "No URLs match this depth filter.",
             "Choose another depth bucket or clear the active filter to inspect all crawled URLs.",
             false,
+            mascot::captain_if_enabled(s.show_mascot, CaptainPose::Sleep, s.dark, 44.0)
+                .map(|c| c.key("mascot-arch-urls-empty")),
             p,
         ));
     } else {
@@ -1624,11 +1627,13 @@ fn render_issues_hub(
     // Left Column: Ranked Root Causes List
     let mut cause_list = col().w_full().gap(6.0);
     if filtered.is_empty() {
-        cause_list = cause_list.child(empty_state_card(
+        cause_list = cause_list.child(empty_state_card_with_mascot(
             "hub-issues-empty",
             "Zero root causes match this severity filter.",
             "Switch to All severities or review the Site X-Ray contract on the right.",
             true,
+            mascot::captain_if_enabled(s.show_mascot, CaptainPose::Sleep, s.dark, 44.0)
+                .map(|c| c.key("mascot-hub-issues-empty")),
             p,
         ));
     } else {
@@ -2644,11 +2649,13 @@ fn render_outliers_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: P
                 "All inspected images include descriptive alt attributes.",
             ),
         };
-        rows_col = rows_col.child(empty_state_card(
+        rows_col = rows_col.child(empty_state_card_with_mascot(
             "hub-outliers-empty",
             title,
             detail,
             true,
+            mascot::captain_if_enabled(s.show_mascot, CaptainPose::Happy, s.dark, 48.0)
+                .map(|c| c.key("mascot-hub-outliers-empty")),
             p,
         ));
     } else {
@@ -3752,19 +3759,27 @@ fn empty_state_card(
     good_tone: bool,
     p: InkwakePalette,
 ) -> El {
+    empty_state_card_with_mascot(key, title, detail, good_tone, None, p)
+}
+
+fn empty_state_card_with_mascot(
+    key: &'static str,
+    title: &str,
+    detail: &str,
+    good_tone: bool,
+    mascot_el: Option<El>,
+    p: InkwakePalette,
+) -> El {
     let (bg, border, title_c) = if good_tone {
         (rgba(p.good_soft), with_alpha(p.good, 0.50), rgba(p.good))
     } else {
         (rgba(p.sunk), with_alpha(p.line_soft, 0.55), rgba(p.ink))
     };
-    col()
-        .key(key)
-        .w_full()
-        .padding(16.0)
+    let copy = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
         .gap(4.0)
-        .radius(9.0)
-        .fill(bg)
-        .border(1.0, border)
         .child(text(title).font(TY_CARD_TITLE).color(title_c))
         .child(
             text(detail)
@@ -3772,5 +3787,18 @@ fn empty_state_card(
                 .color(rgba(p.ink2))
                 .w_full()
                 .wrap(),
-        )
+        );
+    let mut card = row()
+        .key(key)
+        .w_full()
+        .padding(16.0)
+        .gap(14.0)
+        .center_y()
+        .radius(9.0)
+        .fill(bg)
+        .border(1.0, border);
+    if let Some(cap) = mascot_el {
+        card = card.child(cap);
+    }
+    card.child(copy)
 }

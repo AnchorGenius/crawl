@@ -5,6 +5,7 @@ use crawl_app_api::{
 use rune::{Color, Cursor, El, col, el, row, spacer, text};
 
 use crate::State;
+use crate::mascot::{self, CaptainPose};
 use crate::theme::{
     TY_CARD_TITLE, TY_EYEBROW, TY_LABEL, TY_MONO_SM, ViewportLayout, action_button,
     brand_emblem_tile, hard_shadow, ink_shadow_color, is_dark_palette, pill, rgba, vscroll_keyed,
@@ -84,6 +85,19 @@ pub fn export_report_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
     let is_page = matches!(s.export_report_req.target, ReportTarget::Page { .. });
 
     // Header
+    let mut header_right = row().gap(8.0).center_y();
+    if !compact
+        && let Some(cap) = mascot::captain_if_enabled(s.show_mascot, CaptainPose::Peek, dark, 40.0)
+    {
+        header_right = header_right.child(cap.key("mascot-export-peek"));
+    }
+    header_right = header_right.child(
+        action_button("export-modal-close", "Close", false, p)
+            .h(26.0)
+            .px(10.0)
+            .on_press(|s: &mut State| s.export_modal_open = false),
+    );
+
     let header = row()
         .key("export-modal-header")
         .w_full()
@@ -118,12 +132,7 @@ pub fn export_report_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
                         ),
                 ),
         )
-        .child(
-            action_button("export-modal-close", "Close", false, p)
-                .h(26.0)
-                .px(10.0)
-                .on_press(|s: &mut State| s.export_modal_open = false),
-        );
+        .child(header_right);
 
     // Section 1: Report Scope
     let site_pill = scope_pill("export-scope-site", "Full Site", is_site, true, dark, p)

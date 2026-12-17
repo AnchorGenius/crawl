@@ -14,6 +14,7 @@ use rune::{Color, Cursor, El, canvas_with, col, el, row, spacer, text};
 
 use crate::content_view;
 use crate::export_ui;
+use crate::mascot::{self, CaptainPose};
 use crate::panels;
 use crate::schema_view;
 use crate::theme::{
@@ -1349,30 +1350,33 @@ fn detail_attention_card(
 
     let mut rows = col().w_full().gap(7.0);
     if digest.callouts.is_empty() {
-        rows = rows.child(
-            row()
-                .w_full()
-                .px(11.0)
-                .py(9.0)
-                .gap(9.0)
-                .center_y()
-                .radius(8.0)
-                .fill(rgba(p.good_soft))
-                .child(el().size(7.0, 7.0).radius(4.0).fill(rgba(p.good)))
-                .child(
-                    text(format!(
-                        "All technical checks passed ({}ms TTFB · {} words · {} inlinks).",
-                        detail.row.response_time_ms,
-                        detail.row.word_count,
-                        detail.inlinks.len()
-                    ))
-                    .font(TY_BODY)
-                    .color(rgba(p.good))
-                    .grow(1.0)
-                    .shrink()
-                    .wrap(),
-                ),
+        let mut clean_banner = row()
+            .w_full()
+            .px(11.0)
+            .py(9.0)
+            .gap(10.0)
+            .center_y()
+            .radius(8.0)
+            .fill(rgba(p.good_soft));
+        if let Some(cap) = mascot::captain_if_enabled(s.show_mascot, CaptainPose::Happy, s.dark, 42.0) {
+            clean_banner = clean_banner.child(cap.key("mascot-detail-all-clear"));
+        } else {
+            clean_banner = clean_banner.child(el().size(7.0, 7.0).radius(4.0).fill(rgba(p.good)));
+        }
+        clean_banner = clean_banner.child(
+            text(format!(
+                "All technical checks passed ({}ms TTFB · {} words · {} inlinks).",
+                detail.row.response_time_ms,
+                detail.row.word_count,
+                detail.inlinks.len()
+            ))
+            .font(TY_BODY)
+            .color(rgba(p.good))
+            .grow(1.0)
+            .shrink()
+            .wrap(),
         );
+        rows = rows.child(clean_banner);
     } else {
         for (idx, callout) in digest.callouts.iter().enumerate() {
             let (bg, accent, fg) = check_colors(callout.status, p);
