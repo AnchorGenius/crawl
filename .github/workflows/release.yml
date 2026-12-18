@@ -140,6 +140,12 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: cli-*
+          path: release-artifacts
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
           path: release-artifacts
           merge-multiple: true
       - name: Generate SHA256SUMS

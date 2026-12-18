@@ -1,8 +1,10 @@
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use tokio::process::Command;
@@ -97,18 +99,67 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
+}
+
+static RENDER_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct RenderTempDir {
+    path: PathBuf,
+}
+
+impl RenderTempDir {
+    fn create() -> std::io::Result<Self> {
+        let base = env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..32 {
+            let seq = RENDER_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = base.join(format!("ag-crawl-js-{pid}-{nanos}-{seq}"));
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self { path: dir }),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique temp directory for JS render",
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for RenderTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn os_flag_with_path(prefix: &str, path: &Path) -> OsString {
+    let mut flag = OsString::from(prefix);
+    flag.push(path.as_os_str());
+    flag
 }
 
 fn is_html_content_type(content_type: Option<&str>) -> bool {
@@ -163,41 +214,92 @@ impl JsBrowserRenderer {
         let render_timeout_ms = self.timeout_ms.max(MIN_RENDER_TIMEOUT_MS);
         let render_timeout = Duration::from_millis(render_timeout_ms);
 
+        let temp_dir = match RenderTempDir::create() {
+            Ok(dir) => dir,
+            Err(err) => {
+                tracing::warn!(
+                    url = %final_url,
+                    error = %err,
+                    "failed to create isolated Chrome profile dir; falling back to HTTP body"
+                );
+                return None;
+            }
+        };
+        let profile_dir = temp_dir.path().join("profile");
+        let stdout_path = temp_dir.path().join("dom.html");
+        let stderr_path = temp_dir.path().join("chrome.stderr");
+        let (stdout_file, stderr_file) = match (File::create(&stdout_path), File::create(&stderr_path)) {
+            (Ok(out), Ok(err)) => (out, err),
+            (Err(err), _) | (_, Err(err)) => {
+                tracing::warn!(
+                    url = %final_url,
+                    error = %err,
+                    "failed to open Chrome output capture files; falling back to HTTP body"
+                );
+                return None;
+            }
+        };
+
         let mut cmd = Command::new(&self.chrome_bin);
         cmd.arg("--headless=new")
             .arg("--disable-gpu")
             .arg("--no-sandbox")
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg("--disable-dev-shm-usage")
+            .arg("--disable-extensions")
+            .arg("--disable-background-networking")
+            .arg("--disable-sync")
+            .arg("--disable-crash-reporter")
+            .arg("--password-store=basic")
+            .arg("--use-mock-keychain")
+            .arg(os_flag_with_path("--user-data-dir=", &profile_dir))
             .arg("--dump-dom")
             .arg(format!("--virtual-time-budget={}", self.virtual_time_budget_ms))
             .arg(final_url.as_str())
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::from(stderr_file))
             .kill_on_drop(true);
 
-        match timeout(render_timeout, cmd.output()).await {
-            Ok(Ok(output)) => {
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                tracing::warn!(
+                    url = %final_url,
+                    binary = %self.chrome_bin.display(),
+                    error = %err,
+                    "failed to spawn headless Chrome; falling back to HTTP body"
+                );
+                return None;
+            }
+        };
+
+        match timeout(render_timeout, child.wait()).await {
+            Ok(Ok(status)) => {
+                if !status.success() {
+                    let stderr_bytes = fs::read(&stderr_path).unwrap_or_default();
+                    let stderr = String::from_utf8_lossy(&stderr_bytes);
                     tracing::warn!(
                         url = %final_url,
-                        status = ?output.status.code(),
+                        status = ?status.code(),
                         stderr = %stderr.trim(),
                         "headless Chrome exited with error; falling back to HTTP body"
                     );
                     return None;
                 }
-                if output.stdout.is_empty() || output.stdout.iter().all(u8::is_ascii_whitespace) {
+                let stdout = fs::read(&stdout_path).unwrap_or_default();
+                if stdout.is_empty() || stdout.iter().all(u8::is_ascii_whitespace) {
                     tracing::warn!(
                         url = %final_url,
                         "headless Chrome returned empty DOM; falling back to HTTP body"
                     );
                     return None;
                 }
-                let rendered = if output.stdout.len() > self.max_body_bytes {
-                    output.stdout[..self.max_body_bytes].to_vec()
+                let rendered = if stdout.len() > self.max_body_bytes {
+                    stdout[..self.max_body_bytes].to_vec()
                 } else {
-                    output.stdout
+                    stdout
                 };
                 Some(rendered)
             }
@@ -206,11 +308,13 @@ impl JsBrowserRenderer {
                     url = %final_url,
                     binary = %self.chrome_bin.display(),
                     error = %err,
-                    "failed to spawn headless Chrome; falling back to HTTP body"
+                    "failed waiting on headless Chrome; falling back to HTTP body"
                 );
                 None
             }
             Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
                 tracing::warn!(
                     url = %final_url,
                     timeout_ms = render_timeout_ms,
@@ -372,6 +476,7 @@ mod tests {
                         }
                     };
                     let _ = sock.write_all(response.as_bytes()).await;
+                    let _ = sock.shutdown().await;
                 });
             }
         });
@@ -459,6 +564,7 @@ mod tests {
 
         let mut js_cfg = CrawlConfig::new(&start);
         js_cfg.render_js = true;
+        js_cfg.timeout_ms = 25_000;
         js_cfg.requests_per_second = 20.0;
         js_cfg.concurrency = 2;
         js_cfg.max_pages = 10;
