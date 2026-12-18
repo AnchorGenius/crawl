@@ -2,10 +2,14 @@ use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crawl_app_api::{
-    ChartExportKind, CloudConnectionState, CrawlHub, CrawlPreset, DEPTH_LABELS, InkwakePalette,
-    IssueSeverity, OpenHint, PageSection, PaneSlot, ReportTarget, SamplePageSummary,
-    TemplateColumn, TemplateContentBlueprint, TemplateSchemaBlueprint, WorkspaceRoute,
-    format_relative_unix_ms, format_unix_ms_short, short_host_label, short_url_path,
+    CellValue, ChartExportKind, CloudConnectionState, CrawlHub, CrawlPreset, DEPTH_LABELS,
+    ExportSheet, InkwakePalette, IssueSeverity, OpenHint, PageSection, PaneSlot, ReportTarget,
+    SamplePageSummary, TemplateColumn, TemplateContentBlueprint, TemplateSchemaBlueprint,
+    WorkspaceRoute, apply_table_view, format_relative_unix_ms, format_unix_ms_short,
+    sheet_click_depth, sheet_latency_histogram, sheet_link_corridors,
+    sheet_template_content_blueprint, sheet_template_content_outliers,
+    sheet_template_schema_blueprint, sheet_template_schema_outliers, sheet_templates,
+    short_host_label, short_url_path,
 };
 use rune::shape::{LineCap, Shape, StrokeStyle};
 use rune::tok::{radius, type_};
@@ -14,6 +18,7 @@ use rune::{Cursor, El, canvas_with, col, el, row, spacer, text, text_input};
 use crate::export_ui;
 use crate::mascot::{self, GeniusSlotId, GeniusState};
 use crate::panels;
+use crate::table_ui;
 use crate::theme::{
     LayoutTier, TY_BRAND, TY_CARD_TITLE, TY_EYEBROW, TY_LABEL, TY_MONO, TY_MONO_SM, ViewportLayout,
     action_button, brand_emblem_tile, calm_heading, card_col, hard_shadow, hero_card_col,
@@ -750,64 +755,133 @@ fn depth_architecture_card(
         ),
     };
 
-    let head = row()
-        .key("sounding-canvas-head")
-        .w_full()
-        .center_y()
-        .justify_between()
-        .gap(8.0)
-        .child(
-            col()
-                .gap(2.0)
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .child(
-                    row().w_full().child(
-                        el().key("card-title-hub-arch")
-                            .role("button")
-                            .label(format!("Open {card_title} Hub"))
-                            .focusable(true)
-                            .cursor(Cursor::Pointer)
-                            .px(4.0)
-                            .py(1.5)
-                            .radius(5.0)
-                            .hover_fill(rgba(p.sea_soft))
-                            .on_press(move |s: &mut State| {
-                                s.open_hub_in_pane(
-                                    pane,
-                                    CrawlHub::Architecture,
-                                    None,
-                                    OpenHint::Auto,
-                                );
-                            })
-                            .child(section_heading(card_title, p)),
+    let depth_sheet = sheet_click_depth(&s.sounding);
+    let depth_spec = s.table_view_spec("site-depth");
+    let depth_filtered = apply_table_view(&depth_sheet, depth_spec);
+    let visible_tpl_indices: Vec<usize> = if depth_spec.has_user_controls() {
+        depth_filtered
+            .matching_row_indices
+            .iter()
+            .copied()
+            .filter(|&idx| idx < report.templates.len())
+            .collect()
+    } else {
+        (0..report.templates.len()).collect()
+    };
+
+    let title_btn = el()
+        .key("card-title-hub-arch")
+        .role("button")
+        .label(format!("Open {card_title} Hub"))
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .px(4.0)
+        .py(1.5)
+        .radius(5.0)
+        .hover_fill(rgba(p.sea_soft))
+        .on_press(move |s: &mut State| {
+            s.open_hub_in_pane(pane, CrawlHub::Architecture, None, OpenHint::Auto);
+        })
+        .child(section_heading(card_title, p));
+
+    let depth_controls = table_ui::table_controls_bar(
+        "exp-ov-depth",
+        "site-depth",
+        "Click Depth & Architecture",
+        depth_sheet.clone(),
+        ChartExportKind::ClickDepth,
+        Vec::new(),
+        s,
+        p,
+    );
+
+    let explore_chip = hub_drill_chip("card-open-hub-arch", "Explore ->", p).on_press(
+        move |s: &mut State| {
+            s.open_hub_in_pane(pane, CrawlHub::Architecture, None, OpenHint::Auto);
+        },
+    );
+
+    let head = if vp.width >= 1360.0 {
+        row()
+            .key("sounding-canvas-head")
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(8.0)
+            .child(
+                col()
+                    .gap(2.0)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .child(row().w_full().child(title_btn))
+                    .child(
+                        text(card_sub)
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.muted))
+                            .truncate(),
                     ),
-                )
-                .child(
-                    text(card_sub)
-                        .font(TY_MONO_SM)
-                        .color(rgba(p.muted))
-                        .truncate(),
-                ),
-        )
-        .child(
-            row()
-                .gap(5.0)
-                .center_y()
-                .child(export_ui::chart_export_bar(
-                    "exp-ov-depth",
-                    ChartExportKind::ClickDepth,
-                    p,
-                ))
-                .child(
-                    hub_drill_chip("card-open-hub-arch", "Explore ->", p).on_press(
-                        move |s: &mut State| {
-                            s.open_hub_in_pane(pane, CrawlHub::Architecture, None, OpenHint::Auto);
-                        },
-                    ),
-                ),
-        );
+            )
+            .child(
+                row()
+                    .gap(5.0)
+                    .center_y()
+                    .child(depth_controls)
+                    .child(explore_chip),
+            )
+    } else if vp.width >= 560.0 {
+        col()
+            .key("sounding-canvas-head")
+            .w_full()
+            .gap(4.0)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(6.0)
+                    .child(title_btn)
+                    .child(explore_chip),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(8.0)
+                    .child(
+                        text(card_sub)
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.muted))
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .truncate(),
+                    )
+                    .child(depth_controls),
+            )
+    } else {
+        col()
+            .key("sounding-canvas-head")
+            .w_full()
+            .gap(4.0)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(6.0)
+                    .child(title_btn)
+                    .child(explore_chip),
+            )
+            .child(
+                text(card_sub)
+                    .font(TY_MONO_SM)
+                    .color(rgba(p.muted))
+                    .truncate(),
+            )
+            .child(depth_controls)
+    };
 
     let mode_ctrl: Option<El> = if hydration_mode {
         Some(
@@ -874,7 +948,10 @@ fn depth_architecture_card(
         .w_full()
         .gap(5.0)
         .center_y();
-    for (i, tpl) in report.templates.iter().take(max_legend).enumerate() {
+    for &i in visible_tpl_indices.iter().take(max_legend) {
+        let Some(tpl) = report.templates.get(i) else {
+            continue;
+        };
         let tid = tpl.id.clone();
         let dot = tpl_colors[i % tpl_colors.len()];
         legend = legend.child(
@@ -909,14 +986,14 @@ fn depth_architecture_card(
                 ),
         );
     }
-    if report.templates.len() > max_legend {
+    if visible_tpl_indices.len() > max_legend {
         legend = legend.child(
             el().px(6.0)
                 .py(2.5)
                 .radius(6.0)
                 .fill(rgba(p.sunk))
                 .child(
-                    text(format!("+{}", report.templates.len() - max_legend))
+                    text(format!("+{}", visible_tpl_indices.len() - max_legend))
                         .font(TY_MONO_SM)
                         .color(rgba(p.muted)),
                 ),
@@ -927,16 +1004,35 @@ fn depth_architecture_card(
     }
 
     let mut active_cols: Vec<usize> = (0..6)
-        .filter(|&b| report.templates.iter().any(|t| t.depth_cells[b].total > 0))
+        .filter(|&b| {
+            visible_tpl_indices
+                .iter()
+                .filter_map(|&idx| report.templates.get(idx))
+                .any(|t| t.depth_cells[b].total > 0)
+        })
         .collect();
     if active_cols.is_empty() {
         active_cols.push(0);
     }
     let total_site_pages = report.verdict.total_pages.max(1);
 
-    let chart_body = if flow_mode {
+    let chart_body = if depth_spec.has_user_controls() && visible_tpl_indices.is_empty() {
+        el().key("depth-filtered-empty")
+            .w_full()
+            .grow(1.0)
+            .center()
+            .padding(14.0)
+            .radius(7.0)
+            .fill(rgba(p.sunk))
+            .child(
+                text("No templates match the active depth filters.")
+                    .font(TY_LABEL)
+                    .color(rgba(p.muted)),
+            )
+    } else if flow_mode {
         sankey_flow_river_body(
             s,
+            &visible_tpl_indices,
             &active_cols,
             tpl_colors,
             gold_target.as_ref(),
@@ -947,6 +1043,7 @@ fn depth_architecture_card(
     } else {
         stacked_depth_columns_body(
             s,
+            &visible_tpl_indices,
             &active_cols,
             total_site_pages,
             tpl_colors,
@@ -969,8 +1066,22 @@ fn depth_architecture_card(
         .min_h(0.0)
         .padding(if tight_v { 10.0 } else { vp.card_pad() })
         .gap(if tight_v { 5.0 } else { 8.0 })
-        .child(head)
-        .child(legend);
+        .child(head);
+
+    if let Some(strip) = table_ui::active_filters_strip(
+        "exp-ov-depth",
+        "site-depth",
+        "Click Depth & Architecture",
+        depth_sheet,
+        depth_filtered.total_rows,
+        depth_filtered.matching_rows,
+        s,
+        p,
+    ) {
+        card = card.child(strip);
+    }
+
+    card = card.child(legend);
 
     if let Some(sim) = &s.bridge_sim {
         card = card.child(
@@ -1009,6 +1120,7 @@ fn depth_architecture_card(
 #[allow(clippy::too_many_arguments)]
 fn stacked_depth_columns_body(
     s: &State,
+    visible_tpl_indices: &[usize],
     active_cols: &[usize],
     total_site_pages: usize,
     tpl_colors: &[crawl_app_api::Rgba8],
@@ -1025,10 +1137,14 @@ fn stacked_depth_columns_body(
     let col_metrics: Vec<(usize, f32, usize, u64)> = active_cols
         .iter()
         .map(|&b| {
-            let pages: usize = report.templates.iter().map(|t| t.depth_cells[b].total).sum();
-            let clicks: u64 = report
-                .templates
+            let pages: usize = visible_tpl_indices
                 .iter()
+                .filter_map(|&idx| report.templates.get(idx))
+                .map(|t| t.depth_cells[b].total)
+                .sum();
+            let clicks: u64 = visible_tpl_indices
+                .iter()
+                .filter_map(|&idx| report.templates.get(idx))
                 .map(|t| t.depth_cells[b].gsc_clicks)
                 .sum();
             let val = if demand_mode {
@@ -1059,7 +1175,10 @@ fn stacked_depth_columns_body(
 
     for &(b, col_v, _, _) in &col_metrics {
         let mut segs = Vec::new();
-        for (t_idx, tpl) in report.templates.iter().enumerate() {
+        for &t_idx in visible_tpl_indices {
+            let Some(tpl) = report.templates.get(t_idx) else {
+                continue;
+            };
             let cell = &tpl.depth_cells[b];
             if cell.total == 0 {
                 continue;
@@ -1253,7 +1372,11 @@ fn stacked_depth_columns_body(
         let secondary = if demand_mode {
             format!("{pages}p")
         } else if b == 5 {
-            let err_c: usize = report.templates.iter().map(|t| t.depth_cells[5].errors_4xx_5xx).sum();
+            let err_c: usize = visible_tpl_indices
+                .iter()
+                .filter_map(|&idx| report.templates.get(idx))
+                .map(|t| t.depth_cells[5].errors_4xx_5xx)
+                .sum();
             if err_c > 0 {
                 format!("{err_c} err")
             } else if vp.is_compact() || (vp.tier == LayoutTier::Medium && vp.width < 920.0) {
@@ -1290,11 +1413,18 @@ fn stacked_depth_columns_body(
                 .child(
                     text(primary)
                         .font(TY_CARD_TITLE)
-                        .color(if b == 5 && report.templates.iter().any(|t| t.depth_cells[5].errors_4xx_5xx > 0) {
-                            rgba(p.coral)
-                        } else {
-                            rgba(p.ink)
-                        }),
+                        .color(
+                            if b == 5
+                                && visible_tpl_indices
+                                    .iter()
+                                    .filter_map(|&idx| report.templates.get(idx))
+                                    .any(|t| t.depth_cells[5].errors_4xx_5xx > 0)
+                            {
+                                rgba(p.coral)
+                            } else {
+                                rgba(p.ink)
+                            },
+                        ),
                 )
                 .child(
                     text(secondary)
@@ -1310,9 +1440,9 @@ fn stacked_depth_columns_body(
         let depth_focus = DEPTH_LABELS[b].to_owned();
         let is_shelf = b == 5;
         let has_err = is_shelf
-            && report
-                .templates
+            && visible_tpl_indices
                 .iter()
+                .filter_map(|&idx| report.templates.get(idx))
                 .any(|t| t.depth_cells[5].errors_4xx_5xx > 0);
         bottom_axis = bottom_axis.child(
             el().key(format!("depth-lbl-{b}"))
@@ -1364,6 +1494,7 @@ fn stacked_depth_columns_body(
 #[allow(clippy::too_many_arguments)]
 fn sankey_flow_river_body(
     s: &State,
+    visible_tpl_indices: &[usize],
     active_cols: &[usize],
     tpl_colors: &[crawl_app_api::Rgba8],
     gold_target: Option<&(String, usize)>,
@@ -1391,7 +1522,10 @@ fn sankey_flow_river_body(
     let mut col_nodes: Vec<(usize, Vec<NodeSpec>)> = Vec::with_capacity(active_cols.len());
     for &b in active_cols {
         let mut nodes = Vec::new();
-        for (t_idx, tpl) in report.templates.iter().enumerate() {
+        for &t_idx in visible_tpl_indices {
+            let Some(tpl) = report.templates.get(t_idx) else {
+                continue;
+            };
             let cell = &tpl.depth_cells[b];
             if cell.total == 0 {
                 continue;
@@ -1642,6 +1776,45 @@ fn sankey_flow_river_body(
         .child(axis)
 }
 
+/// Build an 8-column `ExportSheet` from `SamplePageSummary` rows whose column indices `0..=7`
+/// match `sheet_outliers_pages` / `export_chart_filtered(OutliersSlow/Deep/Issues)` 1:1.
+fn sheet_site_outliers(title: &str, items: &[SamplePageSummary]) -> ExportSheet {
+    let rows = items
+        .iter()
+        .map(|sp| {
+            let title_cell = match sp.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                Some(t) => CellValue::Text(t.to_owned()),
+                None => CellValue::Empty,
+            };
+            vec![
+                CellValue::Int(i64::from(sp.status_code)),
+                CellValue::Text(sp.url.clone()),
+                CellValue::Int(i64::from(sp.depth)),
+                CellValue::Int(sp.response_time_ms as i64),
+                CellValue::Int(i64::from(sp.word_count)),
+                CellValue::Int(sp.issues_count as i64),
+                CellValue::Int(0),
+                title_cell,
+            ]
+        })
+        .collect();
+    ExportSheet {
+        name: title.to_owned(),
+        subtitle: Some(format!("{} outlier pages", items.len())),
+        columns: vec![
+            "Status".to_owned(),
+            "URL".to_owned(),
+            "Depth".to_owned(),
+            "TTFB (ms)".to_owned(),
+            "Words".to_owned(),
+            "Issues".to_owned(),
+            "Critical".to_owned(),
+            "Title".to_owned(),
+        ],
+        rows,
+    }
+}
+
 /// Top-Right Card: Templates & Sections Breakdown (spacious interactive sparkbars -> Template Cutaway).
 fn templates_breakdown_card(
     s: &State,
@@ -1652,6 +1825,9 @@ fn templates_breakdown_card(
     vp: ViewportLayout,
 ) -> El {
     let report = &s.sounding;
+    let tpl_sheet = sheet_templates(&s.sounding);
+    let tpl_spec = s.table_view_spec("site-templates");
+    let tpl_filtered = apply_table_view(&tpl_sheet, tpl_spec);
     let max_metric = report
         .templates
         .iter()
@@ -1666,194 +1842,220 @@ fn templates_breakdown_card(
 
     let mut list = col().w_full().gap(2.0);
     let divider = with_alpha(p.line_soft, 0.42);
-    for (t_idx, tpl) in report.templates.iter().take(6).enumerate() {
-        if t_idx > 0 {
-            list = list.child(el().w_full().h(1.0).fill(divider));
-        }
-        let tid = tpl.id.clone();
-        let weir_pat = tpl.weir_pattern.clone();
-        let is_dammed = s
-            .crawl_config
-            .exclude_patterns
-            .iter()
-            .any(|ep| ep.eq_ignore_ascii_case(&weir_pat));
-        let bar_rgb = tpl_colors[t_idx % tpl_colors.len()];
-        let fill_frac = if demand_mode {
-            (tpl.gsc_clicks_28d as f32 / max_metric).clamp(0.03, 1.0)
-        } else {
-            (tpl.total_pages as f32 / max_metric).clamp(0.03, 1.0)
-        };
-        let empty_frac = (1.0 - fill_frac).max(0.0);
-
-        let right_primary = if demand_mode {
-            format!("{} clk", tpl.gsc_clicks_28d)
-        } else {
-            format!("{} ({:.0}%)", tpl.total_pages, tpl.share_of_site * 100.0)
-        };
-        let sub_meta = format!(
-            "avg D{:.1} · {}ms · {}w{}",
-            tpl.avg_depth,
-            tpl.avg_response_ms,
-            tpl.avg_word_count,
-            if tpl.unlinked_pages > 0 {
-                format!(" · {} unlinked", tpl.unlinked_pages)
-            } else {
-                String::new()
-            }
-        );
-
-        let mut top_line = row()
-            .w_full()
-            .center_y()
-            .justify_between()
-            .gap(6.0)
-            .child(
-                row()
-                    .gap(7.0)
-                    .center_y()
-                    .grow(1.0)
-                    .shrink()
-                    .child(el().size(8.0, 8.0).radius(4.0).fill(rgba(bar_rgb)))
-                    .child(
-                        text(tpl.label.clone())
-                            .font(TY_MONO)
-                            .color(rgba(p.ink))
-                            .grow(1.0)
-                            .shrink()
-                            .truncate(),
-                    ),
-            )
-            .child(
-                text(right_primary)
-                    .font(TY_MONO)
-                    .color(if demand_mode { rgba(p.sea) } else { rgba(p.ink) }),
-            );
-
-        if tpl.is_param_trap && !is_dammed {
-            top_line = top_line.child(
-                el().key(format!("weir-btn-{t_idx}"))
-                    .role("button")
-                    .label("Drop Weir")
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .px(6.0)
-                    .py(1.0)
-                    .radius(4.0)
-                    .fill(rgba(p.warn))
-                    .on_press(move |s: &mut State| s.drop_weir(weir_pat.clone()))
-                    .child(text("Weir").font(TY_EYEBROW).color(rgba(p.paper))),
-            );
-        } else if is_dammed {
-            top_line = top_line.child(text("WEIR").font(TY_EYEBROW).color(rgba(p.warn)));
-        }
-
+    let row_limit = if tpl_spec.has_user_controls() { 50 } else { 6 };
+    if tpl_filtered.matching_row_indices.is_empty() && !report.templates.is_empty() {
         list = list.child(
-            col()
-                .key(format!("tpl-col-head-{t_idx}"))
-                .role("button")
-                .label(format!("Inspect template {}", tpl.label))
-                .focusable(true)
-                .cursor(Cursor::Pointer)
+            el().key("tpl-filtered-empty")
                 .w_full()
-                .px(6.0)
-                .py(3.5)
-                .gap(2.5)
+                .padding(12.0)
                 .radius(6.0)
-                .hover_fill(rgba(p.sunk))
-                .on_press(move |s: &mut State| {
-                    s.open_template_in_pane(pane, tid.clone(), OpenHint::Auto);
-                })
-                .child(top_line)
+                .fill(rgba(p.sunk))
                 .child(
-                    row()
-                        .w_full()
-                        .h(5.0)
-                        .radius(2.5)
-                        .fill(with_alpha(p.line_soft, 0.42))
-                        .child(el().grow(fill_frac).h_full().radius(2.5).fill(rgba(bar_rgb)))
-                        .child(el().grow(empty_frac).h_full()),
-                )
-                .child(
-                    text(sub_meta)
-                        .font(TY_MONO_SM)
-                        .color(rgba(p.muted))
-                        .truncate(),
+                    text("No templates match the active filters.")
+                        .font(TY_LABEL)
+                        .color(rgba(p.muted)),
                 ),
         );
+    } else {
+        for (display_idx, &t_idx) in tpl_filtered
+            .matching_row_indices
+            .iter()
+            .take(row_limit)
+            .enumerate()
+        {
+            let Some(tpl) = report.templates.get(t_idx) else {
+                continue;
+            };
+            if display_idx > 0 {
+                list = list.child(el().w_full().h(1.0).fill(divider));
+            }
+            let tid = tpl.id.clone();
+            let weir_pat = tpl.weir_pattern.clone();
+            let is_dammed = s
+                .crawl_config
+                .exclude_patterns
+                .iter()
+                .any(|ep| ep.eq_ignore_ascii_case(&weir_pat));
+            let bar_rgb = tpl_colors[t_idx % tpl_colors.len()];
+            let fill_frac = if demand_mode {
+                (tpl.gsc_clicks_28d as f32 / max_metric).clamp(0.03, 1.0)
+            } else {
+                (tpl.total_pages as f32 / max_metric).clamp(0.03, 1.0)
+            };
+            let empty_frac = (1.0 - fill_frac).max(0.0);
+
+            let right_primary = if demand_mode {
+                format!("{} clk", tpl.gsc_clicks_28d)
+            } else {
+                format!("{} ({:.0}%)", tpl.total_pages, tpl.share_of_site * 100.0)
+            };
+            let sub_meta = format!(
+                "avg D{:.1} · {}ms · {}w{}",
+                tpl.avg_depth,
+                tpl.avg_response_ms,
+                tpl.avg_word_count,
+                if tpl.unlinked_pages > 0 {
+                    format!(" · {} unlinked", tpl.unlinked_pages)
+                } else {
+                    String::new()
+                }
+            );
+
+            let mut top_line = row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(6.0)
+                .child(
+                    row()
+                        .gap(7.0)
+                        .center_y()
+                        .grow(1.0)
+                        .shrink()
+                        .child(el().size(8.0, 8.0).radius(4.0).fill(rgba(bar_rgb)))
+                        .child(
+                            text(tpl.label.clone())
+                                .font(TY_MONO)
+                                .color(rgba(p.ink))
+                                .grow(1.0)
+                                .shrink()
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    text(right_primary)
+                        .font(TY_MONO)
+                        .color(if demand_mode { rgba(p.sea) } else { rgba(p.ink) }),
+                );
+
+            if tpl.is_param_trap && !is_dammed {
+                top_line = top_line.child(
+                    el().key(format!("weir-btn-{t_idx}"))
+                        .role("button")
+                        .label("Drop Weir")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(6.0)
+                        .py(1.0)
+                        .radius(4.0)
+                        .fill(rgba(p.warn))
+                        .on_press(move |s: &mut State| s.drop_weir(weir_pat.clone()))
+                        .child(text("Weir").font(TY_EYEBROW).color(rgba(p.paper))),
+                );
+            } else if is_dammed {
+                top_line = top_line.child(text("WEIR").font(TY_EYEBROW).color(rgba(p.warn)));
+            }
+
+            list = list.child(
+                col()
+                    .key(format!("tpl-col-head-{t_idx}"))
+                    .role("button")
+                    .label(format!("Inspect template {}", tpl.label))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .px(6.0)
+                    .py(3.5)
+                    .gap(2.5)
+                    .radius(6.0)
+                    .hover_fill(rgba(p.sunk))
+                    .on_press(move |s: &mut State| {
+                        s.open_template_in_pane(pane, tid.clone(), OpenHint::Auto);
+                    })
+                    .child(top_line)
+                    .child(
+                        row()
+                            .w_full()
+                            .h(5.0)
+                            .radius(2.5)
+                            .fill(with_alpha(p.line_soft, 0.42))
+                            .child(el().grow(fill_frac).h_full().radius(2.5).fill(rgba(bar_rgb)))
+                            .child(el().grow(empty_frac).h_full()),
+                    )
+                    .child(
+                        text(sub_meta)
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.muted))
+                            .truncate(),
+                    ),
+            );
+        }
     }
 
-    let tpl_controls = row()
-        .gap(5.0)
-        .center_y()
-        .child(export_ui::chart_export_bar(
-            "exp-ov-templates",
-            ChartExportKind::Templates,
-            p,
-        ))
-        .child(
-            hub_drill_chip("card-open-hub-templates", "All ->", p).on_press(
-                move |s: &mut State| {
-                    s.open_hub_in_pane(pane, CrawlHub::Templates, None, OpenHint::Auto);
-                },
-            ),
-        );
+    let tpl_controls_bar = table_ui::table_controls_bar(
+        "exp-ov-templates",
+        "site-templates",
+        "Templates & Sections",
+        tpl_sheet.clone(),
+        ChartExportKind::Templates,
+        Vec::new(),
+        s,
+        p,
+    );
+    let tpl_all_chip = hub_drill_chip("card-open-hub-templates", "All ->", p).on_press(
+        move |s: &mut State| {
+            s.open_hub_in_pane(pane, CrawlHub::Templates, None, OpenHint::Auto);
+        },
+    );
+    let tpl_title_btn = el()
+        .key("card-title-hub-templates")
+        .role("button")
+        .label("Open Templates Directory Hub")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .px(4.0)
+        .py(1.5)
+        .radius(5.0)
+        .hover_fill(rgba(p.sea_soft))
+        .on_press(move |s: &mut State| {
+            s.open_hub_in_pane(pane, CrawlHub::Templates, None, OpenHint::Auto);
+        })
+        .child(calm_heading("Templates & Sections", p));
 
-    let tpl_title_btn = || {
-        el().key("card-title-hub-templates")
-            .role("button")
-            .label("Open Templates Directory Hub")
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .px(4.0)
-            .py(1.5)
-            .radius(5.0)
-            .hover_fill(rgba(p.sea_soft))
-            .on_press(move |s: &mut State| {
-                s.open_hub_in_pane(pane, CrawlHub::Templates, None, OpenHint::Auto);
-            })
-            .child(calm_heading("Templates & Sections", p))
-    };
-
-    let tpl_header = if vp.width >= 1100.0 || vp.is_compact() {
+    let tpl_header = if vp.width >= 1200.0 {
         row()
             .w_full()
             .gap(6.0)
             .center_y()
             .justify_between()
-            .child(tpl_title_btn())
-            .child(tpl_controls)
+            .child(tpl_title_btn)
+            .child(
+                row()
+                    .gap(5.0)
+                    .center_y()
+                    .child(tpl_controls_bar)
+                    .child(tpl_all_chip),
+            )
     } else {
         col()
             .w_full()
-            .gap(5.0)
-            .child(row().w_full().child(tpl_title_btn()))
+            .gap(4.0)
             .child(
                 row()
                     .w_full()
                     .center_y()
                     .justify_between()
-                    .child(export_ui::chart_export_bar(
-                        "exp-ov-templates",
-                        ChartExportKind::Templates,
-                        p,
-                    ))
+                    .gap(6.0)
+                    .child(tpl_title_btn)
                     .child(
-                        hub_drill_chip("card-open-hub-templates", "All ->", p).on_press(
-                            move |s: &mut State| {
-                                s.open_hub_in_pane(
-                                    pane,
-                                    CrawlHub::Templates,
-                                    None,
-                                    OpenHint::Auto,
-                                );
-                            },
-                        ),
+                        text(format!("{} templates", report.templates.len()))
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.muted)),
                     ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .justify_between()
+                    .child(tpl_controls_bar)
+                    .child(tpl_all_chip),
             )
     };
 
     let tight_v = vp.height < 720.0;
-    card_col("telemetry-templates-card", s.dark, p)
+    let mut card = card_col("telemetry-templates-card", s.dark, p)
         .grow(1.0)
         .shrink()
         .min_w(0.0)
@@ -1861,12 +2063,26 @@ fn templates_breakdown_card(
         .min_h(0.0)
         .padding(if tight_v { 10.0 } else { vp.card_pad() })
         .gap(if tight_v { 6.0 } else { 8.0 })
-        .child(tpl_header)
-        .child(vscroll_keyed(
-            list.pr(4.0).grow(1.0).shrink().min_h(0.0),
-            pane_scroll_key("templates-list-scroll", pane),
-            p,
-        ))
+        .child(tpl_header);
+
+    if let Some(strip) = table_ui::active_filters_strip(
+        "exp-ov-templates",
+        "site-templates",
+        "Templates & Sections",
+        tpl_sheet,
+        tpl_filtered.total_rows,
+        tpl_filtered.matching_rows,
+        s,
+        p,
+    ) {
+        card = card.child(strip);
+    }
+
+    card.child(vscroll_keyed(
+        list.pr(4.0).grow(1.0).shrink().min_h(0.0),
+        pane_scroll_key("templates-list-scroll", pane),
+        p,
+    ))
 }
 
 /// Bottom-Left Card: Actionable Outliers & Attention Needed (Slowest / Unlinked & Deep / Issues & Thin).
@@ -1892,91 +2108,142 @@ fn outliers_attention_card(
         .on_press(move |s: &mut State| s.outlier_tab = tab)
     };
 
-    let (outlier_kind, outlier_focus) = match s.outlier_tab {
-        OutlierTab::Slowest => (ChartExportKind::OutliersSlow, "slow"),
-        OutlierTab::DeepOrUnlinked => (ChartExportKind::OutliersDeep, "deep"),
-        OutlierTab::Problems => (ChartExportKind::OutliersIssues, "broken"),
+    let (outlier_kind, outlier_focus, tab_label) = match s.outlier_tab {
+        OutlierTab::Slowest => (ChartExportKind::OutliersSlow, "slow", "Slowest TTFB"),
+        OutlierTab::DeepOrUnlinked => (ChartExportKind::OutliersDeep, "deep", "Deep & Unlinked"),
+        OutlierTab::Problems => (ChartExportKind::OutliersIssues, "broken", "Issues & Thin"),
     };
-
-    let header = col()
-        .w_full()
-        .gap(6.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .gap(6.0)
-                .child(
-                    el().key("card-title-hub-outliers")
-                        .role("button")
-                        .label("Open Outliers & Triage Hub")
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .px(4.0)
-                        .py(1.5)
-                        .radius(5.0)
-                        .hover_fill(rgba(p.sea_soft))
-                        .on_press(move |s: &mut State| {
-                            s.open_hub_in_pane(
-                                pane,
-                                CrawlHub::Outliers,
-                                Some(outlier_focus.to_owned()),
-                                OpenHint::Auto,
-                            );
-                        })
-                        .child(calm_heading("Attention & Outliers", p)),
-                )
-                .child(
-                    row()
-                        .gap(5.0)
-                        .center_y()
-                        .child(export_ui::chart_export_bar(
-                            "exp-ov-outliers",
-                            outlier_kind,
-                            p,
-                        ))
-                        .child(
-                            hub_drill_chip("card-open-hub-outliers", "Triage Hub ->", p).on_press(
-                                move |s: &mut State| {
-                                    s.open_hub_in_pane(
-                                        pane,
-                                        CrawlHub::Outliers,
-                                        Some(outlier_focus.to_owned()),
-                                        OpenHint::Auto,
-                                    );
-                                },
-                            ),
-                        ),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(4.0)
-                .center_y()
-                .child(tab_btn(
-                    "outlier-tab-slow",
-                    format!("Slow ({})", report.slowest_pages.len()),
-                    OutlierTab::Slowest,
-                ))
-                .child(tab_btn(
-                    "outlier-tab-deep",
-                    format!("Deep ({})", report.deep_or_unlinked_pages.len()),
-                    OutlierTab::DeepOrUnlinked,
-                ))
-                .child(tab_btn(
-                    "outlier-tab-prob",
-                    format!("Issues ({})", report.problem_pages.len()),
-                    OutlierTab::Problems,
-                )),
-        );
 
     let items: &[SamplePageSummary] = match s.outlier_tab {
         OutlierTab::Slowest => &report.slowest_pages,
         OutlierTab::DeepOrUnlinked => &report.deep_or_unlinked_pages,
         OutlierTab::Problems => &report.problem_pages,
     };
+    let modal_title = format!("Attention & Outliers ({tab_label})");
+    let outliers_sheet = sheet_site_outliers(&modal_title, items);
+    let outliers_spec = s.table_view_spec("site-outliers");
+    let outliers_filtered = apply_table_view(&outliers_sheet, outliers_spec);
+
+    let title_btn = el()
+        .key("card-title-hub-outliers")
+        .role("button")
+        .label("Open Outliers & Triage Hub")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .px(4.0)
+        .py(1.5)
+        .radius(5.0)
+        .hover_fill(rgba(p.sea_soft))
+        .on_press(move |s: &mut State| {
+            s.open_hub_in_pane(
+                pane,
+                CrawlHub::Outliers,
+                Some(outlier_focus.to_owned()),
+                OpenHint::Auto,
+            );
+        })
+        .child(calm_heading("Attention & Outliers", p));
+
+    let triage_chip = hub_drill_chip("card-open-hub-outliers", "Triage Hub ->", p).on_press(
+        move |s: &mut State| {
+            s.open_hub_in_pane(
+                pane,
+                CrawlHub::Outliers,
+                Some(outlier_focus.to_owned()),
+                OpenHint::Auto,
+            );
+        },
+    );
+
+    let outliers_controls = table_ui::table_controls_bar(
+        "exp-ov-outliers",
+        "site-outliers",
+        modal_title.clone(),
+        outliers_sheet.clone(),
+        outlier_kind,
+        vec![("Outlier Tab".to_owned(), tab_label.to_owned())],
+        s,
+        p,
+    );
+
+    let tabs_row = row()
+        .gap(4.0)
+        .center_y()
+        .child(tab_btn(
+            "outlier-tab-slow",
+            format!("Slow ({})", report.slowest_pages.len()),
+            OutlierTab::Slowest,
+        ))
+        .child(tab_btn(
+            "outlier-tab-deep",
+            format!("Deep ({})", report.deep_or_unlinked_pages.len()),
+            OutlierTab::DeepOrUnlinked,
+        ))
+        .child(tab_btn(
+            "outlier-tab-prob",
+            format!("Issues ({})", report.problem_pages.len()),
+            OutlierTab::Problems,
+        ));
+
+    let header = if vp.width >= 1380.0 {
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(6.0)
+                    .child(title_btn)
+                    .child(
+                        row()
+                            .gap(5.0)
+                            .center_y()
+                            .child(outliers_controls)
+                            .child(triage_chip),
+                    ),
+            )
+            .child(tabs_row.w_full())
+    } else if vp.width >= 1120.0 && !outliers_spec.has_user_controls() {
+        col()
+            .w_full()
+            .gap(5.0)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(6.0)
+                    .child(title_btn)
+                    .child(triage_chip),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(6.0)
+                    .child(tabs_row)
+                    .child(outliers_controls),
+            )
+    } else {
+        col()
+            .w_full()
+            .gap(5.0)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(6.0)
+                    .child(title_btn)
+                    .child(triage_chip),
+            )
+            .child(tabs_row.w_full())
+            .child(outliers_controls)
+    };
+
     let max_ms = report
         .slowest_pages
         .first()
@@ -1997,9 +2264,31 @@ fn outliers_attention_card(
                         .color(rgba(p.good)),
                 ),
         );
+    } else if outliers_filtered.matching_row_indices.is_empty() {
+        list = list.child(
+            el().key("outliers-filtered-empty")
+                .w_full()
+                .padding(12.0)
+                .radius(6.0)
+                .fill(rgba(p.sunk))
+                .child(
+                    text("No outlier pages match the active filters.")
+                        .font(TY_LABEL)
+                        .color(rgba(p.muted)),
+                ),
+        );
     } else {
-        for (idx, sp) in items.iter().take(8).enumerate() {
-            if idx > 0 {
+        let row_limit = if outliers_spec.has_user_controls() { 50 } else { 8 };
+        for (display_idx, &item_idx) in outliers_filtered
+            .matching_row_indices
+            .iter()
+            .take(row_limit)
+            .enumerate()
+        {
+            let Some(sp) = items.get(item_idx) else {
+                continue;
+            };
+            if display_idx > 0 {
                 list = list.child(el().w_full().h(1.0).fill(divider));
             }
             let pid = sp.page_id;
@@ -2058,7 +2347,7 @@ fn outliers_attention_card(
             };
 
             let mut row_el = row()
-                .key(format!("outlier-row-{idx}"))
+                .key(format!("outlier-row-{display_idx}"))
                 .role("button")
                 .label(format!("Open page detail for {short_path}"))
                 .focusable(true)
@@ -2116,7 +2405,7 @@ fn outliers_attention_card(
     }
 
     let tight_v = vp.height < 720.0;
-    card_col("outliers-attention-card", s.dark, p)
+    let mut card = card_col("outliers-attention-card", s.dark, p)
         .grow(1.32)
         .shrink()
         .min_w(0.0)
@@ -2124,12 +2413,26 @@ fn outliers_attention_card(
         .min_h(0.0)
         .padding(if tight_v { 10.0 } else { vp.card_pad() })
         .gap(if tight_v { 6.0 } else { 8.0 })
-        .child(header)
-        .child(vscroll_keyed(
-            list.pr(4.0).grow(1.0).shrink().min_h(0.0),
-            pane_scroll_key("outliers-list-scroll", pane),
-            p,
-        ))
+        .child(header);
+
+    if let Some(strip) = table_ui::active_filters_strip(
+        "exp-ov-outliers",
+        "site-outliers",
+        modal_title,
+        outliers_sheet,
+        outliers_filtered.total_rows,
+        outliers_filtered.matching_rows,
+        s,
+        p,
+    ) {
+        card = card.child(strip);
+    }
+
+    card.child(vscroll_keyed(
+        list.pr(4.0).grow(1.0).shrink().min_h(0.0),
+        pane_scroll_key("outliers-list-scroll", pane),
+        p,
+    ))
 }
 
 /// Bottom-Right Card: Labeled GPU TTFB Histogram + Content Word Depth + Top Internal Link Corridors.
@@ -2140,18 +2443,42 @@ fn speed_and_corridors_card(
     vp: ViewportLayout,
 ) -> El {
     let report = &s.sounding;
+    let signals_sheet = sheet_latency_histogram(&s.sounding);
+    let signals_spec = s.table_view_spec("site-signals");
+    let signals_filtered = apply_table_view(&signals_sheet, signals_spec);
+    let mut bucket_active = [true; 5];
+    if signals_spec.has_user_controls() {
+        bucket_active = [false; 5];
+        for &idx in &signals_filtered.matching_row_indices {
+            if idx < 5 {
+                bucket_active[idx] = true;
+            }
+        }
+    }
+
+    let corridors_sheet = sheet_link_corridors(&s.sounding);
+    let corridors_spec = s.table_view_spec("site-corridors");
+    let corridors_filtered = apply_table_view(&corridors_sheet, corridors_spec);
+
     let lat = report.latency_histogram.clone();
     let max_b = lat.buckets.iter().copied().max().unwrap_or(1).max(1) as f32;
     let is_dark_hist = s.dark;
     let bucket_colors = [p.good, p.sea, p.sea, p.warn, p.coral];
 
     let mut bucket_counts_row = row().w_full().gap(6.0);
-    for &cnt in &lat.buckets {
+    for (idx, &cnt) in lat.buckets.iter().enumerate() {
+        let on = bucket_active[idx];
         bucket_counts_row = bucket_counts_row.child(
             el().grow(1.0).center().child(
                 text(cnt.to_string())
                     .font(TY_MONO_SM)
-                    .color(if cnt > 0 { rgba(p.ink2) } else { rgba(p.muted) }),
+                    .color(if !on {
+                        with_alpha(p.muted, 0.35)
+                    } else if cnt > 0 {
+                        rgba(p.ink2)
+                    } else {
+                        rgba(p.muted)
+                    }),
             ),
         );
     }
@@ -2181,14 +2508,17 @@ fn speed_and_corridors_card(
                 (frac * (h - 5.0)).max(5.0)
             };
             let y = base_y - bh;
+            let on = bucket_active[i];
             let color = if cnt == 0 {
                 with_alpha(p.line_soft, 0.5)
+            } else if !on {
+                with_alpha(bucket_colors[i], 0.22)
             } else {
                 rgba(bucket_colors[i])
             };
             let bar_svg = rounded_rect_svg(x, y, bar_w, bh, 3.5);
             shape = shape.fill_svg(&bar_svg, color);
-            if cnt > 0 {
+            if cnt > 0 && on {
                 shape = shape.stroke_svg(
                     &bar_svg,
                     1.2,
@@ -2233,59 +2563,114 @@ fn speed_and_corridors_card(
 
     let mut corridors_list = col().w_full().gap(1.0);
     let divider = with_alpha(p.line_soft, 0.42);
-    for (idx, cor) in report.corridors.iter().take(5).enumerate() {
-        if idx > 0 {
-            corridors_list = corridors_list.child(el().w_full().h(1.0).fill(divider));
-        }
-        let corridor_focus = format!("{} -> {}", cor.from_template, cor.to_template);
+    if corridors_filtered.matching_row_indices.is_empty() && !report.corridors.is_empty() {
         corridors_list = corridors_list.child(
-            row()
-                .key(format!("ov-corridor-{idx}"))
-                .role("button")
-                .label(format!("Inspect corridor {corridor_focus}"))
-                .focusable(true)
-                .cursor(Cursor::Pointer)
+            el().key("corridors-filtered-empty")
                 .w_full()
-                .px(6.0)
-                .py(5.0)
-                .gap(6.0)
-                .center_y()
-                .justify_between()
-                .radius(5.0)
-                .hover_fill(rgba(p.sunk))
-                .on_press(move |s: &mut State| {
-                    s.open_hub_in_pane(
-                        pane,
-                        CrawlHub::Signals,
-                        Some(corridor_focus.clone()),
-                        OpenHint::Auto,
-                    );
-                })
+                .padding(8.0)
+                .radius(6.0)
+                .fill(rgba(p.sunk))
                 .child(
-                    text(format!("{} -> {}", cor.from_template, cor.to_template))
+                    text("No link corridors match the active filters.")
                         .font(TY_MONO_SM)
-                        .color(rgba(p.ink))
-                        .grow(1.0)
-                        .shrink()
-                        .truncate(),
-                )
-                .child(
-                    text(format!("{} links", cor.link_count))
-                        .font(TY_MONO_SM)
-                        .color(if cor.has_redirects {
-                            rgba(p.warn)
-                        } else {
-                            rgba(p.sea)
-                        }),
+                        .color(rgba(p.muted)),
                 ),
         );
+    } else {
+        let cor_limit = if corridors_spec.has_user_controls() { 50 } else { 5 };
+        for (display_idx, &cor_idx) in corridors_filtered
+            .matching_row_indices
+            .iter()
+            .take(cor_limit)
+            .enumerate()
+        {
+            let Some(cor) = report.corridors.get(cor_idx) else {
+                continue;
+            };
+            if display_idx > 0 {
+                corridors_list = corridors_list.child(el().w_full().h(1.0).fill(divider));
+            }
+            let corridor_focus = format!("{} -> {}", cor.from_template, cor.to_template);
+            corridors_list = corridors_list.child(
+                row()
+                    .key(format!("ov-corridor-{display_idx}"))
+                    .role("button")
+                    .label(format!("Inspect corridor {corridor_focus}"))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .px(6.0)
+                    .py(5.0)
+                    .gap(6.0)
+                    .center_y()
+                    .justify_between()
+                    .radius(5.0)
+                    .hover_fill(rgba(p.sunk))
+                    .on_press(move |s: &mut State| {
+                        s.open_hub_in_pane(
+                            pane,
+                            CrawlHub::Signals,
+                            Some(corridor_focus.clone()),
+                            OpenHint::Auto,
+                        );
+                    })
+                    .child(
+                        text(format!("{} -> {}", cor.from_template, cor.to_template))
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.ink))
+                            .grow(1.0)
+                            .shrink()
+                            .truncate(),
+                    )
+                    .child(
+                        text(format!("{} links", cor.link_count))
+                            .font(TY_MONO_SM)
+                            .color(if cor.has_redirects {
+                                rgba(p.warn)
+                            } else {
+                                rgba(p.sea)
+                            }),
+                    ),
+            );
+        }
     }
 
     let tight_v = vp.height < 720.0;
-    let speed_body = col()
+    let mut speed_body = col()
         .w_full()
         .pr(4.0)
-        .gap(if tight_v { 3.0 } else { 4.0 })
+        .gap(if tight_v { 3.0 } else { 4.0 });
+
+    if let Some(strip) = table_ui::active_filters_strip(
+        "exp-ov-signals",
+        "site-signals",
+        "TTFB Latency Distribution",
+        signals_sheet.clone(),
+        signals_filtered.total_rows,
+        signals_filtered.matching_rows,
+        s,
+        p,
+    ) {
+        speed_body = speed_body.child(strip);
+    }
+
+    let corridors_heading = if vp.width < 1340.0 {
+        format!("CORRIDORS ({})", corridors_filtered.matching_rows)
+    } else {
+        format!("TOP CORRIDORS ({})", corridors_filtered.matching_rows)
+    };
+    let corridors_controls = table_ui::table_controls_bar(
+        "exp-site-corridors",
+        "site-corridors",
+        "Top Internal Link Corridors",
+        corridors_sheet.clone(),
+        ChartExportKind::LinkCorridors,
+        Vec::new(),
+        s,
+        p,
+    );
+
+    speed_body = speed_body
         .child(bucket_counts_row)
         .child(hist_canvas)
         .child(
@@ -2351,20 +2736,36 @@ fn speed_and_corridors_card(
                 .center_y()
                 .justify_between()
                 .child(
-                    text("TOP CORRIDORS")
+                    text(corridors_heading)
                         .font(TY_EYEBROW)
                         .color(rgba(p.muted))
                         .grow(1.0)
                         .shrink()
+                        .min_w(0.0)
                         .truncate(),
                 )
-                .child(
-                    text(format!("{} edges", report.corridors.len()))
-                        .font(TY_MONO_SM)
-                        .color(rgba(p.muted)),
-                ),
-        )
-        .child(corridors_list);
+                .child(corridors_controls),
+        );
+
+    if let Some(strip) = table_ui::active_filters_strip(
+        "exp-site-corridors",
+        "site-corridors",
+        "Top Internal Link Corridors",
+        corridors_sheet,
+        corridors_filtered.total_rows,
+        corridors_filtered.matching_rows,
+        s,
+        p,
+    ) {
+        speed_body = speed_body.child(strip);
+    }
+    speed_body = speed_body.child(corridors_list);
+
+    let signals_hub_label = if vp.width < 1300.0 {
+        "Signals ->"
+    } else {
+        "Signals Hub ->"
+    };
 
     card_col("telemetry-speed-card", s.dark, p)
         .grow(1.0)
@@ -2419,13 +2820,18 @@ fn speed_and_corridors_card(
                         .gap(6.0)
                         .center_y()
                         .justify_between()
-                        .child(export_ui::chart_export_bar(
+                        .child(table_ui::table_controls_bar(
                             "exp-ov-signals",
+                            "site-signals",
+                            "TTFB Latency Distribution",
+                            signals_sheet,
                             ChartExportKind::LatencyHistogram,
+                            Vec::new(),
+                            s,
                             p,
                         ))
                         .child(
-                            hub_drill_chip("card-open-hub-signals", "Signals Hub ->", p).on_press(
+                            hub_drill_chip("card-open-hub-signals", signals_hub_label, p).on_press(
                                 move |s: &mut State| {
                                     s.open_hub_in_pane(
                                         pane,
@@ -2856,11 +3262,21 @@ fn template_content_blueprint_card(
         with_alpha(p.muted, 0.72)
     };
 
-    let export_bar = export_ui::chart_export_bar(
+    let bp_title = format!("Content Blueprint · {}", bp.template_id);
+    let bp_sheet = sheet_template_content_blueprint(bp);
+    let bp_spec = s.table_view_spec("cutaway-content-bp");
+    let bp_filtered = apply_table_view(&bp_sheet, bp_spec);
+
+    let export_bar = table_ui::table_controls_bar(
         "exp-tpl-content",
+        "cutaway-content-bp",
+        bp_title.clone(),
+        bp_sheet.clone(),
         ChartExportKind::TemplateContentBlueprint {
             template_id: bp.template_id.clone(),
         },
+        Vec::new(),
+        s,
         p,
     );
 
@@ -2901,136 +3317,240 @@ fn template_content_blueprint_card(
                     .color(with_alpha(p.muted, 0.78)),
             );
 
-        let bar_fill = with_alpha(p.ink2, if s.dark { 0.48 } else { 0.36 });
-        for (idx, ch) in bp.consensus_headings.iter().take(8).enumerate() {
-            let pct_clamped = ch.coverage_pct.min(100);
-            let frac = (f32::from(pct_clamped) / 100.0).clamp(0.04, 1.0);
-            let lvl_tag = if ch.level == 0 {
-                "LEAD".to_owned()
-            } else {
-                format!("H{}", ch.level)
-            };
+        if let Some(strip) = table_ui::active_filters_strip(
+            "exp-tpl-content",
+            "cutaway-content-bp",
+            bp_title,
+            bp_sheet,
+            bp_filtered.total_rows,
+            bp_filtered.matching_rows,
+            s,
+            p,
+        ) {
+            skeleton = skeleton.child(strip);
+        }
 
-            let mut bar_row = row()
-                .key(format!("bp-consensus-{idx}"))
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    el().px(5.5)
-                        .py(1.5)
-                        .radius(4.0)
-                        .fill(rgba(p.sunk))
-                        .border(1.0, with_alpha(p.line_soft, 0.42))
-                        .child(
-                            text(lvl_tag)
-                                .font(TY_MONO_SM)
-                                .color(with_alpha(p.muted, 0.82)),
-                        ),
-                )
-                .child(
-                    text(ch.display_heading.clone())
-                        .font(TY_LABEL)
-                        .color(rgba(p.ink))
-                        .grow(1.0)
-                        .shrink()
-                        .truncate(),
-                );
-
-            if vp.width >= 680.0 {
-                bar_row = bar_row.child(
-                    row()
-                        .w(96.0)
-                        .h(6.0)
-                        .radius(3.0)
-                        .fill(rgba(p.sunk))
-                        .child(el().grow(frac).h_full().radius(3.0).fill(bar_fill))
-                        .child(el().grow((1.0 - frac).max(0.0)).h_full()),
-                );
-            }
-
-            bar_row = bar_row.child(
-                text(format!(
-                    "{}% ({}/{}) · avg {}w",
-                    pct_clamped, ch.present_pages, ch.total_pages, ch.avg_words
-                ))
-                .font(TY_MONO_SM)
-                .color(with_alpha(p.muted, 0.78)),
+        if bp_filtered.matching_row_indices.is_empty() {
+            skeleton = skeleton.child(
+                el().key("bp-consensus-filtered-empty")
+                    .w_full()
+                    .padding(10.0)
+                    .radius(6.0)
+                    .fill(rgba(p.sunk))
+                    .child(
+                        text("No consensus sections match the active filters.")
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.muted)),
+                    ),
             );
+        } else {
+            let bar_fill = with_alpha(p.ink2, if s.dark { 0.48 } else { 0.36 });
+            let row_limit = if bp_spec.has_user_controls() { 50 } else { 8 };
+            for (display_idx, &h_idx) in bp_filtered
+                .matching_row_indices
+                .iter()
+                .take(row_limit)
+                .enumerate()
+            {
+                let Some(ch) = bp.consensus_headings.get(h_idx) else {
+                    continue;
+                };
+                let pct_clamped = ch.coverage_pct.min(100);
+                let frac = (f32::from(pct_clamped) / 100.0).clamp(0.04, 1.0);
+                let lvl_tag = if ch.level == 0 {
+                    "LEAD".to_owned()
+                } else {
+                    format!("H{}", ch.level)
+                };
 
-            skeleton = skeleton.child(bar_row);
+                let mut bar_row = row()
+                    .key(format!("bp-consensus-{display_idx}"))
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        el().px(5.5)
+                            .py(1.5)
+                            .radius(4.0)
+                            .fill(rgba(p.sunk))
+                            .border(1.0, with_alpha(p.line_soft, 0.42))
+                            .child(
+                                text(lvl_tag)
+                                    .font(TY_MONO_SM)
+                                    .color(with_alpha(p.muted, 0.82)),
+                            ),
+                    )
+                    .child(
+                        text(ch.display_heading.clone())
+                            .font(TY_LABEL)
+                            .color(rgba(p.ink))
+                            .grow(1.0)
+                            .shrink()
+                            .truncate(),
+                    );
+
+                if vp.width >= 680.0 {
+                    bar_row = bar_row.child(
+                        row()
+                            .w(96.0)
+                            .h(6.0)
+                            .radius(3.0)
+                            .fill(rgba(p.sunk))
+                            .child(el().grow(frac).h_full().radius(3.0).fill(bar_fill))
+                            .child(el().grow((1.0 - frac).max(0.0)).h_full()),
+                    );
+                }
+
+                bar_row = bar_row.child(
+                    text(format!(
+                        "{}% ({}/{}) · avg {}w",
+                        pct_clamped, ch.present_pages, ch.total_pages, ch.avg_words
+                    ))
+                    .font(TY_MONO_SM)
+                    .color(with_alpha(p.muted, 0.78)),
+                );
+
+                skeleton = skeleton.child(bar_row);
+            }
         }
 
         card = card.child(skeleton);
     }
 
     if !bp.outliers.is_empty() {
+        let co_title = format!("Content Outliers · {}", bp.template_id);
+        let co_sheet = sheet_template_content_outliers(bp);
+        let co_spec = s.table_view_spec("cutaway-content-outliers");
+        let co_filtered = apply_table_view(&co_sheet, co_spec);
+
+        let co_controls = table_ui::table_controls_bar(
+            "exp-cutaway-content-outliers",
+            "cutaway-content-outliers",
+            co_title.clone(),
+            co_sheet.clone(),
+            ChartExportKind::TemplateContentOutliers {
+                template_id: bp.template_id.clone(),
+            },
+            Vec::new(),
+            s,
+            p,
+        );
+
         let mut outliers_col = col()
             .key("bp-outliers-list")
             .w_full()
             .pt(2.0)
             .gap(5.0)
             .child(
-                text("OUTLIER PAGES MISSING SECTIONS")
-                    .font(TY_EYEBROW)
-                    .color(with_alpha(p.muted, 0.78)),
-            );
-
-        for (idx, outlier) in bp.outliers.iter().take(5).enumerate() {
-            let pid = outlier.page_id;
-            let short = short_url_path(&outlier.url);
-            let missing_label = if outlier.missing_headings.is_empty() {
-                format!("Thin ({}w)", outlier.body_words)
-            } else {
-                format!("Missing: {}", outlier.missing_headings.join(", "))
-            };
-
-            outliers_col = outliers_col.child(
                 row()
-                    .key(format!("bp-outlier-{idx}"))
-                    .role("button")
-                    .label(format!("Inspect outlier page {short}"))
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
                     .w_full()
-                    .px(9.0)
-                    .py(6.5)
-                    .gap(8.0)
                     .center_y()
-                    .radius(6.0)
-                    .fill(rgba(p.sunk))
-                    .border(1.0, with_alpha(p.line, if s.dark { 0.20 } else { 0.12 }))
-                    .hover_fill(rgba(p.sea_soft))
-                    .on_press(move |s: &mut State| {
-                        s.open_page_in_pane(pane, pid, OpenHint::Auto);
-                    })
+                    .justify_between()
+                    .gap(8.0)
                     .child(
-                        text(short)
-                            .font(TY_MONO_SM)
-                            .color(rgba(p.ink))
+                        text("OUTLIER PAGES MISSING SECTIONS")
+                            .font(TY_EYEBROW)
+                            .color(with_alpha(p.muted, 0.78))
                             .grow(1.0)
                             .shrink()
+                            .min_w(0.0)
                             .truncate(),
                     )
+                    .child(co_controls),
+            );
+
+        if let Some(strip) = table_ui::active_filters_strip(
+            "exp-cutaway-content-outliers",
+            "cutaway-content-outliers",
+            co_title,
+            co_sheet,
+            co_filtered.total_rows,
+            co_filtered.matching_rows,
+            s,
+            p,
+        ) {
+            outliers_col = outliers_col.child(strip);
+        }
+
+        if co_filtered.matching_row_indices.is_empty() {
+            outliers_col = outliers_col.child(
+                el().key("bp-outliers-filtered-empty")
+                    .w_full()
+                    .padding(10.0)
+                    .radius(6.0)
+                    .fill(rgba(p.sunk))
                     .child(
-                        text(format!("{}w", outlier.body_words))
+                        text("No outlier pages match the active filters.")
                             .font(TY_MONO_SM)
-                            .color(with_alpha(p.muted, 0.72)),
-                    )
-                    .child(
-                        el().px(7.0)
-                            .py(2.0)
-                            .radius(4.0)
-                            .fill(rgba(p.warn_soft))
-                            .border(1.0, with_alpha(p.warn, 0.55))
-                            .child(
-                                text(missing_label)
-                                    .font(TY_MONO_SM)
-                                    .color(rgba(p.warn))
-                                    .truncate(),
-                            ),
+                            .color(rgba(p.muted)),
                     ),
             );
+        } else {
+            let row_limit = if co_spec.has_user_controls() { 50 } else { 5 };
+            for (display_idx, &o_idx) in co_filtered
+                .matching_row_indices
+                .iter()
+                .take(row_limit)
+                .enumerate()
+            {
+                let Some(outlier) = bp.outliers.get(o_idx) else {
+                    continue;
+                };
+                let pid = outlier.page_id;
+                let short = short_url_path(&outlier.url);
+                let missing_label = if outlier.missing_headings.is_empty() {
+                    format!("Thin ({}w)", outlier.body_words)
+                } else {
+                    format!("Missing: {}", outlier.missing_headings.join(", "))
+                };
+
+                outliers_col = outliers_col.child(
+                    row()
+                        .key(format!("bp-outlier-{display_idx}"))
+                        .role("button")
+                        .label(format!("Inspect outlier page {short}"))
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .w_full()
+                        .px(9.0)
+                        .py(6.5)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(6.0)
+                        .fill(rgba(p.sunk))
+                        .border(1.0, with_alpha(p.line, if s.dark { 0.20 } else { 0.12 }))
+                        .hover_fill(rgba(p.sea_soft))
+                        .on_press(move |s: &mut State| {
+                            s.open_page_in_pane(pane, pid, OpenHint::Auto);
+                        })
+                        .child(
+                            text(short)
+                                .font(TY_MONO_SM)
+                                .color(rgba(p.ink))
+                                .grow(1.0)
+                                .shrink()
+                                .truncate(),
+                        )
+                        .child(
+                            text(format!("{}w", outlier.body_words))
+                                .font(TY_MONO_SM)
+                                .color(with_alpha(p.muted, 0.72)),
+                        )
+                        .child(
+                            el().px(7.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(rgba(p.warn_soft))
+                                .border(1.0, with_alpha(p.warn, 0.55))
+                                .child(
+                                    text(missing_label)
+                                        .font(TY_MONO_SM)
+                                        .color(rgba(p.warn))
+                                        .truncate(),
+                                ),
+                        ),
+                );
+            }
         }
 
         card = card.child(outliers_col);
@@ -3068,6 +3588,11 @@ fn template_schema_blueprint_card(
         sbp.pages_analyzed
     );
 
+    let sbp_title = format!("Schema Blueprint · {}", sbp.template_id);
+    let sbp_sheet = sheet_template_schema_blueprint(sbp);
+    let sbp_spec = s.table_view_spec("cutaway-schema-bp");
+    let sbp_filtered = apply_table_view(&sbp_sheet, sbp_spec);
+
     let mut right_badges = row().gap(6.0).center_y();
     if sbp.pages_with_syntax_errors > 0 {
         right_badges = right_badges.child(
@@ -3090,11 +3615,16 @@ fn template_schema_blueprint_card(
                 .font(TY_MONO_SM)
                 .color(health_fg),
         )
-        .child(export_ui::chart_export_bar(
+        .child(table_ui::table_controls_bar(
             "exp-tpl-schema",
+            "cutaway-schema-bp",
+            sbp_title.clone(),
+            sbp_sheet.clone(),
             ChartExportKind::TemplateSchemaBlueprint {
                 template_id: sbp.template_id.clone(),
             },
+            Vec::new(),
+            s,
             p,
         ));
 
@@ -3102,15 +3632,8 @@ fn template_schema_blueprint_card(
         col()
             .w_full()
             .gap(4.0)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .gap(8.0)
-                    .child(calm_heading("Template Schema & Rich Coverage", p))
-                    .child(right_badges),
-            )
+            .child(calm_heading("Template Schema & Rich Coverage", p))
+            .child(right_badges)
             .child(
                 text(summary_txt)
                     .font(TY_MONO_SM)
@@ -3157,73 +3680,110 @@ fn template_schema_blueprint_card(
                     .color(with_alpha(p.muted, 0.78)),
             );
 
-        for (idx, tc) in sbp.type_coverage.iter().take(8).enumerate() {
-            let frac = (tc.pages_present as f32 / analyzed as f32).clamp(0.04, 1.0);
-            let bar_color = if tc.pages_with_errors > 0 {
-                rgba(p.coral)
-            } else if tc.pages_eligible > 0 && tc.pages_eligible >= tc.pages_present {
-                rgba(p.good)
-            } else {
-                rgba(p.sea)
-            };
+        if let Some(strip) = table_ui::active_filters_strip(
+            "exp-tpl-schema",
+            "cutaway-schema-bp",
+            sbp_title,
+            sbp_sheet,
+            sbp_filtered.total_rows,
+            sbp_filtered.matching_rows,
+            s,
+            p,
+        ) {
+            types_col = types_col.child(strip);
+        }
 
-            let mut stats_parts = vec![format!("{}/{} pages", tc.pages_present, sbp.pages_analyzed)];
-            if tc.pages_eligible > 0 {
-                stats_parts.push(format!("{} eligible", tc.pages_eligible));
-            }
-            if tc.pages_with_errors > 0 {
-                stats_parts.push(format!(
-                    "{} error{}",
-                    tc.pages_with_errors,
-                    if tc.pages_with_errors == 1 { "" } else { "s" }
-                ));
-            }
-
-            let mut bar_row = row()
-                .key(format!("sbp-type-{idx}"))
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    el().px(6.5)
-                        .py(2.0)
-                        .radius(4.0)
-                        .fill(rgba(p.sunk))
-                        .border(1.0, with_alpha(p.line_soft, 0.42))
-                        .child(
-                            text(tc.schema_type.clone())
-                                .font(TY_MONO_SM)
-                                .color(rgba(p.ink)),
-                        ),
-                )
-                .child(spacer());
-
-            if vp.width >= 680.0 {
-                bar_row = bar_row.child(
-                    row()
-                        .w(104.0)
-                        .h(6.0)
-                        .radius(3.0)
-                        .fill(rgba(p.sunk))
-                        .child(el().grow(frac).h_full().radius(3.0).fill(bar_color))
-                        .child(el().grow((1.0 - frac).max(0.0)).h_full()),
-                );
-            }
-
-            let mut stats_el = text(stats_parts.join(" · "))
-                .font(TY_MONO_SM)
-                .color(if tc.pages_with_errors > 0 {
+        if sbp_filtered.matching_row_indices.is_empty() {
+            types_col = types_col.child(
+                el().key("sbp-types-filtered-empty")
+                    .w_full()
+                    .padding(10.0)
+                    .radius(6.0)
+                    .fill(rgba(p.sunk))
+                    .child(
+                        text("No schema types match the active filters.")
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.muted)),
+                    ),
+            );
+        } else {
+            let row_limit = if sbp_spec.has_user_controls() { 50 } else { 8 };
+            for (display_idx, &tc_idx) in sbp_filtered
+                .matching_row_indices
+                .iter()
+                .take(row_limit)
+                .enumerate()
+            {
+                let Some(tc) = sbp.type_coverage.get(tc_idx) else {
+                    continue;
+                };
+                let frac = (tc.pages_present as f32 / analyzed as f32).clamp(0.04, 1.0);
+                let bar_color = if tc.pages_with_errors > 0 {
                     rgba(p.coral)
+                } else if tc.pages_eligible > 0 && tc.pages_eligible >= tc.pages_present {
+                    rgba(p.good)
                 } else {
-                    with_alpha(p.muted, 0.80)
-                })
-                .truncate();
-            if vp.width >= 820.0 {
-                stats_el = stats_el.w(232.0);
-            }
-            bar_row = bar_row.child(stats_el);
+                    rgba(p.sea)
+                };
 
-            types_col = types_col.child(bar_row);
+                let mut stats_parts = vec![format!("{}/{} pages", tc.pages_present, sbp.pages_analyzed)];
+                if tc.pages_eligible > 0 {
+                    stats_parts.push(format!("{} eligible", tc.pages_eligible));
+                }
+                if tc.pages_with_errors > 0 {
+                    stats_parts.push(format!(
+                        "{} error{}",
+                        tc.pages_with_errors,
+                        if tc.pages_with_errors == 1 { "" } else { "s" }
+                    ));
+                }
+
+                let mut bar_row = row()
+                    .key(format!("sbp-type-{display_idx}"))
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        el().px(6.5)
+                            .py(2.0)
+                            .radius(4.0)
+                            .fill(rgba(p.sunk))
+                            .border(1.0, with_alpha(p.line_soft, 0.42))
+                            .child(
+                                text(tc.schema_type.clone())
+                                    .font(TY_MONO_SM)
+                                    .color(rgba(p.ink)),
+                            ),
+                    )
+                    .child(spacer());
+
+                if vp.width >= 680.0 {
+                    bar_row = bar_row.child(
+                        row()
+                            .w(104.0)
+                            .h(6.0)
+                            .radius(3.0)
+                            .fill(rgba(p.sunk))
+                            .child(el().grow(frac).h_full().radius(3.0).fill(bar_color))
+                            .child(el().grow((1.0 - frac).max(0.0)).h_full()),
+                    );
+                }
+
+                let mut stats_el = text(stats_parts.join(" · "))
+                    .font(TY_MONO_SM)
+                    .color(if tc.pages_with_errors > 0 {
+                        rgba(p.coral)
+                    } else {
+                        with_alpha(p.muted, 0.80)
+                    })
+                    .truncate();
+                if vp.width >= 820.0 {
+                    stats_el = stats_el.w(232.0);
+                }
+                bar_row = bar_row.child(stats_el);
+
+                types_col = types_col.child(bar_row);
+            }
         }
 
         card = card.child(types_col);
@@ -3272,87 +3832,154 @@ fn template_schema_blueprint_card(
     }
 
     if !sbp.outliers.is_empty() {
+        let so_title = format!("Schema Outliers · {}", sbp.template_id);
+        let so_sheet = sheet_template_schema_outliers(sbp);
+        let so_spec = s.table_view_spec("cutaway-schema-outliers");
+        let so_filtered = apply_table_view(&so_sheet, so_spec);
+
+        let so_controls = table_ui::table_controls_bar(
+            "exp-cutaway-schema-outliers",
+            "cutaway-schema-outliers",
+            so_title.clone(),
+            so_sheet.clone(),
+            ChartExportKind::TemplateSchemaOutliers {
+                template_id: sbp.template_id.clone(),
+            },
+            Vec::new(),
+            s,
+            p,
+        );
+
         let mut outliers_col = col()
             .key("sbp-outliers-list")
             .w_full()
             .pt(2.0)
             .gap(5.0)
             .child(
-                text("SCHEMA OUTLIERS (click to open Schema & Rich tab)")
-                    .font(TY_EYEBROW)
-                    .color(with_alpha(p.muted, 0.78)),
-            );
-
-        for (idx, outlier) in sbp.outliers.iter().take(6).enumerate() {
-            let pid = outlier.page_id;
-            let short = short_url_path(&outlier.url);
-            let is_severe = outlier.health_score < 55
-                || outlier.reason.to_ascii_lowercase().contains("syntax");
-            let (badge_bg, badge_bdr, badge_fg) = if is_severe {
-                (
-                    rgba(p.coral_soft),
-                    with_alpha(p.coral, 0.58),
-                    rgba(p.coral),
-                )
-            } else {
-                (
-                    rgba(p.warn_soft),
-                    with_alpha(p.warn, 0.55),
-                    rgba(p.warn),
-                )
-            };
-
-            outliers_col = outliers_col.child(
                 row()
-                    .key(format!("sbp-outlier-{idx}"))
-                    .role("button")
-                    .label(format!("Inspect schema outlier {short}"))
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
                     .w_full()
-                    .px(9.0)
-                    .py(6.5)
-                    .gap(8.0)
                     .center_y()
-                    .radius(6.0)
-                    .fill(rgba(p.sunk))
-                    .border(1.0, with_alpha(p.line, if s.dark { 0.20 } else { 0.12 }))
-                    .hover_fill(rgba(p.sea_soft))
-                    .on_press(move |s: &mut State| {
-                        s.open_page_section_in_pane(pane, pid, PageSection::Schema, OpenHint::Auto);
-                    })
+                    .justify_between()
+                    .gap(8.0)
                     .child(
-                        text(short)
-                            .font(TY_MONO_SM)
-                            .color(rgba(p.ink))
+                        text("SCHEMA OUTLIERS (click to open Schema & Rich tab)")
+                            .font(TY_EYEBROW)
+                            .color(with_alpha(p.muted, 0.78))
                             .grow(1.0)
                             .shrink()
+                            .min_w(0.0)
                             .truncate(),
                     )
+                    .child(so_controls),
+            );
+
+        if let Some(strip) = table_ui::active_filters_strip(
+            "exp-cutaway-schema-outliers",
+            "cutaway-schema-outliers",
+            so_title,
+            so_sheet,
+            so_filtered.total_rows,
+            so_filtered.matching_rows,
+            s,
+            p,
+        ) {
+            outliers_col = outliers_col.child(strip);
+        }
+
+        if so_filtered.matching_row_indices.is_empty() {
+            outliers_col = outliers_col.child(
+                el().key("sbp-outliers-filtered-empty")
+                    .w_full()
+                    .padding(10.0)
+                    .radius(6.0)
+                    .fill(rgba(p.sunk))
                     .child(
-                        text(format!("{}/100", outlier.health_score))
+                        text("No schema outliers match the active filters.")
                             .font(TY_MONO_SM)
-                            .color(badge_fg),
-                    )
-                    .child(
-                        el().px(7.0)
-                            .py(2.0)
-                            .radius(4.0)
-                            .fill(badge_bg)
-                            .border(1.0, badge_bdr)
-                            .child(
-                                text(outlier.reason.clone())
-                                    .font(TY_MONO_SM)
-                                    .color(badge_fg)
-                                    .truncate(),
-                            ),
-                    )
-                    .child(
-                        text("Schema ->")
-                            .font(TY_MONO_SM)
-                            .color(rgba(p.sea)),
+                            .color(rgba(p.muted)),
                     ),
             );
+        } else {
+            let row_limit = if so_spec.has_user_controls() { 50 } else { 6 };
+            for (display_idx, &o_idx) in so_filtered
+                .matching_row_indices
+                .iter()
+                .take(row_limit)
+                .enumerate()
+            {
+                let Some(outlier) = sbp.outliers.get(o_idx) else {
+                    continue;
+                };
+                let pid = outlier.page_id;
+                let short = short_url_path(&outlier.url);
+                let is_severe = outlier.health_score < 55
+                    || outlier.reason.to_ascii_lowercase().contains("syntax");
+                let (badge_bg, badge_bdr, badge_fg) = if is_severe {
+                    (
+                        rgba(p.coral_soft),
+                        with_alpha(p.coral, 0.58),
+                        rgba(p.coral),
+                    )
+                } else {
+                    (
+                        rgba(p.warn_soft),
+                        with_alpha(p.warn, 0.55),
+                        rgba(p.warn),
+                    )
+                };
+
+                outliers_col = outliers_col.child(
+                    row()
+                        .key(format!("sbp-outlier-{display_idx}"))
+                        .role("button")
+                        .label(format!("Inspect schema outlier {short}"))
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .w_full()
+                        .px(9.0)
+                        .py(6.5)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(6.0)
+                        .fill(rgba(p.sunk))
+                        .border(1.0, with_alpha(p.line, if s.dark { 0.20 } else { 0.12 }))
+                        .hover_fill(rgba(p.sea_soft))
+                        .on_press(move |s: &mut State| {
+                            s.open_page_section_in_pane(pane, pid, PageSection::Schema, OpenHint::Auto);
+                        })
+                        .child(
+                            text(short)
+                                .font(TY_MONO_SM)
+                                .color(rgba(p.ink))
+                                .grow(1.0)
+                                .shrink()
+                                .truncate(),
+                        )
+                        .child(
+                            text(format!("{}/100", outlier.health_score))
+                                .font(TY_MONO_SM)
+                                .color(badge_fg),
+                        )
+                        .child(
+                            el().px(7.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(badge_bg)
+                                .border(1.0, badge_bdr)
+                                .child(
+                                    text(outlier.reason.clone())
+                                        .font(TY_MONO_SM)
+                                        .color(badge_fg)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(
+                            text("Schema ->")
+                                .font(TY_MONO_SM)
+                                .color(rgba(p.sea)),
+                        ),
+                );
+            }
         }
 
         card = card.child(outliers_col);

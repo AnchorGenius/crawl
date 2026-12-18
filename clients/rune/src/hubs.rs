@@ -1,7 +1,10 @@
 use crawl_app_api::{
-    ChartExportKind, CrawlHub, DEPTH_LABELS, InkwakePalette, IssueSeverity, OpenHint, PageRow,
-    PaneSlot, Rgba8, RootCause, SamplePageSummary, TemplateColumn, TemplateContract,
-    WorkspaceRoute, human_issue_label, short_url_path, template_health_score,
+    ChartExportKind, ColumnFilter, ColumnFilterOp, CrawlHub, DEPTH_LABELS, InkwakePalette,
+    IssueSeverity, OpenHint, PageRow, PaneSlot, Rgba8, RootCause, SamplePageSummary, TableViewSpec,
+    TemplateColumn, TemplateContract, WorkspaceRoute, apply_table_view, human_issue_label,
+    sheet_click_depth, sheet_content_depth, sheet_corridor_links, sheet_depth_bucket_pages,
+    sheet_latency_histogram, sheet_link_corridors, sheet_outliers_pages, sheet_root_causes,
+    sheet_templates, short_url_path, template_health_score,
 };
 use rune::tok::TextStyle;
 use rune::{Color, Cursor, El, col, el, row, spacer, text};
@@ -13,7 +16,7 @@ use crate::theme::{
     vscroll_keyed, with_alpha,
 };
 use crate::mascot::{self, GeniusSlotId, GeniusState};
-use crate::{OutliersHubMode, State, TemplateSortCol, export_ui, panels};
+use crate::{OutliersHubMode, State, TemplateSortCol, export_ui, panels, table_ui};
 
 const HUB_TICKET_EXPAND_KEY: usize = 900_001;
 const LATENCY_LABELS: [&str; 5] = ["<100ms", "100-200ms", "200-400ms", "400-800ms", "800ms+"];
@@ -460,83 +463,86 @@ fn render_architecture_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pan
         .unwrap_or(1)
         .max(1) as f32;
 
-    let compact_cols = vp.width < 820.0;
-    let cell_w = if compact_cols { 44.0 } else { 58.0 };
-    let show_avg_col = vp.width >= 680.0;
+    let matrix_sheet = sheet_click_depth(report);
+    let matrix_spec = s.table_view_spec("hub-arch-matrix");
+    let matrix_filtered = apply_table_view(&matrix_sheet, matrix_spec);
+    let tpl_indices: Vec<usize> = matrix_filtered
+        .matching_row_indices
+        .iter()
+        .copied()
+        .filter(|&i| i < report.templates.len())
+        .collect();
+
+    let compact_cols = vp.width < 900.0;
+    let cell_w = if compact_cols { 54.0 } else { 64.0 };
+    let shelf_w = if compact_cols { 64.0 } else { 72.0 };
+    let total_w = if compact_cols { 62.0 } else { 68.0 };
+    let avg_w = 84.0;
+    let show_avg_col = vp.width >= 760.0;
 
     let mut matrix_header = table_header_row("arch-matrix-header", p).child(
-        el().grow(1.6)
-            .shrink()
-            .min_w(96.0)
-            .pl(4.0)
-            .child(
-                text("TEMPLATE")
-                    .font(TY_EYEBROW)
-                    .color(rgba(p.muted))
-                    .truncate(),
-            ),
+        table_ui::col_header_cell(
+            "arch-m",
+            "hub-arch-matrix",
+            "Click Depth Matrix",
+            matrix_sheet.clone(),
+            0,
+            "TEMPLATE",
+            false,
+            s,
+            p,
+        )
+        .grow(1.6)
+        .shrink()
+        .min_w(96.0),
     );
 
     for (d, lbl) in DEPTH_LABELS.iter().enumerate() {
-        let is_selected_col = s.hub_arch_depth == Some(d);
-        let is_shelf = d == 5;
-        let lbl_str = *lbl;
+        let w = if d == 5 { shelf_w } else { cell_w };
         matrix_header = matrix_header.child(
-            el().key(format!("arch-col-hdr-{d}"))
-                .role("button")
-                .label(format!("Filter column {lbl_str}"))
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .w(cell_w)
-                .h(22.0)
-                .center()
-                .radius(5.0)
-                .fill(if is_selected_col {
-                    rgba(p.sea_soft)
-                } else {
-                    Color::TRANSPARENT
-                })
-                .border(
-                    1.0,
-                    if is_selected_col {
-                        rgba(p.sea)
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                )
-                .hover_fill(rgba(p.panel))
-                .on_press(move |s: &mut State| {
-                    let next = if s.hub_arch_depth == Some(d) {
-                        None
-                    } else {
-                        Some(d)
-                    };
-                    s.set_hub_arch_filter(next, s.hub_arch_template.clone());
-                })
-                .child(
-                    text(lbl_str)
-                        .font(TY_EYEBROW)
-                        .color(if is_selected_col {
-                            rgba(p.sea)
-                        } else if is_shelf && shelf_total > 0 {
-                            rgba(p.coral)
-                        } else {
-                            rgba(p.muted)
-                        }),
-                ),
+            table_ui::col_header_cell(
+                "arch-m",
+                "hub-arch-matrix",
+                "Click Depth Matrix",
+                matrix_sheet.clone(),
+                d + 1,
+                lbl,
+                true,
+                s,
+                p,
+            )
+            .w(w),
         );
     }
 
     matrix_header = matrix_header.child(
-        el().w(54.0)
-            .center()
-            .child(text("TOTAL").font(TY_EYEBROW).color(rgba(p.muted))),
+        table_ui::col_header_cell(
+            "arch-m",
+            "hub-arch-matrix",
+            "Click Depth Matrix",
+            matrix_sheet.clone(),
+            7,
+            "TOTAL",
+            true,
+            s,
+            p,
+        )
+        .w(total_w),
     );
     if show_avg_col {
         matrix_header = matrix_header.child(
-            el().w(66.0)
-                .center()
-                .child(text("AVG DEPTH").font(TY_EYEBROW).color(rgba(p.muted))),
+            table_ui::col_header_cell(
+                "arch-m",
+                "hub-arch-matrix",
+                "Click Depth Matrix",
+                matrix_sheet.clone(),
+                8,
+                "AVG DEPTH",
+                true,
+                s,
+                p,
+            )
+            .w(avg_w),
         );
     }
 
@@ -549,10 +555,21 @@ fn render_architecture_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pan
             false,
             p,
         ));
+    } else if tpl_indices.is_empty() {
+        matrix_rows = matrix_rows.child(empty_state_card(
+            "arch-matrix-filtered-empty",
+            "No templates match the active column filters.",
+            "Clear or adjust filters above to restore template rows in the Click Depth Matrix.",
+            false,
+            p,
+        ));
     } else {
         let divider = with_alpha(p.line_soft, 0.35);
-        for (tidx, tpl) in report.templates.iter().enumerate() {
-            if tidx > 0 {
+        for (disp_idx, &tidx) in tpl_indices.iter().enumerate() {
+            let Some(tpl) = report.templates.get(tidx) else {
+                continue;
+            };
+            if disp_idx > 0 {
                 matrix_rows = matrix_rows.child(el().w_full().h(1.0).fill(divider));
             }
             let dot_rgb = template_palette_rgba8(tidx, tpl.is_param_trap, s.dark, p);
@@ -608,6 +625,7 @@ fn render_architecture_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pan
                 let exact_active = s.hub_arch_depth == Some(d) && tpl_selected;
                 let col_active = s.hub_arch_depth == Some(d) && s.hub_arch_template.is_none();
                 let intensity = (count as f32 / max_cell_count).sqrt().clamp(0.0, 1.0);
+                let w = if d == 5 { shelf_w } else { cell_w };
 
                 let (bg, border_c, fg) = if exact_active {
                     (rgba(p.sea_soft), rgba(p.sea), rgba(p.ink))
@@ -652,7 +670,7 @@ fn render_architecture_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pan
                         .label(format!("Filter {} at {depth_lbl}", tpl.label))
                         .focusable(true)
                         .cursor(Cursor::Pointer)
-                        .w(cell_w)
+                        .w(w)
                         .h(24.0)
                         .center()
                         .radius(5.0)
@@ -678,7 +696,7 @@ fn render_architecture_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pan
                     .label(format!("Filter all depths for {}", tpl.label))
                     .focusable(true)
                     .cursor(Cursor::Pointer)
-                    .w(54.0)
+                    .w(total_w)
                     .h(24.0)
                     .center()
                     .radius(5.0)
@@ -702,7 +720,7 @@ fn render_architecture_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pan
                     rgba(p.ink2)
                 };
                 row_el = row_el.child(
-                    el().w(66.0)
+                    el().w(avg_w)
                         .center()
                         .child(text(format!("D{:.1}", tpl.avg_depth)).font(TY_MONO_SM).color(avg_c)),
                 );
@@ -712,8 +730,12 @@ fn render_architecture_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pan
         }
     }
 
-    let matrix_scroll_h = ((report.templates.len() as f32 * 33.0) + 6.0).clamp(58.0, 210.0);
-    let matrix_card = card_col("hub-arch-matrix-card", s.dark, p)
+    let matrix_scroll_h = if report.templates.is_empty() || tpl_indices.is_empty() {
+        76.0
+    } else {
+        ((tpl_indices.len() as f32 * 33.0) + 6.0).clamp(58.0, 184.0)
+    };
+    let mut matrix_card = card_col("hub-arch-matrix-card", s.dark, p)
         .w_full()
         .padding(vp.card_pad())
         .gap(8.0)
@@ -728,40 +750,170 @@ fn render_architecture_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pan
                     row()
                         .gap(8.0)
                         .center_y()
-                        .child(if vp.width >= 1060.0 {
-                            text("Click any depth header or cell to drill in")
+                        .child(if vp.width >= 1160.0 {
+                            text("Click cells to drill in · headers sort & filter")
                                 .font(TY_MONO_SM)
                                 .color(rgba(p.muted))
                         } else {
                             el().size(1.0, 1.0)
                         })
-                        .child(export_ui::chart_export_bar(
+                        .child(table_ui::table_controls_bar(
                             "exp-arch-depth",
+                            "hub-arch-matrix",
+                            "Click Depth Matrix",
+                            matrix_sheet.clone(),
                             ChartExportKind::ClickDepth,
+                            Vec::new(),
+                            s,
                             p,
                         )),
                 ),
-        )
-        .child(matrix_header)
-        .child(vscroll_keyed(
-            matrix_rows.w_full().h(matrix_scroll_h),
-            pane_scroll_key("hub-arch-matrix-scroll", pane),
-            p,
-        ));
+        );
+    if let Some(strip) = table_ui::active_filters_strip(
+        "arch-m",
+        "hub-arch-matrix",
+        "Click Depth Matrix",
+        matrix_sheet,
+        report.templates.len(),
+        tpl_indices.len(),
+        s,
+        p,
+    ) {
+        matrix_card = matrix_card.child(strip);
+    }
+    matrix_card = matrix_card.child(matrix_header).child(vscroll_keyed(
+        matrix_rows.w_full().h(matrix_scroll_h),
+        pane_scroll_key("hub-arch-matrix-scroll", pane),
+        p,
+    ));
+
+    if !report.templates.is_empty() {
+        let mut site_depth_totals = [0usize; 6];
+        for tpl in &report.templates {
+            for (d, cell) in tpl.depth_cells.iter().enumerate() {
+                site_depth_totals[d] += cell.total;
+            }
+        }
+        let mut total_row = row()
+            .key("arch-matrix-site-total")
+            .w_full()
+            .h(28.0)
+            .pl(10.0)
+            .pr(10.0 + SCROLLBAR_GUTTER)
+            .gap(8.0)
+            .center_y()
+            .radius(6.0)
+            .fill(with_alpha(p.sunk, if s.dark { 0.85 } else { 0.92 }))
+            .border(1.0, with_alpha(p.line_soft, 0.50))
+            .child(
+                el().grow(1.6)
+                    .shrink()
+                    .min_w(96.0)
+                    .pl(4.0)
+                    .child(
+                        text("Site Total")
+                            .font(TY_LABEL)
+                            .color(rgba(p.ink))
+                            .truncate(),
+                    ),
+            );
+        for (d, lbl) in DEPTH_LABELS.iter().enumerate() {
+            let cnt = site_depth_totals[d];
+            let w = if d == 5 { shelf_w } else { cell_w };
+            let is_col_sel = s.hub_arch_depth == Some(d) && s.hub_arch_template.is_none();
+            let fg = if is_col_sel {
+                rgba(p.sea)
+            } else if d == 5 && cnt > 0 {
+                rgba(p.coral)
+            } else if cnt > 0 {
+                rgba(p.ink)
+            } else {
+                with_alpha(p.muted, 0.6)
+            };
+            total_row = total_row.child(
+                el().key(format!("arch-total-d{d}"))
+                    .role("button")
+                    .label(format!("Filter Site Total at {lbl}"))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w(w)
+                    .h(22.0)
+                    .center()
+                    .radius(4.0)
+                    .fill(if is_col_sel {
+                        rgba(p.sea_soft)
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(rgba(p.panel))
+                    .on_press(move |s: &mut State| {
+                        let next = if s.hub_arch_depth == Some(d) && s.hub_arch_template.is_none() {
+                            None
+                        } else {
+                            Some(d)
+                        };
+                        s.set_hub_arch_filter(next, None);
+                    })
+                    .child(text(cnt.to_string()).font(TY_MONO_SM).color(fg)),
+            );
+        }
+        total_row = total_row.child(
+            el().w(total_w)
+                .center()
+                .child(text(tpl_pages_sum.to_string()).font(TY_MONO_SM).color(rgba(p.ink))),
+        );
+        if show_avg_col {
+            total_row = total_row.child(
+                el().w(avg_w).center().child(
+                    text(format!("D{avg_depth:.1}"))
+                        .font(TY_MONO_SM)
+                        .color(if avg_depth >= 3.5 {
+                            rgba(p.warn)
+                        } else {
+                            rgba(p.ink2)
+                        }),
+                ),
+            );
+        }
+        matrix_card = matrix_card.child(total_row);
+    }
 
     // Filtered Depth URLs Explorer Card
+    let arch_urls_sheet = sheet_depth_bucket_pages(
+        s.hub_arch_depth,
+        s.hub_arch_template.as_deref(),
+        &s.hub_arch_pages,
+    );
+    let arch_urls_spec = s.table_view_spec("hub-arch-urls");
+    let arch_urls_filtered = apply_table_view(&arch_urls_sheet, arch_urls_spec);
+
+    let mut arch_url_context_filters = Vec::new();
+    if let Some(d) = s.hub_arch_depth {
+        let lbl = DEPTH_LABELS.get(d).copied().unwrap_or("Depth");
+        arch_url_context_filters.push(("Depth Bucket".to_owned(), lbl.to_owned()));
+    }
+    if let Some(tpl) = &s.hub_arch_template {
+        arch_url_context_filters.push(("Template".to_owned(), tpl.clone()));
+    }
+
+    let url_count_label = if arch_urls_spec.has_user_controls() {
+        format!(
+            "{} of {} URLs",
+            arch_urls_filtered.matching_rows, arch_urls_filtered.total_rows
+        )
+    } else {
+        format!("{} URLs", s.hub_arch_pages.len())
+    };
     let filter_heading = match (s.hub_arch_depth, s.hub_arch_template.as_deref()) {
-        (None, None) => format!("All Depths ({} URLs)", s.hub_arch_pages.len()),
+        (None, None) => format!("All Depths ({url_count_label})"),
         (Some(d), None) => format!(
-            "{} · All Templates ({} URLs)",
+            "{} · All Templates ({url_count_label})",
             DEPTH_LABELS.get(d).copied().unwrap_or("Depth"),
-            s.hub_arch_pages.len()
         ),
-        (None, Some(tpl)) => format!("All Depths · {tpl} ({} URLs)", s.hub_arch_pages.len()),
+        (None, Some(tpl)) => format!("All Depths · {tpl} ({url_count_label})"),
         (Some(d), Some(tpl)) => format!(
-            "{} · {tpl} ({} URLs)",
+            "{} · {tpl} ({url_count_label})",
             DEPTH_LABELS.get(d).copied().unwrap_or("Depth"),
-            s.hub_arch_pages.len()
         ),
     };
     let has_filter = s.hub_arch_depth.is_some() || s.hub_arch_template.is_some();
@@ -837,25 +989,111 @@ fn render_architecture_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pan
     let show_words_col = vp.width >= 720.0;
 
     let mut urls_hdr = table_header_row("arch-urls-header", p)
-        .child(text("STATUS").font(TY_EYEBROW).color(rgba(p.muted)).w(68.0))
         .child(
-            text("URL")
-                .font(TY_EYEBROW)
-                .color(rgba(p.muted))
-                .grow(1.8)
-                .shrink()
-                .min_w(110.0),
+            table_ui::col_header_cell(
+                "arch-u",
+                "hub-arch-urls",
+                "Architecture URLs",
+                arch_urls_sheet.clone(),
+                0,
+                "STATUS",
+                false,
+                s,
+                p,
+            )
+            .w(76.0),
+        )
+        .child(
+            table_ui::col_header_cell(
+                "arch-u",
+                "hub-arch-urls",
+                "Architecture URLs",
+                arch_urls_sheet.clone(),
+                1,
+                "URL",
+                false,
+                s,
+                p,
+            )
+            .grow(1.8)
+            .shrink()
+            .min_w(110.0),
         );
     if show_tpl_col {
-        urls_hdr = urls_hdr.child(text("TEMPLATE").font(TY_EYEBROW).color(rgba(p.muted)).w(130.0));
+        urls_hdr = urls_hdr.child(
+            table_ui::col_header_cell(
+                "arch-u",
+                "hub-arch-urls",
+                "Architecture URLs",
+                arch_urls_sheet.clone(),
+                2,
+                "TEMPLATE",
+                false,
+                s,
+                p,
+            )
+            .w(130.0),
+        );
     }
     urls_hdr = urls_hdr
-        .child(text("DEPTH").font(TY_EYEBROW).color(rgba(p.muted)).w(58.0))
-        .child(text("TTFB").font(TY_EYEBROW).color(rgba(p.muted)).w(62.0));
+        .child(
+            table_ui::col_header_cell(
+                "arch-u",
+                "hub-arch-urls",
+                "Architecture URLs",
+                arch_urls_sheet.clone(),
+                3,
+                "DEPTH",
+                true,
+                s,
+                p,
+            )
+            .w(72.0),
+        )
+        .child(
+            table_ui::col_header_cell(
+                "arch-u",
+                "hub-arch-urls",
+                "Architecture URLs",
+                arch_urls_sheet.clone(),
+                4,
+                "TTFB",
+                true,
+                s,
+                p,
+            )
+            .w(70.0),
+        );
     if show_words_col {
-        urls_hdr = urls_hdr.child(text("WORDS").font(TY_EYEBROW).color(rgba(p.muted)).w(58.0));
+        urls_hdr = urls_hdr.child(
+            table_ui::col_header_cell(
+                "arch-u",
+                "hub-arch-urls",
+                "Architecture URLs",
+                arch_urls_sheet.clone(),
+                5,
+                "WORDS",
+                true,
+                s,
+                p,
+            )
+            .w(72.0),
+        );
     }
-    urls_hdr = urls_hdr.child(text("ISSUES").font(TY_EYEBROW).color(rgba(p.muted)).w(62.0));
+    urls_hdr = urls_hdr.child(
+        table_ui::col_header_cell(
+            "arch-u",
+            "hub-arch-urls",
+            "Architecture URLs",
+            arch_urls_sheet.clone(),
+            6,
+            "ISSUES",
+            true,
+            s,
+            p,
+        )
+        .w(74.0),
+    );
 
     let mut url_rows = col().w_full().gap(2.0);
     if s.hub_arch_pages.is_empty() {
@@ -874,15 +1112,26 @@ fn render_architecture_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pan
             .map(|(_, plate)| plate.key("mascot-arch-urls-empty")),
             p,
         ));
+    } else if arch_urls_filtered.matching_row_indices.is_empty() {
+        url_rows = url_rows.child(empty_state_card(
+            "arch-urls-filtered-empty",
+            "No URLs match the active column filters.",
+            "Remove one of the filter chips above or adjust the column filter settings.",
+            false,
+            p,
+        ));
     } else {
         let divider = with_alpha(p.line_soft, 0.35);
-        for (idx, page) in s.hub_arch_pages.iter().enumerate() {
-            if idx > 0 {
+        for (disp_idx, &orig_idx) in arch_urls_filtered.matching_row_indices.iter().enumerate() {
+            let Some(page) = s.hub_arch_pages.get(orig_idx) else {
+                continue;
+            };
+            if disp_idx > 0 {
                 url_rows = url_rows.child(el().w_full().h(1.0).fill(divider));
             }
             url_rows = url_rows.child(arch_url_row(
                 s,
-                idx,
+                orig_idx,
                 page,
                 show_tpl_col,
                 show_words_col,
@@ -918,12 +1167,17 @@ fn render_architecture_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pan
         );
     }
 
-    let urls_export = export_ui::chart_export_bar(
+    let urls_export = table_ui::table_controls_bar(
         "exp-arch-urls",
+        "hub-arch-urls",
+        "Architecture URLs",
+        arch_urls_sheet.clone(),
         ChartExportKind::DepthBucketPages {
             depth_bucket: s.hub_arch_depth,
             template_id: s.hub_arch_template.clone(),
         },
+        arch_url_context_filters,
+        s,
         p,
     );
 
@@ -955,9 +1209,22 @@ fn render_architecture_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pan
                 .child(urls_head_left)
                 .child(urls_export),
         )
-        .child(quick_pills)
-        .child(urls_hdr)
-        .child(urls_list_el);
+        .child(quick_pills);
+
+    if let Some(strip) = table_ui::active_filters_strip(
+        "arch-u",
+        "hub-arch-urls",
+        "Architecture URLs",
+        arch_urls_sheet,
+        arch_urls_filtered.total_rows,
+        arch_urls_filtered.matching_rows,
+        s,
+        p,
+    ) {
+        urls_card = urls_card.child(strip);
+    }
+
+    urls_card = urls_card.child(urls_hdr).child(urls_list_el);
 
     if !stacked_outer {
         urls_card = urls_card.grow(1.0).shrink().min_h(0.0);
@@ -1032,7 +1299,7 @@ fn arch_url_row(
         .on_press(move |s: &mut State| {
             s.open_page_in_pane(pane, pid, OpenHint::Auto);
         })
-        .child(el().w(68.0).child(status_badge(
+        .child(el().w(76.0).child(status_badge(
             page.status_code,
             page.redirect_hops,
             p,
@@ -1066,7 +1333,7 @@ fn arch_url_row(
     }
 
     r = r
-        .child(el().w(58.0).child(depth_badge(
+        .child(el().w(72.0).child(depth_badge(
             &depth_lbl,
             is_shelf,
             page.depth >= 4,
@@ -1076,7 +1343,7 @@ fn arch_url_row(
             text(format!("{}ms", page.response_time_ms))
                 .font(TY_MONO_SM)
                 .color(ttfb_color)
-                .w(62.0),
+                .w(70.0),
         );
 
     if show_words_col {
@@ -1084,11 +1351,11 @@ fn arch_url_row(
             text(format!("{}w", page.word_count))
                 .font(TY_MONO_SM)
                 .color(rgba(p.muted))
-                .w(58.0),
+                .w(72.0),
         );
     }
 
-    r.child(text(iss_txt).font(TY_MONO_SM).color(iss_color).w(62.0))
+    r.child(text(iss_txt).font(TY_MONO_SM).color(iss_color).w(74.0))
 }
 
 // =============================================================================
@@ -1187,6 +1454,10 @@ fn render_templates_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: 
             .child(row().w_full().gap(8.0).child(kpi_schema).child(kpi_crit))
     };
 
+    let tpl_sheet = sheet_templates(&s.sounding);
+    let tpl_spec = s.table_view_spec("hub-templates");
+    let tpl_filtered = apply_table_view(&tpl_sheet, tpl_spec);
+
     let header_card = card_col("hub-templates-header", s.dark, p)
         .w_full()
         .padding(vp.card_pad())
@@ -1198,97 +1469,205 @@ fn render_templates_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: 
                 .center_y()
                 .justify_between()
                 .child(calm_heading("Templates Directory", p))
-                .child(export_ui::chart_export_bar(
+                .child(table_ui::table_controls_bar(
                     "exp-hub-templates",
+                    "hub-templates",
+                    "Templates Directory",
+                    tpl_sheet.clone(),
                     ChartExportKind::Templates,
+                    Vec::new(),
+                    s,
                     p,
                 )),
         )
         .child(kpis);
 
-    // Sort templates preserving original index for consistent color dots
-    let mut sorted: Vec<(usize, &TemplateColumn)> = templates.iter().enumerate().collect();
-    sorted.sort_by(|(_, a), (_, b)| {
-        let ord = match s.hub_templates_sort {
-            TemplateSortCol::Pages => a.total_pages.cmp(&b.total_pages),
-            TemplateSortCol::Depth => a
-                .avg_depth
-                .partial_cmp(&b.avg_depth)
-                .unwrap_or(std::cmp::Ordering::Equal),
-            TemplateSortCol::Ttfb => a.avg_response_ms.cmp(&b.avg_response_ms),
-            TemplateSortCol::Words => a.avg_word_count.cmp(&b.avg_word_count),
-            TemplateSortCol::Schema => a
-                .contract
-                .schema_ok_pct
-                .partial_cmp(&b.contract.schema_ok_pct)
-                .unwrap_or(std::cmp::Ordering::Equal),
-            TemplateSortCol::Issues => (a.critical_pages, a.warning_pages)
-                .cmp(&(b.critical_pages, b.warning_pages)),
-            TemplateSortCol::Health => template_health_score(a)
-                .partial_cmp(&template_health_score(b))
-                .unwrap_or(std::cmp::Ordering::Equal),
+    // Filter via apply_table_view; use spec.sort when set, else keep hub_templates_sort order.
+    let mut sorted: Vec<(usize, &TemplateColumn)> = tpl_filtered
+        .matching_row_indices
+        .iter()
+        .filter_map(|&idx| templates.get(idx).map(|t| (idx, t)))
+        .collect();
+    if tpl_spec.sort.is_none() {
+        sorted.sort_by(|(_, a), (_, b)| {
+            let ord = match s.hub_templates_sort {
+                TemplateSortCol::Pages => a.total_pages.cmp(&b.total_pages),
+                TemplateSortCol::Depth => a
+                    .avg_depth
+                    .partial_cmp(&b.avg_depth)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+                TemplateSortCol::Ttfb => a.avg_response_ms.cmp(&b.avg_response_ms),
+                TemplateSortCol::Words => a.avg_word_count.cmp(&b.avg_word_count),
+                TemplateSortCol::Schema => a
+                    .contract
+                    .schema_ok_pct
+                    .partial_cmp(&b.contract.schema_ok_pct)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+                TemplateSortCol::Issues => (a.critical_pages, a.warning_pages)
+                    .cmp(&(b.critical_pages, b.warning_pages)),
+                TemplateSortCol::Health => template_health_score(a)
+                    .partial_cmp(&template_health_score(b))
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            };
+            let ord = if s.hub_templates_desc { ord.reverse() } else { ord };
+            ord.then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
+    let show_words = vp.width >= 880.0;
+    let show_schema = vp.width >= 680.0;
+    let show_micro_bars = vp.width >= 1100.0;
+    let show_cutaway_cue = vp.width >= 820.0;
+    let pages_w = if vp.width < 760.0 { 76.0 } else { 96.0 };
+    let depth_w = 72.0;
+    let ttfb_w = 70.0;
+    let words_w = 74.0;
+    let schema_w = if show_micro_bars { 196.0 } else { 82.0 };
+    let issues_w = if vp.width < 760.0 { 78.0 } else { 88.0 };
+
+    let sort_hdr = |key: &'static str,
+                    lbl: &'static str,
+                    col_id: TemplateSortCol,
+                    sheet_col: Option<(usize, &'static str)>,
+                    width: f32| {
+        let is_sorted = match (&tpl_spec.sort, sheet_col) {
+            (Some(st), Some((c_idx, _))) => st.column_index == c_idx,
+            (Some(_), None) => false,
+            (None, _) => s.hub_templates_sort == col_id,
         };
-        let ord = if s.hub_templates_desc { ord.reverse() } else { ord };
-        ord.then_with(|| a.id.cmp(&b.id))
-    });
-
-    let show_words = vp.width >= 820.0;
-    let show_schema = vp.width >= 660.0;
-    let show_micro_bars = vp.width >= 1060.0;
-    let show_cutaway_cue = vp.width >= 760.0;
-    let pages_w = if vp.width < 720.0 { 76.0 } else { 96.0 };
-    let issues_w = if vp.width < 720.0 { 74.0 } else { 88.0 };
-
-    let sort_hdr = |key: &'static str, lbl: &'static str, col_id: TemplateSortCol, width: f32| {
-        let active = s.hub_templates_sort == col_id;
-        let display = if active {
-            format!("{lbl} {}", if s.hub_templates_desc { "v" } else { "^" })
+        let is_desc = match &tpl_spec.sort {
+            Some(st) => st.descending,
+            None => s.hub_templates_desc,
+        };
+        let display = if is_sorted {
+            format!("{lbl} {}", if is_desc { "v" } else { "^" })
         } else {
             lbl.to_owned()
         };
-        el().key(key)
+        let sort_btn = row()
+            .key(key)
             .role("button")
             .label(format!("Sort templates by {lbl}"))
             .focusable(true)
+            .press_on_return()
             .cursor(Cursor::Pointer)
-            .w(width)
-            .h(22.0)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .h(20.0)
+            .px(2.0)
             .center_y()
-            .px(4.0)
             .radius(4.0)
-            .fill(if active {
-                rgba(p.sea_soft)
-            } else {
-                Color::TRANSPARENT
+            .hover_fill(with_alpha(p.sea_soft, 0.75))
+            .on_press(move |s: &mut State| {
+                s.set_hub_templates_sort(col_id);
+                if let Some((c_idx, c_name)) = sheet_col {
+                    let desc = s.hub_templates_desc;
+                    s.set_table_sort("hub-templates", c_idx, c_name, desc);
+                } else {
+                    s.clear_table_sort("hub-templates");
+                }
             })
-            .hover_fill(rgba(p.panel))
-            .on_press(move |s: &mut State| s.set_hub_templates_sort(col_id))
             .child(
                 text(display)
                     .font(TY_EYEBROW)
-                    .color(if active { rgba(p.sea) } else { rgba(p.muted) }),
-            )
+                    .color(if is_sorted { rgba(p.sea) } else { rgba(p.muted) })
+                    .truncate(),
+            );
+
+        let mut cell = row().w(width).gap(2.0).center_y().min_w(0.0).child(sort_btn);
+        if let Some((c_idx, c_name)) = sheet_col {
+            let is_filtered = tpl_spec.column_filter(c_idx).is_some();
+            let funnel_fg = if is_filtered {
+                rgba(p.ink)
+            } else {
+                with_alpha(p.muted, 0.72)
+            };
+            let sheet_clone = tpl_sheet.clone();
+            cell = cell.child(
+                el().key(format!("hub-tpl-filt-c{c_idx}"))
+                    .role("button")
+                    .label(format!("Filter column {c_name}"))
+                    .focusable(true)
+                    .press_on_return()
+                    .cursor(Cursor::Pointer)
+                    .size(18.0, 18.0)
+                    .center()
+                    .radius(4.0)
+                    .fill(if is_filtered {
+                        rgba(p.gold_soft)
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .border(
+                        if is_filtered { 1.0 } else { 0.0 },
+                        if is_filtered {
+                            rgba(p.gold)
+                        } else {
+                            Color::TRANSPARENT
+                        },
+                    )
+                    .hover_fill(rgba(p.sea_soft))
+                    .on_press(move |st: &mut State| {
+                        st.open_table_filter_modal(
+                            "hub-templates".to_owned(),
+                            "Templates Directory".to_owned(),
+                            sheet_clone.clone(),
+                            c_idx,
+                        );
+                    })
+                    .child(table_ui::icon_funnel(10.0, funnel_fg)),
+            );
+        }
+        cell
     };
 
     let mut tbl_hdr = table_header_row("hub-templates-table-header", p)
         .child(
-            text("TEMPLATE")
-                .font(TY_EYEBROW)
-                .color(rgba(p.muted))
-                .grow(1.5)
-                .shrink()
-                .min_w(100.0),
+            table_ui::col_header_cell(
+                "hub-tpl",
+                "hub-templates",
+                "Templates Directory",
+                tpl_sheet.clone(),
+                0,
+                "TEMPLATE",
+                false,
+                s,
+                p,
+            )
+            .grow(1.5)
+            .shrink()
+            .min_w(86.0),
         )
-        .child(sort_hdr("tpl-sort-pages", "PAGES", TemplateSortCol::Pages, pages_w))
-        .child(sort_hdr("tpl-sort-depth", "DEPTH", TemplateSortCol::Depth, 60.0))
-        .child(sort_hdr("tpl-sort-ttfb", "TTFB", TemplateSortCol::Ttfb, 64.0));
+        .child(sort_hdr(
+            "tpl-sort-pages",
+            "PAGES",
+            TemplateSortCol::Pages,
+            Some((1, "Pages")),
+            pages_w,
+        ))
+        .child(sort_hdr(
+            "tpl-sort-depth",
+            "DEPTH",
+            TemplateSortCol::Depth,
+            Some((3, "Avg Depth")),
+            depth_w,
+        ))
+        .child(sort_hdr(
+            "tpl-sort-ttfb",
+            "TTFB",
+            TemplateSortCol::Ttfb,
+            Some((4, "Avg TTFB (ms)")),
+            ttfb_w,
+        ));
 
     if show_words {
         tbl_hdr = tbl_hdr.child(sort_hdr(
             "tpl-sort-words",
             "WORDS",
             TemplateSortCol::Words,
-            66.0,
+            Some((5, "Avg Words")),
+            words_w,
         ));
     }
 
@@ -1301,20 +1680,33 @@ fn render_templates_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: 
                 "SCHEMA"
             },
             TemplateSortCol::Schema,
-            if show_micro_bars { 196.0 } else { 76.0 },
+            Some((12, "Schema OK %")),
+            schema_w,
         ));
     }
 
     tbl_hdr = tbl_hdr
-        .child(sort_hdr("tpl-sort-issues", "ISSUES", TemplateSortCol::Issues, issues_w))
-        .child(sort_hdr("tpl-sort-health", "HEALTH", TemplateSortCol::Health, 64.0));
+        .child(sort_hdr(
+            "tpl-sort-issues",
+            "ISSUES",
+            TemplateSortCol::Issues,
+            Some((6, "Critical")),
+            issues_w,
+        ))
+        .child(sort_hdr(
+            "tpl-sort-health",
+            "HEALTH",
+            TemplateSortCol::Health,
+            None,
+            64.0,
+        ));
 
     if show_cutaway_cue {
         tbl_hdr = tbl_hdr.child(el().w(72.0));
     }
 
     let mut rows_col = col().w_full().gap(2.0);
-    if sorted.is_empty() {
+    if templates.is_empty() {
         rows_col = rows_col.child(empty_state_card(
             "hub-templates-empty",
             "No URL templates discovered.",
@@ -1322,10 +1714,18 @@ fn render_templates_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: 
             false,
             p,
         ));
+    } else if sorted.is_empty() {
+        rows_col = rows_col.child(empty_state_card(
+            "hub-templates-filtered-empty",
+            "No templates match the active column filters.",
+            "Clear or adjust filters above to inspect all discovered templates.",
+            false,
+            p,
+        ));
     } else {
         let divider = with_alpha(p.line_soft, 0.35);
-        for (idx, (orig_idx, tpl)) in sorted.into_iter().enumerate() {
-            if idx > 0 {
+        for (disp_idx, (orig_idx, tpl)) in sorted.into_iter().enumerate() {
+            if disp_idx > 0 {
                 rows_col = rows_col.child(el().w_full().h(1.0).fill(divider));
             }
             let tid = tpl.id.clone();
@@ -1336,7 +1736,7 @@ fn render_templates_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: 
             let mut name_col = col()
                 .grow(1.5)
                 .shrink()
-                .min_w(100.0)
+                .min_w(86.0)
                 .gap(1.5)
                 .child(
                     row()
@@ -1388,19 +1788,19 @@ fn render_templates_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: 
 
             let contract_cell = if show_micro_bars {
                 row()
-                    .w(196.0)
+                    .w(schema_w)
                     .gap(6.0)
                     .center_y()
                     .child(micro_pct_bar("Sch", tpl.contract.schema_ok_pct, p))
                     .child(micro_pct_bar("Alt", tpl.contract.alt_text_ok_pct, p))
                     .child(micro_pct_bar("Ttl", tpl.contract.title_ok_pct, p))
             } else {
-                el().w(76.0)
+                el().w(schema_w)
                     .child(micro_pct_bar("Sch", tpl.contract.schema_ok_pct, p))
             };
 
             let mut r = row()
-                .key(format!("hub-tpl-row-{idx}"))
+                .key(format!("hub-tpl-row-{orig_idx}"))
                 .role("button")
                 .label(format!("Open template cutaway for {}", tpl.label))
                 .focusable(true)
@@ -1435,7 +1835,7 @@ fn render_templates_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: 
                         } else {
                             rgba(p.ink2)
                         })
-                        .w(60.0),
+                        .w(depth_w),
                 )
                 .child(
                     text(format!("{}ms", tpl.avg_response_ms))
@@ -1447,7 +1847,7 @@ fn render_templates_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: 
                         } else {
                             rgba(p.ink2)
                         })
-                        .w(64.0),
+                        .w(ttfb_w),
                 );
 
             if show_words {
@@ -1455,7 +1855,7 @@ fn render_templates_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: 
                     text(format!("{}w", tpl.avg_word_count))
                         .font(TY_MONO_SM)
                         .color(rgba(p.muted))
-                        .w(66.0),
+                        .w(words_w),
                 );
             }
 
@@ -1485,19 +1885,32 @@ fn render_templates_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: 
         }
     }
 
-    let table_card = card_col("hub-templates-table-card", s.dark, p)
+    let mut table_card = card_col("hub-templates-table-card", s.dark, p)
         .w_full()
         .grow(1.0)
         .shrink()
         .min_h(180.0)
         .padding(vp.card_pad())
-        .gap(8.0)
-        .child(tbl_hdr)
-        .child(vscroll_keyed(
-            rows_col.w_full().grow(1.0).shrink().min_h(0.0),
-            pane_scroll_key("hub-templates-scroll", pane),
-            p,
-        ));
+        .gap(8.0);
+
+    if let Some(strip) = table_ui::active_filters_strip(
+        "hub-tpl",
+        "hub-templates",
+        "Templates Directory",
+        tpl_sheet,
+        tpl_filtered.total_rows,
+        tpl_filtered.matching_rows,
+        s,
+        p,
+    ) {
+        table_card = table_card.child(strip);
+    }
+
+    table_card = table_card.child(tbl_hdr).child(vscroll_keyed(
+        rows_col.w_full().grow(1.0).shrink().min_h(0.0),
+        pane_scroll_key("hub-templates-scroll", pane),
+        p,
+    ));
 
     col()
         .w_full()
@@ -1555,59 +1968,118 @@ fn render_issues_hub(
         })
     };
 
-    let filter_bar = card_col("hub-issues-toolbar", s.dark, p)
+    let causes_sheet = sheet_root_causes(&s.sounding);
+    let causes_base_spec = s.table_view_spec("hub-issues-causes");
+    let mut causes_merged_spec = causes_base_spec.clone();
+    if let Some(sev) = s.hub_issues_severity {
+        let sev_str = match sev {
+            IssueSeverity::Critical => "Critical",
+            IssueSeverity::Warning => "Warning",
+            IssueSeverity::Info => "Info",
+        }
+        .to_owned();
+        let already_exact = causes_merged_spec.column_filters.iter().any(|f| {
+            f.column_index == 1
+                && matches!(
+                    &f.op,
+                    ColumnFilterOp::OneOf(vals)
+                        if vals.len() == 1 && vals[0].eq_ignore_ascii_case(&sev_str)
+                )
+        });
+        if !already_exact {
+            causes_merged_spec.column_filters.push(ColumnFilter {
+                column_index: 1,
+                column_name: "Severity".to_owned(),
+                op: ColumnFilterOp::OneOf(vec![sev_str.clone()]),
+            });
+        }
+        causes_merged_spec = causes_merged_spec
+            .with_context_filters(vec![("Severity Filter".to_owned(), sev_str)]);
+    }
+
+    let causes_filtered = apply_table_view(&causes_sheet, &causes_merged_spec);
+    let filtered: Vec<&RootCause> = causes_filtered
+        .matching_row_indices
+        .iter()
+        .filter_map(|&idx| all_causes.get(idx))
+        .collect();
+
+    let sev_pills_row = row()
+        .gap(6.0)
+        .center_y()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .child(sev_pill(
+            "issues-filter-all",
+            format!("All ({total_causes})"),
+            None,
+            p.sea,
+            p.sea_soft,
+        ))
+        .child(sev_pill(
+            "issues-filter-critical",
+            format!("Critical ({crit_n})"),
+            Some(IssueSeverity::Critical),
+            p.coral,
+            p.coral_soft,
+        ))
+        .child(sev_pill(
+            "issues-filter-warning",
+            format!("Warning ({warn_n})"),
+            Some(IssueSeverity::Warning),
+            p.warn,
+            p.warn_soft,
+        ))
+        .child(sev_pill(
+            "issues-filter-info",
+            format!("Info ({info_n})"),
+            Some(IssueSeverity::Info),
+            p.sea,
+            p.sea_soft,
+        ));
+
+    let causes_controls = row()
+        .key("exp-hub-causes-table-controls")
+        .gap(5.0)
+        .center_y()
+        .child(table_ui::table_filter_trigger_btn(
+            "exp-hub-causes",
+            "hub-issues-causes",
+            "Ranked Root Causes".to_owned(),
+            causes_sheet.clone(),
+            causes_base_spec,
+            p,
+        ))
+        .child(export_ui::chart_export_bar_filtered(
+            "exp-hub-causes",
+            ChartExportKind::RootCauses,
+            causes_merged_spec,
+            p,
+        ));
+
+    let toolbar_top = if vp.width >= 680.0 {
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .justify_between()
+            .child(sev_pills_row)
+            .child(causes_controls)
+    } else {
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(sev_pills_row)
+            .child(causes_controls)
+    };
+
+    let mut filter_bar = card_col("hub-issues-toolbar", s.dark, p)
         .w_full()
         .px(vp.card_pad())
         .py(10.0)
         .gap(8.0)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .justify_between()
-                .child(
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .child(sev_pill(
-                            "issues-filter-all",
-                            format!("All ({total_causes})"),
-                            None,
-                            p.sea,
-                            p.sea_soft,
-                        ))
-                        .child(sev_pill(
-                            "issues-filter-critical",
-                            format!("Critical ({crit_n})"),
-                            Some(IssueSeverity::Critical),
-                            p.coral,
-                            p.coral_soft,
-                        ))
-                        .child(sev_pill(
-                            "issues-filter-warning",
-                            format!("Warning ({warn_n})"),
-                            Some(IssueSeverity::Warning),
-                            p.warn,
-                            p.warn_soft,
-                        ))
-                        .child(sev_pill(
-                            "issues-filter-info",
-                            format!("Info ({info_n})"),
-                            Some(IssueSeverity::Info),
-                            p.sea,
-                            p.sea_soft,
-                        )),
-                )
-                .child(export_ui::chart_export_bar(
-                    "exp-hub-causes",
-                    ChartExportKind::RootCauses,
-                    p,
-                )),
-        )
+        .child(toolbar_top)
         .child(
             text(format!(
                 "{total_causes} folded root causes covering {total_symptoms} page-level symptoms across {} templates",
@@ -1618,10 +2090,18 @@ fn render_issues_hub(
             .truncate(),
         );
 
-    let filtered: Vec<&RootCause> = all_causes
-        .iter()
-        .filter(|c| s.hub_issues_severity.is_none_or(|sev| c.severity == sev))
-        .collect();
+    if let Some(strip) = table_ui::active_filters_strip(
+        "hub-causes",
+        "hub-issues-causes",
+        "Ranked Root Causes",
+        causes_sheet,
+        causes_filtered.total_rows,
+        causes_filtered.matching_rows,
+        s,
+        p,
+    ) {
+        filter_bar = filter_bar.child(strip);
+    }
 
     let selected: Option<&RootCause> = s
         .selected_cause_id
@@ -1633,10 +2113,21 @@ fn render_issues_hub(
     // Left Column: Ranked Root Causes List
     let mut cause_list = col().w_full().gap(6.0);
     if filtered.is_empty() {
+        let (empty_title, empty_detail) = if causes_base_spec.has_user_controls() {
+            (
+                "Zero root causes match the active filters.",
+                "Clear column filters or switch severities to review all root causes.",
+            )
+        } else {
+            (
+                "Zero root causes match this severity filter.",
+                "Switch to All severities or review the Site X-Ray contract on the right.",
+            )
+        };
         cause_list = cause_list.child(empty_state_card_with_mascot(
             "hub-issues-empty",
-            "Zero root causes match this severity filter.",
-            "Switch to All severities or review the Site X-Ray contract on the right.",
+            empty_title,
+            empty_detail,
             true,
             mascot::slot_plate_if_enabled(
                 s.show_mascot,
@@ -2149,6 +2640,20 @@ fn issue_cause_xray_detail(
 
     // Clickable sample_urls / sample_page_ids list
     if !cause.sample_urls.is_empty() || !cause.sample_page_ids.is_empty() {
+        let export_tpl_scope = if is_sitewide {
+            None
+        } else {
+            Some(cause.template_id.clone())
+        };
+        let export_issue_scope = Some(cause.issue_code.clone());
+        let mut cause_url_ctx = Vec::new();
+        if let Some(tpl) = &export_tpl_scope {
+            cause_url_ctx.push(("Template".to_owned(), tpl.clone()));
+        }
+        cause_url_ctx.push(("Issue".to_owned(), human_issue_label(&cause.issue_code)));
+        let cause_url_view = TableViewSpec::default().with_context_filters(cause_url_ctx);
+        let sample_count = cause.sample_urls.len().max(cause.sample_page_ids.len());
+
         let mut samples_box = col()
             .key("hub-issue-samples-box")
             .w_full()
@@ -2160,17 +2665,39 @@ fn issue_cause_xray_detail(
             .child(
                 row()
                     .w_full()
+                    .gap(6.0)
                     .center_y()
                     .justify_between()
                     .child(
-                        text("SAMPLE AFFECTED URLS (click to inspect Page Detail)")
-                            .font(TY_EYEBROW)
-                            .color(rgba(p.muted)),
+                        text(if vp.width >= 1180.0 {
+                            "SAMPLE AFFECTED URLS (click to inspect)"
+                        } else {
+                            "SAMPLE AFFECTED URLS"
+                        })
+                        .font(TY_EYEBROW)
+                        .color(rgba(p.muted))
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
                     )
                     .child(
-                        text(format!("{} samples", cause.sample_urls.len().max(cause.sample_page_ids.len())))
-                            .font(TY_MONO_SM)
-                            .color(rgba(p.muted)),
+                        row()
+                            .gap(6.0)
+                            .center_y()
+                            .child(
+                                text(format!("{sample_count} samples"))
+                                    .font(TY_MONO_SM)
+                                    .color(rgba(p.muted)),
+                            )
+                            .child(export_ui::chart_export_bar_filtered(
+                                "exp-hub-cause-urls",
+                                ChartExportKind::UrlLedger {
+                                    template_scope: export_tpl_scope,
+                                    issue_scope: export_issue_scope,
+                                },
+                                cause_url_view,
+                                p,
+                            )),
                     ),
             );
 
@@ -2407,17 +2934,26 @@ fn contract_readout_box(
 
 fn render_outliers_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: PaneSlot) -> El {
     let mode = s.hub_outliers_mode;
-    let shown = s.hub_outliers_rows.len();
     let total = s.hub_outliers_total;
 
-    let export_kind = match mode {
-        OutliersHubMode::Slow => ChartExportKind::OutliersSlow,
-        OutliersHubMode::Deep => ChartExportKind::OutliersDeep,
-        OutliersHubMode::Broken => ChartExportKind::OutliersBroken,
-        OutliersHubMode::Redirects => ChartExportKind::OutliersRedirects,
-        OutliersHubMode::Thin => ChartExportKind::OutliersThin,
-        OutliersHubMode::MissingAlt => ChartExportKind::OutliersMissingAlt,
+    let (export_kind, mode_label) = match mode {
+        OutliersHubMode::Slow => (ChartExportKind::OutliersSlow, "Slow TTFB"),
+        OutliersHubMode::Deep => (ChartExportKind::OutliersDeep, "Deepest / D4+"),
+        OutliersHubMode::Broken => (ChartExportKind::OutliersBroken, "Broken 4xx/5xx"),
+        OutliersHubMode::Redirects => (ChartExportKind::OutliersRedirects, "3xx Redirects"),
+        OutliersHubMode::Thin => (ChartExportKind::OutliersThin, "Thin (<300w)"),
+        OutliersHubMode::MissingAlt => (ChartExportKind::OutliersMissingAlt, "Missing Alt"),
     };
+
+    let outliers_title = format!("Outliers · {mode_label}");
+    let outliers_sheet = sheet_outliers_pages(
+        &export_kind.display_label(),
+        Some(format!("{} of {} matching URLs", s.hub_outliers_rows.len(), total)),
+        &s.hub_outliers_rows,
+    );
+    let outliers_spec = s.table_view_spec("hub-outliers");
+    let outliers_filtered = apply_table_view(&outliers_sheet, outliers_spec);
+    let shown = outliers_filtered.matching_rows;
 
     let mode_tab = |key: &'static str,
                     lbl: String,
@@ -2600,9 +3136,14 @@ fn render_outliers_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: P
                             p.sunk,
                         )),
                 )
-                .child(export_ui::chart_export_bar(
+                .child(table_ui::table_controls_bar(
                     "exp-hub-outliers",
+                    "hub-outliers",
+                    outliers_title.clone(),
+                    outliers_sheet.clone(),
                     export_kind,
+                    vec![("Outliers View".to_owned(), mode_label.to_owned())],
+                    s,
                     p,
                 )),
         )
@@ -2617,21 +3158,94 @@ fn render_outliers_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: P
 
     let show_words = vp.width >= 720.0;
     let mut tbl_hdr = table_header_row("hub-outliers-table-header", p)
-        .child(text("STATUS").font(TY_EYEBROW).color(rgba(p.muted)).w(72.0))
         .child(
-            text("URL & TITLE")
-                .font(TY_EYEBROW)
-                .color(rgba(p.muted))
-                .grow(2.2)
-                .shrink()
-                .min_w(130.0),
+            table_ui::col_header_cell(
+                "hub-out",
+                "hub-outliers",
+                outliers_title.clone(),
+                outliers_sheet.clone(),
+                0,
+                "STATUS",
+                false,
+                s,
+                p,
+            )
+            .w(76.0),
         )
-        .child(text("DEPTH").font(TY_EYEBROW).color(rgba(p.muted)).w(58.0))
-        .child(text("TTFB").font(TY_EYEBROW).color(rgba(p.muted)).w(74.0));
+        .child(
+            table_ui::col_header_cell(
+                "hub-out",
+                "hub-outliers",
+                outliers_title.clone(),
+                outliers_sheet.clone(),
+                1,
+                "URL & TITLE",
+                false,
+                s,
+                p,
+            )
+            .grow(2.2)
+            .shrink()
+            .min_w(130.0),
+        )
+        .child(
+            table_ui::col_header_cell(
+                "hub-out",
+                "hub-outliers",
+                outliers_title.clone(),
+                outliers_sheet.clone(),
+                2,
+                "DEPTH",
+                true,
+                s,
+                p,
+            )
+            .w(72.0),
+        )
+        .child(
+            table_ui::col_header_cell(
+                "hub-out",
+                "hub-outliers",
+                outliers_title.clone(),
+                outliers_sheet.clone(),
+                3,
+                "TTFB",
+                true,
+                s,
+                p,
+            )
+            .w(74.0),
+        );
     if show_words {
-        tbl_hdr = tbl_hdr.child(text("WORDS").font(TY_EYEBROW).color(rgba(p.muted)).w(68.0));
+        tbl_hdr = tbl_hdr.child(
+            table_ui::col_header_cell(
+                "hub-out",
+                "hub-outliers",
+                outliers_title.clone(),
+                outliers_sheet.clone(),
+                4,
+                "WORDS",
+                true,
+                s,
+                p,
+            )
+            .w(74.0),
+        );
     }
-    tbl_hdr = tbl_hdr.child(text("ISSUES").font(TY_EYEBROW).color(rgba(p.muted)).w(78.0));
+    tbl_hdr = tbl_hdr.child(
+        table_ui::col_header_cell(
+            "hub-out",
+            "hub-outliers",
+            outliers_title.clone(),
+            outliers_sheet.clone(),
+            5,
+            "ISSUES",
+            true,
+            s,
+            p,
+        )
+        .w(80.0),
+    );
 
     let mut rows_col = col().w_full().gap(2.0);
     if s.hub_outliers_rows.is_empty() {
@@ -2676,14 +3290,25 @@ fn render_outliers_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: P
             .map(|(_, plate)| plate.key("mascot-hub-outliers-empty")),
             p,
         ));
+    } else if outliers_filtered.matching_row_indices.is_empty() {
+        rows_col = rows_col.child(empty_state_card(
+            "hub-outliers-filtered-empty",
+            "No outlier URLs match the active column filters.",
+            "Remove one of the filter chips above or adjust the column filter settings.",
+            false,
+            p,
+        ));
     } else {
         let divider = with_alpha(p.line_soft, 0.35);
-        for (idx, row_item) in s.hub_outliers_rows.iter().enumerate() {
-            if idx > 0 {
+        for (disp_idx, &orig_idx) in outliers_filtered.matching_row_indices.iter().enumerate() {
+            let Some(row_item) = s.hub_outliers_rows.get(orig_idx) else {
+                continue;
+            };
+            if disp_idx > 0 {
                 rows_col = rows_col.child(el().w_full().h(1.0).fill(divider));
             }
             rows_col = rows_col.child(outlier_triage_row(
-                idx,
+                orig_idx,
                 row_item,
                 mode,
                 show_words,
@@ -2693,19 +3318,32 @@ fn render_outliers_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: P
         }
     }
 
-    let table_card = card_col("hub-outliers-table-card", s.dark, p)
+    let mut table_card = card_col("hub-outliers-table-card", s.dark, p)
         .w_full()
         .grow(1.0)
         .shrink()
         .min_h(180.0)
         .padding(vp.card_pad())
-        .gap(8.0)
-        .child(tbl_hdr)
-        .child(vscroll_keyed(
-            rows_col.w_full().grow(1.0).shrink().min_h(0.0),
-            pane_scroll_key("hub-outliers-scroll", pane),
-            p,
-        ));
+        .gap(8.0);
+
+    if let Some(strip) = table_ui::active_filters_strip(
+        "hub-out",
+        "hub-outliers",
+        outliers_title,
+        outliers_sheet,
+        outliers_filtered.total_rows,
+        outliers_filtered.matching_rows,
+        s,
+        p,
+    ) {
+        table_card = table_card.child(strip);
+    }
+
+    table_card = table_card.child(tbl_hdr).child(vscroll_keyed(
+        rows_col.w_full().grow(1.0).shrink().min_h(0.0),
+        pane_scroll_key("hub-outliers-scroll", pane),
+        p,
+    ));
 
     col()
         .w_full()
@@ -2784,7 +3422,7 @@ fn outlier_triage_row(
         .on_press(move |s: &mut State| {
             s.open_page_in_pane(pane, pid, OpenHint::Auto);
         })
-        .child(el().w(72.0).child(status_badge(
+        .child(el().w(76.0).child(status_badge(
             item.status_code,
             item.redirect_hops,
             p,
@@ -2803,7 +3441,7 @@ fn outlier_triage_row(
                 )
                 .child(text(sub_title).font(TY_MONO_SM).color(sub_color).truncate()),
         )
-        .child(el().w(58.0).child(depth_badge(
+        .child(el().w(72.0).child(depth_badge(
             &format!("D{}", item.depth),
             item.status_code >= 400,
             item.depth >= 4,
@@ -2821,11 +3459,11 @@ fn outlier_triage_row(
             text(format!("{}w", item.word_count))
                 .font(TY_MONO_SM)
                 .color(words_color)
-                .w(68.0),
+                .w(74.0),
         );
     }
 
-    r.child(el().w(78.0).child(issues_pill))
+    r.child(el().w(80.0).child(issues_pill))
 }
 
 // =============================================================================
@@ -2840,56 +3478,73 @@ fn render_signals_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: Pa
     let lat_denom = lat_total.max(1) as f32;
     let bucket_colors = [p.good, p.sea, p.sea, p.warn, p.coral];
 
+    let lat_sheet = sheet_latency_histogram(report);
+    let lat_spec = s.table_view_spec("hub-signals-latency");
+    let lat_filtered = apply_table_view(&lat_sheet, lat_spec);
+
     // Left Top Card: TTFB Latency Distribution
     let mut lat_bars = col().w_full().gap(6.0);
-    for (i, &cnt) in lat.buckets.iter().enumerate() {
-        let pct = (cnt as f32 / lat_denom) * 100.0;
-        let bar_frac = if cnt == 0 {
-            0.015
-        } else {
-            (cnt as f32 / lat_max).clamp(0.04, 1.0)
-        };
-        let empty_frac = (1.0 - bar_frac).max(0.0);
-        let fill_c = if cnt == 0 {
-            with_alpha(p.line_soft, 0.45)
-        } else {
-            rgba(bucket_colors[i])
-        };
-
+    if lat_filtered.matching_row_indices.is_empty() {
         lat_bars = lat_bars.child(
-            row()
-                .key(format!("signals-ttfb-bucket-{i}"))
-                .w_full()
-                .h(20.0)
-                .gap(8.0)
-                .center_y()
-                .child(
-                    text(LATENCY_LABELS[i])
-                        .font(TY_MONO_SM)
-                        .color(rgba(p.ink2))
-                        .w(72.0),
-                )
-                .child(
-                    row()
-                        .grow(1.0)
-                        .h(10.0)
-                        .radius(4.0)
-                        .fill(rgba(p.sunk))
-                        .border(1.0, with_alpha(p.line_soft, 0.45))
-                        .child(el().grow(bar_frac).h_full().radius(3.0).fill(fill_c))
-                        .child(el().grow(empty_frac).h_full()),
-                )
-                .child(
-                    text(format!("{cnt} ({pct:.0}%)"))
-                        .font(TY_MONO_SM)
-                        .color(if cnt > 0 && i >= 3 {
-                            rgba(bucket_colors[i])
-                        } else {
-                            rgba(p.muted)
-                        })
-                        .w(74.0),
-                ),
+            text("No TTFB latency buckets match the active filters.")
+                .key("signals-ttfb-filtered-empty")
+                .font(TY_MONO_SM)
+                .color(rgba(p.muted))
+                .py(6.0),
         );
+    } else {
+        for &i in &lat_filtered.matching_row_indices {
+            let Some(&cnt) = lat.buckets.get(i) else {
+                continue;
+            };
+            let pct = (cnt as f32 / lat_denom) * 100.0;
+            let bar_frac = if cnt == 0 {
+                0.015
+            } else {
+                (cnt as f32 / lat_max).clamp(0.04, 1.0)
+            };
+            let empty_frac = (1.0 - bar_frac).max(0.0);
+            let fill_c = if cnt == 0 {
+                with_alpha(p.line_soft, 0.45)
+            } else {
+                rgba(bucket_colors[i])
+            };
+
+            lat_bars = lat_bars.child(
+                row()
+                    .key(format!("signals-ttfb-bucket-{i}"))
+                    .w_full()
+                    .h(20.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(LATENCY_LABELS[i])
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.ink2))
+                            .w(72.0),
+                    )
+                    .child(
+                        row()
+                            .grow(1.0)
+                            .h(10.0)
+                            .radius(4.0)
+                            .fill(rgba(p.sunk))
+                            .border(1.0, with_alpha(p.line_soft, 0.45))
+                            .child(el().grow(bar_frac).h_full().radius(3.0).fill(fill_c))
+                            .child(el().grow(empty_frac).h_full()),
+                    )
+                    .child(
+                        text(format!("{cnt} ({pct:.0}%)"))
+                            .font(TY_MONO_SM)
+                            .color(if cnt > 0 && i >= 3 {
+                                rgba(bucket_colors[i])
+                            } else {
+                                rgba(p.muted)
+                            })
+                            .w(74.0),
+                    ),
+            );
+        }
     }
 
     // Compact per-template TTFB comparison
@@ -2937,7 +3592,7 @@ fn render_signals_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: Pa
         );
     }
 
-    let inline_signal_badges = vp.width >= 1220.0;
+    let inline_signal_badges = vp.width >= 1440.0;
     let p50_badge = small_tag(format!("p50 {}ms", lat.p50_ms), p.sea, p.sea_soft);
     let p95_badge = small_tag(
         format!("p95 {}ms", lat.p95_ms),
@@ -2947,6 +3602,17 @@ fn render_signals_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: Pa
         } else {
             p.warn_soft
         },
+    );
+
+    let lat_controls = table_ui::table_controls_bar(
+        "exp-hub-ttfb",
+        "hub-signals-latency",
+        "TTFB Latency Distribution",
+        lat_sheet.clone(),
+        ChartExportKind::LatencyHistogram,
+        Vec::new(),
+        s,
+        p,
     );
 
     let mut ttfb_card = card_col("hub-signals-ttfb-card", s.dark, p)
@@ -2970,11 +3636,7 @@ fn render_signals_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: Pa
                         .center_y()
                         .child(p50_badge)
                         .child(p95_badge)
-                        .child(export_ui::chart_export_bar(
-                            "exp-hub-ttfb",
-                            ChartExportKind::LatencyHistogram,
-                            p,
-                        )),
+                        .child(lat_controls),
                 ),
         );
     } else {
@@ -2986,13 +3648,22 @@ fn render_signals_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: Pa
                     .center_y()
                     .justify_between()
                     .child(calm_heading("TTFB Latency Distribution", p))
-                    .child(export_ui::chart_export_bar(
-                        "exp-hub-ttfb",
-                        ChartExportKind::LatencyHistogram,
-                        p,
-                    )),
+                    .child(lat_controls),
             )
             .child(row().gap(6.0).center_y().child(p50_badge).child(p95_badge));
+    }
+
+    if let Some(strip) = table_ui::active_filters_strip(
+        "sig-lat",
+        "hub-signals-latency",
+        "TTFB Latency Distribution",
+        lat_sheet,
+        lat_filtered.total_rows,
+        lat_filtered.matching_rows,
+        s,
+        p,
+    ) {
+        ttfb_card = ttfb_card.child(strip);
     }
 
     let ttfb_card = ttfb_card
@@ -3040,6 +3711,9 @@ fn render_signals_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: Pa
     let wb = &report.word_breakdown;
     let w_total = wb.thin_under_300 + wb.standard_300_1000 + wb.long_over_1000;
     let w_denom = w_total.max(1) as f32;
+    let words_sheet = sheet_content_depth(report);
+    let words_spec = s.table_view_spec("hub-signals-content");
+    let words_filtered = apply_table_view(&words_sheet, words_spec);
 
     let mut stacked_word_bar = row()
         .w_full()
@@ -3075,38 +3749,51 @@ fn render_signals_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: Pa
         ("Long (1000w+)", wb.long_over_1000, p.good),
     ];
     let mut word_rows = col().w_full().gap(6.0);
-    for (idx, (lbl, cnt, accent)) in word_buckets.into_iter().enumerate() {
-        let pct = (cnt as f32 / w_denom) * 100.0;
-        let fill_f = if cnt == 0 {
-            0.015
-        } else {
-            (cnt as f32 / w_denom).clamp(0.04, 1.0)
-        };
+    if words_filtered.matching_row_indices.is_empty() {
         word_rows = word_rows.child(
-            row()
-                .key(format!("signals-word-bucket-{idx}"))
-                .w_full()
-                .h(20.0)
-                .gap(8.0)
-                .center_y()
-                .child(el().size(8.0, 8.0).radius(4.0).fill(rgba(accent)))
-                .child(text(lbl).font(TY_MONO_SM).color(rgba(p.ink2)).w(128.0))
-                .child(
-                    row()
-                        .grow(1.0)
-                        .h(8.0)
-                        .radius(4.0)
-                        .fill(rgba(p.sunk))
-                        .child(el().grow(fill_f).h_full().radius(4.0).fill(rgba(accent)))
-                        .child(el().grow((1.0 - fill_f).max(0.0)).h_full()),
-                )
-                .child(
-                    text(format!("{cnt} ({pct:.0}%)"))
-                        .font(TY_MONO_SM)
-                        .color(rgba(p.ink))
-                        .w(74.0),
-                ),
+            text("No word-depth buckets match the active filters.")
+                .key("signals-words-filtered-empty")
+                .font(TY_MONO_SM)
+                .color(rgba(p.muted))
+                .py(6.0),
         );
+    } else {
+        for &idx in &words_filtered.matching_row_indices {
+            let Some(&(lbl, cnt, accent)) = word_buckets.get(idx) else {
+                continue;
+            };
+            let pct = (cnt as f32 / w_denom) * 100.0;
+            let fill_f = if cnt == 0 {
+                0.015
+            } else {
+                (cnt as f32 / w_denom).clamp(0.04, 1.0)
+            };
+            word_rows = word_rows.child(
+                row()
+                    .key(format!("signals-word-bucket-{idx}"))
+                    .w_full()
+                    .h(20.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(el().size(8.0, 8.0).radius(4.0).fill(rgba(accent)))
+                    .child(text(lbl).font(TY_MONO_SM).color(rgba(p.ink2)).w(128.0))
+                    .child(
+                        row()
+                            .grow(1.0)
+                            .h(8.0)
+                            .radius(4.0)
+                            .fill(rgba(p.sunk))
+                            .child(el().grow(fill_f).h_full().radius(4.0).fill(rgba(accent)))
+                            .child(el().grow((1.0 - fill_f).max(0.0)).h_full()),
+                    )
+                    .child(
+                        text(format!("{cnt} ({pct:.0}%)"))
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.ink))
+                            .w(74.0),
+                    ),
+            );
+        }
     }
 
     let mut word_tpls: Vec<&TemplateColumn> = report.templates.iter().collect();
@@ -3152,6 +3839,17 @@ fn render_signals_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: Pa
     }
 
     let median_badge = small_tag(format!("median {}w", wb.median_words), p.sea, p.sea_soft);
+    let words_controls = table_ui::table_controls_bar(
+        "exp-hub-words",
+        "hub-signals-content",
+        "Content Depth Breakdown",
+        words_sheet.clone(),
+        ChartExportKind::ContentDepth,
+        Vec::new(),
+        s,
+        p,
+    );
+
     let mut words_card = card_col("hub-signals-words-card", s.dark, p)
         .grow(1.0)
         .shrink()
@@ -3172,11 +3870,7 @@ fn render_signals_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: Pa
                         .gap(5.0)
                         .center_y()
                         .child(median_badge)
-                        .child(export_ui::chart_export_bar(
-                            "exp-hub-words",
-                            ChartExportKind::ContentDepth,
-                            p,
-                        )),
+                        .child(words_controls),
                 ),
         );
     } else {
@@ -3188,13 +3882,22 @@ fn render_signals_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: Pa
                     .center_y()
                     .justify_between()
                     .child(calm_heading("Content Depth Breakdown", p))
-                    .child(export_ui::chart_export_bar(
-                        "exp-hub-words",
-                        ChartExportKind::ContentDepth,
-                        p,
-                    )),
+                    .child(words_controls),
             )
             .child(row().gap(6.0).center_y().child(median_badge));
+    }
+
+    if let Some(strip) = table_ui::active_filters_strip(
+        "sig-words",
+        "hub-signals-content",
+        "Content Depth Breakdown",
+        words_sheet,
+        words_filtered.total_rows,
+        words_filtered.matching_rows,
+        s,
+        p,
+    ) {
+        words_card = words_card.child(strip);
     }
 
     let words_card = words_card
@@ -3240,6 +3943,10 @@ fn render_signals_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: Pa
         .child(tpl_words_list);
 
     // Bottom 2-Column Link Corridors Explorer
+    let corridors_sheet = sheet_link_corridors(report);
+    let corridors_spec = s.table_view_spec("hub-signals-corridors");
+    let corridors_filtered = apply_table_view(&corridors_sheet, corridors_spec);
+
     let active_corridor: Option<(String, String)> = s
         .hub_signals_corridor
         .clone()
@@ -3250,6 +3957,68 @@ fn render_signals_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: Pa
                 .map(|c| (c.from_template.clone(), c.to_template.clone()))
         });
 
+    let corridors_hdr = table_header_row("signals-corridors-header", p)
+        .child(
+            table_ui::col_header_cell(
+                "sig-cor",
+                "hub-signals-corridors",
+                "Template Link Corridors",
+                corridors_sheet.clone(),
+                0,
+                "FROM",
+                false,
+                s,
+                p,
+            )
+            .grow(1.0)
+            .shrink()
+            .min_w(62.0),
+        )
+        .child(
+            table_ui::col_header_cell(
+                "sig-cor",
+                "hub-signals-corridors",
+                "Template Link Corridors",
+                corridors_sheet.clone(),
+                1,
+                "TO",
+                false,
+                s,
+                p,
+            )
+            .grow(1.0)
+            .shrink()
+            .min_w(62.0),
+        )
+        .child(
+            table_ui::col_header_cell(
+                "sig-cor",
+                "hub-signals-corridors",
+                "Template Link Corridors",
+                corridors_sheet.clone(),
+                3,
+                "3XX",
+                true,
+                s,
+                p,
+            )
+            .w(56.0),
+        )
+        .child(
+            table_ui::col_header_cell(
+                "sig-cor",
+                "hub-signals-corridors",
+                "Template Link Corridors",
+                corridors_sheet.clone(),
+                2,
+                "LINKS",
+                true,
+                s,
+                p,
+            )
+            .w(72.0),
+        );
+
     let mut corridors_col = col().w_full().gap(4.0);
     if report.corridors.is_empty() {
         corridors_col = corridors_col.child(empty_state_card(
@@ -3259,8 +4028,19 @@ fn render_signals_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: Pa
             false,
             p,
         ));
+    } else if corridors_filtered.matching_row_indices.is_empty() {
+        corridors_col = corridors_col.child(empty_state_card(
+            "hub-corridors-filtered-empty",
+            "No link corridors match the active column filters.",
+            "Clear or adjust filters above to inspect template link corridors.",
+            false,
+            p,
+        ));
     } else {
-        for (idx, cor) in report.corridors.iter().enumerate() {
+        for &orig_idx in &corridors_filtered.matching_row_indices {
+            let Some(cor) = report.corridors.get(orig_idx) else {
+                continue;
+            };
             let is_active = active_corridor
                 .as_ref()
                 .is_some_and(|(f, t)| f == &cor.from_template && t == &cor.to_template);
@@ -3274,7 +4054,7 @@ fn render_signals_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: Pa
 
             corridors_col = corridors_col.child(
                 col()
-                    .key(format!("signals-corridor-row-{idx}"))
+                    .key(format!("signals-corridor-row-{orig_idx}"))
                     .role("button")
                     .label(format!(
                         "Inspect links from {} to {}",
@@ -3351,30 +4131,117 @@ fn render_signals_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: Pa
     let (cor_from, cor_to) = active_corridor
         .clone()
         .unwrap_or_else(|| (String::new(), String::new()));
+    let links_sheet = sheet_corridor_links(&cor_from, &cor_to, &s.hub_signals_corridor_links);
+    let links_spec = s.table_view_spec("hub-signals-links");
+    let links_filtered = apply_table_view(&links_sheet, links_spec);
+    let links_ctx = if !cor_from.is_empty() && !cor_to.is_empty() {
+        vec![("Corridor".to_owned(), format!("{cor_from} -> {cor_to}"))]
+    } else {
+        Vec::new()
+    };
+
     let links_title = if !cor_from.is_empty() && !cor_to.is_empty() {
-        format!(
-            "{cor_from} -> {cor_to} · {} sample links",
-            s.hub_signals_corridor_links.len()
-        )
+        if links_spec.has_user_controls() {
+            format!(
+                "{cor_from} -> {cor_to} · {} of {} links",
+                links_filtered.matching_rows, links_filtered.total_rows
+            )
+        } else {
+            format!(
+                "{cor_from} -> {cor_to} · {} sample links",
+                s.hub_signals_corridor_links.len()
+            )
+        }
     } else {
         "Corridor Links Drill-Down".to_owned()
     };
 
-    let links_hdr = table_header_row("signals-links-header", p)
-        .child(text("STATUS").font(TY_EYEBROW).color(rgba(p.muted)).w(76.0))
+    let mut links_mid_hdr = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(110.0)
+        .gap(6.0)
+        .center_y()
         .child(
-            text("SOURCE -> TARGET & ANCHOR")
-                .font(TY_EYEBROW)
-                .color(rgba(p.muted))
-                .grow(1.0)
-                .shrink()
-                .min_w(120.0),
+            table_ui::col_header_cell(
+                "sig-lnk",
+                "hub-signals-links",
+                "Corridor Sample Links",
+                links_sheet.clone(),
+                0,
+                "SOURCE",
+                false,
+                s,
+                p,
+            )
+            .grow(1.0)
+            .shrink()
+            .min_w(58.0),
+        );
+    if vp.width >= 640.0 {
+        links_mid_hdr = links_mid_hdr.child(
+            table_ui::col_header_cell(
+                "sig-lnk",
+                "hub-signals-links",
+                "Corridor Sample Links",
+                links_sheet.clone(),
+                1,
+                "TARGET",
+                false,
+                s,
+                p,
+            )
+            .grow(1.0)
+            .shrink()
+            .min_w(58.0),
+        );
+    }
+    links_mid_hdr = links_mid_hdr.child(
+        table_ui::col_header_cell(
+            "sig-lnk",
+            "hub-signals-links",
+            "Corridor Sample Links",
+            links_sheet.clone(),
+            3,
+            "ANCHOR",
+            false,
+            s,
+            p,
         )
+        .grow(1.0)
+        .shrink()
+        .min_w(58.0),
+    );
+
+    let links_hdr = table_header_row("signals-links-header", p)
         .child(
-            text("PLACEMENT")
-                .font(TY_EYEBROW)
-                .color(rgba(p.muted))
-                .w(108.0),
+            table_ui::col_header_cell(
+                "sig-lnk",
+                "hub-signals-links",
+                "Corridor Sample Links",
+                links_sheet.clone(),
+                2,
+                "STATUS",
+                false,
+                s,
+                p,
+            )
+            .w(76.0),
+        )
+        .child(links_mid_hdr)
+        .child(
+            table_ui::col_header_cell(
+                "sig-lnk",
+                "hub-signals-links",
+                "Corridor Sample Links",
+                links_sheet.clone(),
+                4,
+                "PLACEMENT",
+                false,
+                s,
+                p,
+            )
+            .w(108.0),
         );
 
     let mut links_col = col().w_full().gap(2.0);
@@ -3386,10 +4253,21 @@ fn render_signals_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: Pa
             false,
             p,
         ));
+    } else if links_filtered.matching_row_indices.is_empty() {
+        links_col = links_col.child(empty_state_card(
+            "hub-corridor-links-filtered-empty",
+            "No corridor links match the active column filters.",
+            "Remove one of the filter chips above or adjust the column filter settings.",
+            false,
+            p,
+        ));
     } else {
         let divider = with_alpha(p.line_soft, 0.35);
-        for (idx, lnk) in s.hub_signals_corridor_links.iter().enumerate() {
-            if idx > 0 {
+        for (disp_idx, &orig_idx) in links_filtered.matching_row_indices.iter().enumerate() {
+            let Some(lnk) = s.hub_signals_corridor_links.get(orig_idx) else {
+                continue;
+            };
+            if disp_idx > 0 {
                 links_col = links_col.child(el().w_full().h(1.0).fill(divider));
             }
             let src_pid = lnk.source_page_id;
@@ -3412,7 +4290,7 @@ fn render_signals_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: Pa
             let mut right_slot = row().w(108.0).gap(5.0).center_y().child(placement_pill);
             if tgt_pid.is_some() {
                 right_slot = right_slot.child(
-                    el().key(format!("signals-link-src-{idx}"))
+                    el().key(format!("signals-link-src-{orig_idx}"))
                         .role("button")
                         .label(format!("Open source page {src_short}"))
                         .focusable(true)
@@ -3432,7 +4310,7 @@ fn render_signals_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: Pa
 
             links_col = links_col.child(
                 row()
-                    .key(format!("signals-link-row-{idx}"))
+                    .key(format!("signals-link-row-{orig_idx}"))
                     .w_full()
                     .min_h(40.0)
                     .px(10.0)
@@ -3443,7 +4321,7 @@ fn render_signals_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: Pa
                     .hover_fill(rgba(p.sunk))
                     .child(
                         row()
-                            .key(format!("signals-link-open-{idx}"))
+                            .key(format!("signals-link-open-{orig_idx}"))
                             .role("button")
                             .label(format!("Inspect link {src_short} -> {tgt_short}"))
                             .focusable(true)
@@ -3515,6 +4393,32 @@ fn render_signals_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: Pa
         )
     };
 
+    let corridors_heading = if vp.width >= 1380.0 {
+        row()
+            .gap(7.0)
+            .center_y()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .child(calm_heading("Template Link Corridors", p))
+            .child(small_tag(
+                format!("{} edges", corridors_filtered.matching_rows),
+                p.ink2,
+                p.sunk,
+            ))
+    } else {
+        row()
+            .gap(6.0)
+            .center_y()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .child(calm_heading(
+                format!("Link Corridors ({})", corridors_filtered.matching_rows),
+                p,
+            ))
+    };
+
     let mut corridors_card = card_col("hub-signals-corridors-card", s.dark, p)
         .padding(vp.card_pad())
         .gap(8.0)
@@ -3524,27 +4428,33 @@ fn render_signals_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: Pa
                 .gap(6.0)
                 .center_y()
                 .justify_between()
-                .child(
-                    row()
-                        .gap(7.0)
-                        .center_y()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .child(calm_heading("Template Link Corridors", p))
-                        .child(small_tag(
-                            format!("{} edges", report.corridors.len()),
-                            p.ink2,
-                            p.sunk,
-                        )),
-                )
-                .child(export_ui::chart_export_bar(
+                .child(corridors_heading)
+                .child(table_ui::table_controls_bar(
                     "exp-hub-corridors",
+                    "hub-signals-corridors",
+                    "Template Link Corridors",
+                    corridors_sheet.clone(),
                     ChartExportKind::LinkCorridors,
+                    Vec::new(),
+                    s,
                     p,
                 )),
-        )
-        .child(corridors_scroll);
+        );
+
+    if let Some(strip) = table_ui::active_filters_strip(
+        "sig-cor",
+        "hub-signals-corridors",
+        "Template Link Corridors",
+        corridors_sheet,
+        corridors_filtered.total_rows,
+        corridors_filtered.matching_rows,
+        s,
+        p,
+    ) {
+        corridors_card = corridors_card.child(strip);
+    }
+
+    corridors_card = corridors_card.child(corridors_hdr).child(corridors_scroll);
 
     let mut links_card = card_col("hub-signals-corridor-links-card", s.dark, p)
         .padding(vp.card_pad())
@@ -3556,17 +4466,35 @@ fn render_signals_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: Pa
                 .center_y()
                 .justify_between()
                 .child(calm_heading(links_title, p))
-                .child(export_ui::chart_export_bar(
+                .child(table_ui::table_controls_bar(
                     "exp-hub-corridor-links",
+                    "hub-signals-links",
+                    "Corridor Sample Links",
+                    links_sheet.clone(),
                     ChartExportKind::CorridorLinks {
                         from_template: cor_from,
                         to_template: cor_to,
                     },
+                    links_ctx,
+                    s,
                     p,
                 )),
-        )
-        .child(links_hdr)
-        .child(links_scroll);
+        );
+
+    if let Some(strip) = table_ui::active_filters_strip(
+        "sig-lnk",
+        "hub-signals-links",
+        "Corridor Sample Links",
+        links_sheet,
+        links_filtered.total_rows,
+        links_filtered.matching_rows,
+        s,
+        p,
+    ) {
+        links_card = links_card.child(strip);
+    }
+
+    links_card = links_card.child(links_hdr).child(links_scroll);
 
     let top_row = if vp.width >= 960.0 {
         row()

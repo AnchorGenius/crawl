@@ -3,8 +3,8 @@ use std::io;
 use std::path::PathBuf;
 
 use crawl_engine::{
-    ContentAnalysis, IssueSeverity, SchemaEntityStatus, StructuredDataAnalysis,
-    TemplateContentBlueprint, TemplateSchemaBlueprint,
+    ContentAnalysis, ContentLintSeverity, IssueSeverity, RichResultEligibility, SchemaEntityStatus,
+    SchemaSeverity, StructuredDataAnalysis, TemplateContentBlueprint, TemplateSchemaBlueprint,
 };
 use crawl_export::{
     BarChartBucket, BarChartSpec, CellValue, ExportFormat, ExportSheet, ReportDocument,
@@ -12,9 +12,10 @@ use crawl_export::{
     StackedBarChartSpec, StackedBarSeries,
 };
 use crawl_store::{
-    CrawlStore, DEPTH_LABELS, LinkStatusInfo, PageHistoryReport, PageInspectorData, PageQuery,
-    PageRow, RootCause, SamplePageSummary, SortColumn, SoundingReport, StatusFilter,
-    TemplateColumn, VerdictTone, format_unix_ms_short, human_issue_label,
+    CorridorLinkSample, CrawlStore, DEPTH_LABELS, LinkStatusInfo, PageHistoryReport,
+    PageInspectorData, PageQuery, PageRow, RootCause, SamplePageSummary, SortColumn,
+    SoundingReport, StatusFilter, TemplateColumn, VerdictTone, format_unix_ms_short,
+    human_issue_label,
 };
 use serde::{Deserialize, Serialize};
 
@@ -71,13 +72,40 @@ pub enum ChartExportKind {
     TemplateContentBlueprint {
         template_id: String,
     },
+    TemplateContentOutliers {
+        template_id: String,
+    },
     TemplateSchemaBlueprint {
         template_id: String,
+    },
+    TemplateSchemaOutliers {
+        template_id: String,
+    },
+    PageCallouts {
+        page_id: i64,
     },
     PageContentSections {
         page_id: i64,
     },
+    PageEditorialLinks {
+        page_id: i64,
+    },
+    PageContentLints {
+        page_id: i64,
+    },
+    PageTopTerms {
+        page_id: i64,
+    },
+    PageRichResults {
+        page_id: i64,
+    },
+    PageSchemaFindings {
+        page_id: i64,
+    },
     PageSchemaEntities {
+        page_id: i64,
+    },
+    PageDiscovery {
         page_id: i64,
     },
     PageInlinks {
@@ -156,11 +184,24 @@ impl ChartExportKind {
             Self::TemplateContentBlueprint { template_id } => {
                 format!("content-blueprint-{}", slugify_segment(template_id))
             }
+            Self::TemplateContentOutliers { template_id } => {
+                format!("content-outliers-{}", slugify_segment(template_id))
+            }
             Self::TemplateSchemaBlueprint { template_id } => {
                 format!("schema-blueprint-{}", slugify_segment(template_id))
             }
+            Self::TemplateSchemaOutliers { template_id } => {
+                format!("schema-outliers-{}", slugify_segment(template_id))
+            }
+            Self::PageCallouts { .. } => "page-callouts".to_string(),
             Self::PageContentSections { .. } => "content-sections".to_string(),
+            Self::PageEditorialLinks { .. } => "editorial-links".to_string(),
+            Self::PageContentLints { .. } => "content-lints".to_string(),
+            Self::PageTopTerms { .. } => "top-terms".to_string(),
+            Self::PageRichResults { .. } => "rich-results".to_string(),
+            Self::PageSchemaFindings { .. } => "schema-findings".to_string(),
             Self::PageSchemaEntities { .. } => "schema-entities".to_string(),
+            Self::PageDiscovery { .. } => "page-discovery".to_string(),
             Self::PageInlinks { .. } => "incoming-links".to_string(),
             Self::PageOutlinks { .. } => "outgoing-links".to_string(),
             Self::PageHistory { .. } => "crawl-history".to_string(),
@@ -228,11 +269,24 @@ impl ChartExportKind {
             Self::TemplateContentBlueprint { template_id } => {
                 format!("Content Blueprint: {template_id}")
             }
+            Self::TemplateContentOutliers { template_id } => {
+                format!("Content Outliers: {template_id}")
+            }
             Self::TemplateSchemaBlueprint { template_id } => {
                 format!("Schema Blueprint: {template_id}")
             }
+            Self::TemplateSchemaOutliers { template_id } => {
+                format!("Schema Outliers: {template_id}")
+            }
+            Self::PageCallouts { .. } => "Page Audit Callouts".to_string(),
             Self::PageContentSections { .. } => "Page Content Sections".to_string(),
+            Self::PageEditorialLinks { .. } => "Editorial Body Links".to_string(),
+            Self::PageContentLints { .. } => "Content Structure Lints".to_string(),
+            Self::PageTopTerms { .. } => "Top Content Terms".to_string(),
+            Self::PageRichResults { .. } => "Rich Result Eligibility".to_string(),
+            Self::PageSchemaFindings { .. } => "Schema & Parity Findings".to_string(),
             Self::PageSchemaEntities { .. } => "Page Schema Entities".to_string(),
+            Self::PageDiscovery { .. } => "Discovery & International Links".to_string(),
             Self::PageInlinks { .. } => "Incoming Links".to_string(),
             Self::PageOutlinks { .. } => "Outgoing Links".to_string(),
             Self::PageHistory { .. } => "Page Crawl History".to_string(),
@@ -307,6 +361,9 @@ impl ReportRequest {
 pub struct ReportExportResult {
     pub bytes_written: usize,
     pub rows_exported: usize,
+    pub total_rows: usize,
+    pub filter_sheet_included: bool,
+    pub companion_filter_path: Option<PathBuf>,
     pub format: ExportFormat,
     pub path: PathBuf,
 }
@@ -320,15 +377,15 @@ pub fn build_chart_sheet(
     match kind {
         ChartExportKind::ClickDepth => {
             let sounding = store.sounding_report(run_id, None)?;
-            Ok(click_depth_sheet(&sounding))
+            Ok(sheet_click_depth(&sounding))
         }
         ChartExportKind::Templates => {
             let sounding = store.sounding_report(run_id, None)?;
-            Ok(templates_sheet(&sounding))
+            Ok(sheet_templates(&sounding))
         }
         ChartExportKind::RootCauses => {
             let sounding = store.sounding_report(run_id, None)?;
-            Ok(root_causes_sheet(&sounding))
+            Ok(sheet_root_causes(&sounding))
         }
         ChartExportKind::OutliersSlow => {
             let slice = store.query_pages(
@@ -340,8 +397,8 @@ pub fn build_chart_sheet(
                     ..Default::default()
                 },
             )?;
-            Ok(outlier_rows_sheet(
-                kind.display_label(),
+            Ok(sheet_outliers_pages(
+                &kind.display_label(),
                 Some(format!("{} pages ordered slowest TTFB first", slice.rows.len())),
                 &slice.rows,
             ))
@@ -358,16 +415,16 @@ pub fn build_chart_sheet(
                         continue;
                     }
                     let critical = critical_by_id.get(&page.page_id).copied().unwrap_or(0);
-                    rows.push(vec![
-                        CellValue::Int(i64::from(page.status_code)),
-                        CellValue::Text(page.url),
-                        CellValue::Int(i64::from(page.depth)),
-                        CellValue::Int(page.response_time_ms as i64),
-                        CellValue::Int(i64::from(page.word_count)),
-                        CellValue::Int(page.issues_count as i64),
-                        CellValue::Int(critical as i64),
-                        opt_text(page.title),
-                    ]);
+                    rows.push(outlier_table_row(
+                        page.status_code,
+                        page.url,
+                        page.depth,
+                        page.response_time_ms,
+                        page.word_count,
+                        page.issues_count,
+                        critical,
+                        page.title,
+                    ));
                     if rows.len() >= MAX_EXPORT_ROWS {
                         break;
                     }
@@ -397,8 +454,8 @@ pub fn build_chart_sheet(
                     ..Default::default()
                 },
             )?;
-            Ok(outlier_rows_sheet(
-                kind.display_label(),
+            Ok(sheet_outliers_pages(
+                &kind.display_label(),
                 Some(format!("{} pages with active issues", slice.rows.len())),
                 &slice.rows,
             ))
@@ -428,8 +485,8 @@ pub fn build_chart_sheet(
             rows.extend(s4.rows);
             rows.sort_by(|a, b| b.status_code.cmp(&a.status_code).then_with(|| a.id.cmp(&b.id)));
             rows.truncate(MAX_EXPORT_ROWS);
-            Ok(outlier_rows_sheet(
-                kind.display_label(),
+            Ok(sheet_outliers_pages(
+                &kind.display_label(),
                 Some(format!("{} broken (4xx/5xx) pages", rows.len())),
                 &rows,
             ))
@@ -445,8 +502,8 @@ pub fn build_chart_sheet(
                     ..Default::default()
                 },
             )?;
-            Ok(outlier_rows_sheet(
-                kind.display_label(),
+            Ok(sheet_outliers_pages(
+                &kind.display_label(),
                 Some(format!("{} redirected pages (3xx or multi-hop)", slice.rows.len())),
                 &slice.rows,
             ))
@@ -463,8 +520,8 @@ pub fn build_chart_sheet(
                     ..Default::default()
                 },
             )?;
-            Ok(outlier_rows_sheet(
-                kind.display_label(),
+            Ok(sheet_outliers_pages(
+                &kind.display_label(),
                 Some(format!(
                     "{} thin 2xx pages (<=300 words, thinnest first)",
                     slice.rows.len()
@@ -483,8 +540,8 @@ pub fn build_chart_sheet(
                     ..Default::default()
                 },
             )?;
-            Ok(outlier_rows_sheet(
-                kind.display_label(),
+            Ok(sheet_outliers_pages(
+                &kind.display_label(),
                 Some(format!(
                     "{} pages with images missing alt text",
                     slice.rows.len()
@@ -494,15 +551,15 @@ pub fn build_chart_sheet(
         }
         ChartExportKind::LatencyHistogram => {
             let sounding = store.sounding_report(run_id, None)?;
-            Ok(latency_histogram_sheet(&sounding))
+            Ok(sheet_latency_histogram(&sounding))
         }
         ChartExportKind::ContentDepth => {
             let sounding = store.sounding_report(run_id, None)?;
-            Ok(content_depth_sheet(&sounding))
+            Ok(sheet_content_depth(&sounding))
         }
         ChartExportKind::LinkCorridors => {
             let sounding = store.sounding_report(run_id, None)?;
-            Ok(link_corridors_sheet(&sounding))
+            Ok(sheet_link_corridors(&sounding))
         }
         ChartExportKind::CorridorLinks {
             from_template,
@@ -510,33 +567,7 @@ pub fn build_chart_sheet(
         } => {
             let links =
                 store.list_corridor_links(run_id, from_template, to_template, MAX_EXPORT_ROWS)?;
-            let rows = links
-                .into_iter()
-                .map(|link| {
-                    vec![
-                        CellValue::Text(link.source_url),
-                        CellValue::Text(link.target_url),
-                        CellValue::Text(link.target_status.short_label()),
-                        text_or_empty(&link.anchor_text),
-                        CellValue::Text(placement_label(link.in_boilerplate_landmark).to_string()),
-                    ]
-                })
-                .collect::<Vec<_>>();
-            Ok(ExportSheet {
-                name: kind.display_label(),
-                subtitle: Some(format!(
-                    "{} internal links from {from_template} to {to_template}",
-                    rows.len()
-                )),
-                columns: vec![
-                    "Source URL".to_string(),
-                    "Target URL".to_string(),
-                    "Target Status".to_string(),
-                    "Anchor Text".to_string(),
-                    "Placement".to_string(),
-                ],
-                rows,
-            })
+            Ok(sheet_corridor_links(from_template, to_template, &links))
         }
         ChartExportKind::DepthBucketPages {
             depth_bucket,
@@ -548,36 +579,11 @@ pub fn build_chart_sheet(
                 template_id.as_deref(),
                 MAX_EXPORT_ROWS,
             )?;
-            let rows = pages
-                .into_iter()
-                .map(|p| {
-                    vec![
-                        CellValue::Int(i64::from(p.status_code)),
-                        CellValue::Text(p.url),
-                        CellValue::Text(p.role_tag),
-                        CellValue::Int(i64::from(p.depth)),
-                        CellValue::Int(p.response_time_ms as i64),
-                        CellValue::Int(i64::from(p.word_count)),
-                        CellValue::Int(p.issues_count as i64),
-                        opt_text(p.title),
-                    ]
-                })
-                .collect::<Vec<_>>();
-            Ok(ExportSheet {
-                name: kind.display_label(),
-                subtitle: Some(format!("{} matching pages", rows.len())),
-                columns: vec![
-                    "Status".to_string(),
-                    "URL".to_string(),
-                    "Template".to_string(),
-                    "Depth".to_string(),
-                    "TTFB (ms)".to_string(),
-                    "Words".to_string(),
-                    "Issues".to_string(),
-                    "Title".to_string(),
-                ],
-                rows,
-            })
+            Ok(sheet_depth_bucket_pages(
+                *depth_bucket,
+                template_id.as_deref(),
+                &pages,
+            ))
         }
         ChartExportKind::UrlLedger {
             template_scope,
@@ -592,75 +598,99 @@ pub fn build_chart_sheet(
                     ..Default::default()
                 },
             )?;
-            let rows = slice
-                .rows
-                .into_iter()
-                .map(|r| {
-                    vec![
-                        CellValue::Int(i64::from(r.status_code)),
-                        CellValue::Text(r.url),
-                        CellValue::Text(r.final_url),
-                        CellValue::Int(i64::from(r.depth)),
-                        CellValue::Int(r.response_time_ms as i64),
-                        CellValue::Int(i64::from(r.word_count)),
-                        CellValue::Int(i64::from(r.internal_links_count)),
-                        CellValue::Int(i64::from(r.external_links_count)),
-                        CellValue::Int(r.redirect_hops as i64),
-                        CellValue::Int(r.issues_count as i64),
-                        CellValue::Int(r.critical_count as i64),
-                        opt_text(r.title),
-                        opt_text(r.h1),
-                    ]
-                })
-                .collect::<Vec<_>>();
-            Ok(ExportSheet {
-                name: kind.display_label(),
-                subtitle: Some(format!(
-                    "{} of {} matching URLs (Run #{run_id})",
-                    rows.len(),
-                    slice.total_matching
-                )),
-                columns: vec![
-                    "Status".to_string(),
-                    "URL".to_string(),
-                    "Final URL".to_string(),
-                    "Depth".to_string(),
-                    "TTFB (ms)".to_string(),
-                    "Words".to_string(),
-                    "In Links".to_string(),
-                    "Ext Links".to_string(),
-                    "Redirect Hops".to_string(),
-                    "Issues".to_string(),
-                    "Critical".to_string(),
-                    "Title".to_string(),
-                    "H1".to_string(),
-                ],
-                rows,
-            })
+            let mut sheet =
+                sheet_url_ledger(template_scope.as_deref(), issue_scope.as_deref(), &slice.rows);
+            sheet.subtitle = Some(format!(
+                "{} of {} matching URLs (Run #{run_id})",
+                sheet.rows.len(),
+                slice.total_matching
+            ));
+            Ok(sheet)
         }
         ChartExportKind::TemplateContentBlueprint { template_id } => {
             let bp = store.template_content_blueprint(run_id, template_id)?;
-            Ok(template_content_blueprint_sheet(&bp))
+            Ok(sheet_template_content_blueprint(&bp))
+        }
+        ChartExportKind::TemplateContentOutliers { template_id } => {
+            let bp = store.template_content_blueprint(run_id, template_id)?;
+            Ok(sheet_template_content_outliers(&bp))
         }
         ChartExportKind::TemplateSchemaBlueprint { template_id } => {
             let bp = store.template_schema_blueprint(run_id, template_id)?;
-            Ok(template_schema_blueprint_sheet(&bp))
+            Ok(sheet_template_schema_blueprint(&bp))
+        }
+        ChartExportKind::TemplateSchemaOutliers { template_id } => {
+            let bp = store.template_schema_blueprint(run_id, template_id)?;
+            Ok(sheet_template_schema_outliers(&bp))
+        }
+        ChartExportKind::PageCallouts { page_id } => {
+            let Some(detail) = store.inspect_page(*page_id)? else {
+                return Ok(ExportSheet {
+                    name: "Page Audit Callouts".to_string(),
+                    subtitle: Some("Page not found.".to_string()),
+                    columns: page_callouts_columns(),
+                    rows: Vec::new(),
+                });
+            };
+            let effective_run_id = if detail.run_id > 0 {
+                detail.run_id
+            } else {
+                run_id
+            };
+            let sounding = store.sounding_report(effective_run_id, None)?;
+            let hops = store.shortest_path_from_root(effective_run_id, *page_id)?;
+            let history = store.page_history(&detail.row.url, effective_run_id)?;
+            let content = store.page_content_analysis(*page_id)?;
+            let structured = store.page_structured_data(*page_id)?;
+            let digest = PageDigest::compute_with_content_and_schema(
+                &detail,
+                &hops,
+                &sounding,
+                Some(&history),
+                content.as_ref(),
+                structured.as_ref(),
+            );
+            Ok(sheet_page_callouts(&digest))
         }
         ChartExportKind::PageContentSections { page_id } => {
             let analysis = store.page_content_analysis(*page_id)?;
-            Ok(page_content_sections_sheet(analysis.as_ref()))
+            Ok(sheet_page_content_sections(analysis.as_ref()))
+        }
+        ChartExportKind::PageEditorialLinks { page_id } => {
+            let analysis = store.page_content_analysis(*page_id)?;
+            Ok(sheet_page_editorial_links(analysis.as_ref()))
+        }
+        ChartExportKind::PageContentLints { page_id } => {
+            let analysis = store.page_content_analysis(*page_id)?;
+            Ok(sheet_page_content_lints(analysis.as_ref()))
+        }
+        ChartExportKind::PageTopTerms { page_id } => {
+            let analysis = store.page_content_analysis(*page_id)?;
+            Ok(sheet_page_top_terms(analysis.as_ref()))
+        }
+        ChartExportKind::PageRichResults { page_id } => {
+            let structured = store.page_structured_data(*page_id)?;
+            Ok(sheet_page_rich_results(structured.as_ref()))
+        }
+        ChartExportKind::PageSchemaFindings { page_id } => {
+            let structured = store.page_structured_data(*page_id)?;
+            Ok(sheet_page_schema_findings(structured.as_ref()))
         }
         ChartExportKind::PageSchemaEntities { page_id } => {
             let structured = store.page_structured_data(*page_id)?;
-            Ok(page_schema_entities_sheet(structured.as_ref()))
+            Ok(sheet_page_schema_entities(structured.as_ref()))
+        }
+        ChartExportKind::PageDiscovery { page_id } => {
+            let structured = store.page_structured_data(*page_id)?;
+            Ok(sheet_page_discovery(structured.as_ref()))
         }
         ChartExportKind::PageInlinks { page_id } => {
             let detail = store.inspect_page(*page_id)?;
-            Ok(page_inlinks_sheet(detail.as_ref()))
+            Ok(sheet_page_inlinks(detail.as_ref()))
         }
         ChartExportKind::PageOutlinks { page_id } => {
             let detail = store.inspect_page(*page_id)?;
-            Ok(page_outlinks_sheet(detail.as_ref()))
+            Ok(sheet_page_outlinks(detail.as_ref()))
         }
         ChartExportKind::PageHistory { page_id } => {
             let detail = store.inspect_page(*page_id)?;
@@ -671,7 +701,7 @@ pub fn build_chart_sheet(
                 }
                 None => None,
             };
-            Ok(page_history_sheet(history.as_ref()))
+            Ok(sheet_page_history(history.as_ref()))
         }
     }
 }
@@ -807,7 +837,7 @@ fn build_site_report(
     }
 
     if req.include_templates {
-        let sheet = templates_sheet(&sounding);
+        let sheet = sheet_templates(&sounding);
         sections.push(ReportSection::DataTable(ReportTableSpec {
             id: "table-templates".to_string(),
             title: "URL Templates & Contracts".to_string(),
@@ -890,7 +920,7 @@ fn build_site_report(
             filter_column_index: None,
         }));
 
-        let corridors = link_corridors_sheet(&sounding);
+        let corridors = sheet_link_corridors(&sounding);
         sections.push(ReportSection::DataTable(ReportTableSpec {
             id: "table-corridors".to_string(),
             title: "Internal Link Corridors".to_string(),
@@ -1122,7 +1152,7 @@ fn build_template_report(
 
     if req.include_signals {
         let content_bp = store.template_content_blueprint(run_id, &tpl.id)?;
-        let content_sheet = template_content_blueprint_sheet(&content_bp);
+        let content_sheet = sheet_template_content_blueprint(&content_bp);
         sections.push(ReportSection::DataTable(ReportTableSpec {
             id: "table-template-content".to_string(),
             title: "Template Content Blueprint".to_string(),
@@ -1134,7 +1164,7 @@ fn build_template_report(
         }));
 
         let schema_bp = store.template_schema_blueprint(run_id, &tpl.id)?;
-        let schema_sheet = template_schema_blueprint_sheet(&schema_bp);
+        let schema_sheet = sheet_template_schema_blueprint(&schema_bp);
         sections.push(ReportSection::DataTable(ReportTableSpec {
             id: "table-template-schema".to_string(),
             title: "Template Schema Coverage".to_string(),
@@ -1468,7 +1498,7 @@ fn build_page_report(
     ));
 
     if req.include_signals {
-        let sections_sheet = page_content_sections_sheet(content.as_ref());
+        let sections_sheet = sheet_page_content_sections(content.as_ref());
         sections.push(ReportSection::DataTable(ReportTableSpec {
             id: "table-page-sections".to_string(),
             title: "Content Sections & Passage Fitness".to_string(),
@@ -1479,7 +1509,7 @@ fn build_page_report(
             initial_limit: 30,
         }));
 
-        let schema_sheet = page_schema_entities_sheet(structured.as_ref());
+        let schema_sheet = sheet_page_schema_entities(structured.as_ref());
         sections.push(ReportSection::DataTable(ReportTableSpec {
             id: "table-page-schema".to_string(),
             title: "Schema Entities".to_string(),
@@ -1526,7 +1556,7 @@ fn build_page_report(
     }
 
     if req.include_urls_table {
-        let inlinks_sheet = page_inlinks_sheet(Some(&detail));
+        let inlinks_sheet = sheet_page_inlinks(Some(&detail));
         sections.push(ReportSection::DataTable(ReportTableSpec {
             id: "table-page-inlinks".to_string(),
             title: "Incoming Internal Links".to_string(),
@@ -1537,7 +1567,7 @@ fn build_page_report(
             initial_limit: 30,
         }));
 
-        let outlinks_sheet = page_outlinks_sheet(Some(&detail));
+        let outlinks_sheet = sheet_page_outlinks(Some(&detail));
         sections.push(ReportSection::DataTable(ReportTableSpec {
             id: "table-page-outlinks".to_string(),
             title: "Outgoing Links & Resolved Status".to_string(),
@@ -1550,7 +1580,7 @@ fn build_page_report(
     }
 
     if req.include_signals {
-        let history_sheet = page_history_sheet(Some(&history));
+        let history_sheet = sheet_page_history(Some(&history));
         sections.push(ReportSection::DataTable(ReportTableSpec {
             id: "table-page-history".to_string(),
             title: "Crawl Run History".to_string(),
@@ -1585,10 +1615,12 @@ fn build_page_report(
 }
 
 // ---------------------------------------------------------------------------
-// Sheet Builders
+// Sheet Builders (pure in-memory builders shared 1:1 between UI and exports)
 // ---------------------------------------------------------------------------
 
-fn click_depth_sheet(sounding: &SoundingReport) -> ExportSheet {
+/// Build the Click Depth Architecture sheet (`D0..D4+`, `SHELF`, totals, averages, share).
+#[must_use]
+pub fn sheet_click_depth(sounding: &SoundingReport) -> ExportSheet {
     let mut rows = Vec::with_capacity(sounding.templates.len() + 1);
     let mut totals = [0usize; 6];
     let mut total_pages = 0usize;
@@ -1658,7 +1690,9 @@ fn click_depth_sheet(sounding: &SoundingReport) -> ExportSheet {
     }
 }
 
-fn templates_sheet(sounding: &SoundingReport) -> ExportSheet {
+/// Build the URL Templates and contract compliance sheet.
+#[must_use]
+pub fn sheet_templates(sounding: &SoundingReport) -> ExportSheet {
     let rows = sounding
         .templates
         .iter()
@@ -1710,7 +1744,9 @@ fn templates_sheet(sounding: &SoundingReport) -> ExportSheet {
     }
 }
 
-fn root_causes_sheet(sounding: &SoundingReport) -> ExportSheet {
+/// Build the folded Root Causes sheet.
+#[must_use]
+pub fn sheet_root_causes(sounding: &SoundingReport) -> ExportSheet {
     let rows = sounding
         .root_causes
         .iter()
@@ -1757,7 +1793,9 @@ fn root_causes_sheet(sounding: &SoundingReport) -> ExportSheet {
     }
 }
 
-fn latency_histogram_sheet(sounding: &SoundingReport) -> ExportSheet {
+/// Build the TTFB Latency Distribution sheet.
+#[must_use]
+pub fn sheet_latency_histogram(sounding: &SoundingReport) -> ExportSheet {
     let hist = &sounding.latency_histogram;
     let total: usize = hist.buckets.iter().sum();
     let rows = LATENCY_BUCKET_LABELS
@@ -1792,7 +1830,9 @@ fn latency_histogram_sheet(sounding: &SoundingReport) -> ExportSheet {
     }
 }
 
-fn content_depth_sheet(sounding: &SoundingReport) -> ExportSheet {
+/// Build the Content Word Depth distribution sheet.
+#[must_use]
+pub fn sheet_content_depth(sounding: &SoundingReport) -> ExportSheet {
     let wb = &sounding.word_breakdown;
     let counts = [
         wb.thin_under_300,
@@ -1830,7 +1870,9 @@ fn content_depth_sheet(sounding: &SoundingReport) -> ExportSheet {
     }
 }
 
-fn link_corridors_sheet(sounding: &SoundingReport) -> ExportSheet {
+/// Build the Internal Link Corridors summary sheet.
+#[must_use]
+pub fn sheet_link_corridors(sounding: &SoundingReport) -> ExportSheet {
     let rows = sounding
         .corridors
         .iter()
@@ -1862,7 +1904,187 @@ fn link_corridors_sheet(sounding: &SoundingReport) -> ExportSheet {
     }
 }
 
-fn template_content_blueprint_sheet(bp: &TemplateContentBlueprint) -> ExportSheet {
+/// Build the Corridor Links drill-down sheet for internal links between two templates.
+#[must_use]
+pub fn sheet_corridor_links(
+    from_tpl: &str,
+    to_tpl: &str,
+    links: &[CorridorLinkSample],
+) -> ExportSheet {
+    let rows = links
+        .iter()
+        .map(|link| {
+            vec![
+                CellValue::Text(link.source_url.clone()),
+                CellValue::Text(link.target_url.clone()),
+                CellValue::Text(link.target_status.short_label()),
+                text_or_empty(&link.anchor_text),
+                CellValue::Text(placement_label(link.in_boilerplate_landmark).to_string()),
+            ]
+        })
+        .collect::<Vec<_>>();
+
+    ExportSheet {
+        name: format!("Corridor Links: {from_tpl} -> {to_tpl}"),
+        subtitle: Some(format!(
+            "{} internal links from {from_tpl} to {to_tpl}",
+            rows.len()
+        )),
+        columns: vec![
+            "Source URL".to_string(),
+            "Target URL".to_string(),
+            "Target Status".to_string(),
+            "Anchor Text".to_string(),
+            "Placement".to_string(),
+        ],
+        rows,
+    }
+}
+
+/// Build a typed sheet from `SamplePageSummary` rows (shared with `DepthBucketPages`).
+#[must_use]
+pub fn sheet_sample_pages(
+    title: &str,
+    subtitle: Option<String>,
+    pages: &[SamplePageSummary],
+) -> ExportSheet {
+    let rows = pages
+        .iter()
+        .map(|p| {
+            vec![
+                CellValue::Int(i64::from(p.status_code)),
+                CellValue::Text(p.url.clone()),
+                CellValue::Text(p.role_tag.clone()),
+                CellValue::Int(i64::from(p.depth)),
+                CellValue::Int(p.response_time_ms as i64),
+                CellValue::Int(i64::from(p.word_count)),
+                CellValue::Int(p.issues_count as i64),
+                opt_text(p.title.clone()),
+            ]
+        })
+        .collect::<Vec<_>>();
+
+    ExportSheet {
+        name: title.to_string(),
+        subtitle,
+        columns: vec![
+            "Status".to_string(),
+            "URL".to_string(),
+            "Template".to_string(),
+            "Depth".to_string(),
+            "TTFB (ms)".to_string(),
+            "Words".to_string(),
+            "Issues".to_string(),
+            "Title".to_string(),
+        ],
+        rows,
+    }
+}
+
+/// Build the Depth Bucket Pages drill-down sheet for a BFS click-depth bucket and optional template.
+#[must_use]
+pub fn sheet_depth_bucket_pages(
+    bucket: Option<usize>,
+    tpl: Option<&str>,
+    pages: &[SamplePageSummary],
+) -> ExportSheet {
+    let title = ChartExportKind::DepthBucketPages {
+        depth_bucket: bucket,
+        template_id: tpl.map(str::to_string),
+    }
+    .display_label();
+    sheet_sample_pages(&title, Some(format!("{} matching pages", pages.len())), pages)
+}
+
+/// Build the unified 8-column Outliers sheet from `PageRow` slices (shared by all `Outliers*` modes).
+#[must_use]
+pub fn sheet_outliers_pages(
+    title: &str,
+    subtitle: Option<String>,
+    rows: &[PageRow],
+) -> ExportSheet {
+    let data = rows
+        .iter()
+        .map(|r| {
+            outlier_table_row(
+                r.status_code,
+                r.url.clone(),
+                r.depth,
+                r.response_time_ms,
+                r.word_count,
+                r.issues_count,
+                r.critical_count,
+                r.title.clone(),
+            )
+        })
+        .collect();
+
+    ExportSheet {
+        name: title.to_string(),
+        subtitle,
+        columns: outlier_columns(),
+        rows: data,
+    }
+}
+
+/// Build the 13-column URL Ledger sheet matching `ChartExportKind::UrlLedger` 1:1.
+#[must_use]
+pub fn sheet_url_ledger(
+    template_scope: Option<&str>,
+    issue_scope: Option<&str>,
+    rows: &[PageRow],
+) -> ExportSheet {
+    let name = ChartExportKind::UrlLedger {
+        template_scope: template_scope.map(str::to_string),
+        issue_scope: issue_scope.map(str::to_string),
+    }
+    .display_label();
+    let data = rows
+        .iter()
+        .map(|r| {
+            vec![
+                CellValue::Int(i64::from(r.status_code)),
+                CellValue::Text(r.url.clone()),
+                CellValue::Text(r.final_url.clone()),
+                CellValue::Int(i64::from(r.depth)),
+                CellValue::Int(r.response_time_ms as i64),
+                CellValue::Int(i64::from(r.word_count)),
+                CellValue::Int(i64::from(r.internal_links_count)),
+                CellValue::Int(i64::from(r.external_links_count)),
+                CellValue::Int(r.redirect_hops as i64),
+                CellValue::Int(r.issues_count as i64),
+                CellValue::Int(r.critical_count as i64),
+                opt_text(r.title.clone()),
+                opt_text(r.h1.clone()),
+            ]
+        })
+        .collect::<Vec<_>>();
+
+    ExportSheet {
+        name,
+        subtitle: Some(format!("{} matching URLs", data.len())),
+        columns: vec![
+            "Status".to_string(),
+            "URL".to_string(),
+            "Final URL".to_string(),
+            "Depth".to_string(),
+            "TTFB (ms)".to_string(),
+            "Words".to_string(),
+            "In Links".to_string(),
+            "Ext Links".to_string(),
+            "Redirect Hops".to_string(),
+            "Issues".to_string(),
+            "Critical".to_string(),
+            "Title".to_string(),
+            "H1".to_string(),
+        ],
+        rows: data,
+    }
+}
+
+/// Build the Template Content Blueprint consensus headings sheet.
+#[must_use]
+pub fn sheet_template_content_blueprint(bp: &TemplateContentBlueprint) -> ExportSheet {
     let rows = bp
         .consensus_headings
         .iter()
@@ -1892,7 +2114,43 @@ fn template_content_blueprint_sheet(bp: &TemplateContentBlueprint) -> ExportShee
     }
 }
 
-fn template_schema_blueprint_sheet(bp: &TemplateSchemaBlueprint) -> ExportSheet {
+/// Build the Template Content Outliers sheet listing pages missing consensus headings or thin copy.
+#[must_use]
+pub fn sheet_template_content_outliers(bp: &TemplateContentBlueprint) -> ExportSheet {
+    let rows = bp
+        .outliers
+        .iter()
+        .map(|o| {
+            vec![
+                CellValue::Text(o.url.clone()),
+                CellValue::Int(i64::from(o.body_words)),
+                CellValue::Pct(f64::from(o.signal_ratio_pct)),
+                join_or_empty(&o.missing_headings),
+            ]
+        })
+        .collect::<Vec<_>>();
+
+    ExportSheet {
+        name: format!("Content Outliers: {}", bp.template_id),
+        subtitle: Some(format!(
+            "{} outlier page(s) across {} analyzed pages (median {} body words)",
+            rows.len(),
+            bp.analyzed_pages,
+            bp.median_body_words
+        )),
+        columns: vec![
+            "URL".to_string(),
+            "Body Words".to_string(),
+            "Signal %".to_string(),
+            "Missing Headings".to_string(),
+        ],
+        rows,
+    }
+}
+
+/// Build the Template Schema Blueprint type coverage sheet.
+#[must_use]
+pub fn sheet_template_schema_blueprint(bp: &TemplateSchemaBlueprint) -> ExportSheet {
     let rows = bp
         .type_coverage
         .iter()
@@ -1922,7 +2180,72 @@ fn template_schema_blueprint_sheet(bp: &TemplateSchemaBlueprint) -> ExportSheet 
     }
 }
 
-fn page_content_sections_sheet(analysis: Option<&ContentAnalysis>) -> ExportSheet {
+/// Build the Template Schema Outliers sheet listing pages trailing template schema quality.
+#[must_use]
+pub fn sheet_template_schema_outliers(bp: &TemplateSchemaBlueprint) -> ExportSheet {
+    let rows = bp
+        .outliers
+        .iter()
+        .map(|o| {
+            vec![
+                CellValue::Text(o.url.clone()),
+                CellValue::Int(i64::from(o.health_score)),
+                text_or_empty(&o.reason),
+            ]
+        })
+        .collect::<Vec<_>>();
+
+    ExportSheet {
+        name: format!("Schema Outliers: {}", bp.template_id),
+        subtitle: Some(format!(
+            "{} outlier page(s) across {} analyzed pages (avg score {}/100)",
+            rows.len(),
+            bp.pages_analyzed,
+            bp.avg_health_score
+        )),
+        columns: vec![
+            "URL".to_string(),
+            "Schema Score".to_string(),
+            "Reason".to_string(),
+        ],
+        rows,
+    }
+}
+
+/// Build the Page Audit Callouts sheet from a computed `PageDigest`.
+#[must_use]
+pub fn sheet_page_callouts(digest: &PageDigest) -> ExportSheet {
+    let rows = digest
+        .callouts
+        .iter()
+        .map(|c| {
+            vec![
+                CellValue::Text(check_status_label(c.status).to_string()),
+                CellValue::Text(c.tag.clone()),
+                CellValue::Text(c.message.clone()),
+                text_or_empty(&c.detail),
+                text_or_empty(&c.explanation),
+                text_or_empty(&c.fix_hint),
+            ]
+        })
+        .collect::<Vec<_>>();
+
+    ExportSheet {
+        name: "Page Audit Callouts".to_string(),
+        subtitle: Some(format!(
+            "{} callout(s) · score {}/100 ({})",
+            rows.len(),
+            digest.score,
+            digest.role_label
+        )),
+        columns: page_callouts_columns(),
+        rows,
+    }
+}
+
+/// Build the Page Content Sections and passage fitness sheet.
+#[must_use]
+pub fn sheet_page_content_sections(analysis: Option<&ContentAnalysis>) -> ExportSheet {
     let (subtitle, rows) = match analysis.filter(|a| a.has_source_html) {
         Some(ca) => {
             let rows = ca
@@ -1980,8 +2303,282 @@ fn page_content_sections_sheet(analysis: Option<&ContentAnalysis>) -> ExportShee
     }
 }
 
-fn page_schema_entities_sheet(structured: Option<&StructuredDataAnalysis>) -> ExportSheet {
-    let (subtitle, rows) = match structured.filter(|s| s.has_source_html) {
+/// Build the Editorial Body Links sheet from all links inside `ContentAnalysis.sections`.
+#[must_use]
+pub fn sheet_page_editorial_links(analysis: Option<&ContentAnalysis>) -> ExportSheet {
+    let (subtitle, rows) = match analysis.filter(|a| a.has_source_html) {
+        Some(ca) => {
+            let mut rows = Vec::new();
+            for sec in &ca.sections {
+                let sec_label = if sec.level == 0 {
+                    "Intro".to_string()
+                } else if sec.heading_text.trim().is_empty() {
+                    format!("H{}", sec.level)
+                } else {
+                    format!("H{}: {}", sec.level, sec.heading_text.trim())
+                };
+                for link in &sec.links {
+                    let host = short_host_label(&link.target_url);
+                    rows.push(vec![
+                        CellValue::Text(link.target_url.clone()),
+                        text_or_empty(&link.anchor_text),
+                        CellValue::Text(sec_label.clone()),
+                        CellValue::Text(if link.is_internal {
+                            "Internal".to_string()
+                        } else {
+                            "External".to_string()
+                        }),
+                        text_or_empty(&host),
+                    ]);
+                }
+            }
+            (
+                Some(format!(
+                    "{} editorial link(s) across {} section(s)",
+                    rows.len(),
+                    ca.sections.len()
+                )),
+                rows,
+            )
+        }
+        None => (
+            Some("No stored HTML snapshot available for editorial link analysis.".to_string()),
+            Vec::new(),
+        ),
+    };
+
+    ExportSheet {
+        name: "Editorial Body Links".to_string(),
+        subtitle,
+        columns: vec![
+            "Target URL".to_string(),
+            "Anchor Text".to_string(),
+            "Section".to_string(),
+            "Kind".to_string(),
+            "Target Host".to_string(),
+        ],
+        rows,
+    }
+}
+
+/// Build the Page Content Structure Lints sheet from `ContentAnalysis.lints`.
+#[must_use]
+pub fn sheet_page_content_lints(analysis: Option<&ContentAnalysis>) -> ExportSheet {
+    let (subtitle, rows) = match analysis.filter(|a| a.has_source_html) {
+        Some(ca) => {
+            let rows = ca
+                .lints
+                .iter()
+                .map(|lint| {
+                    vec![
+                        CellValue::Text(content_lint_severity_label(lint.severity).to_string()),
+                        CellValue::Text(lint.code.clone()),
+                        CellValue::Text(lint.headline.clone()),
+                        text_or_empty(&lint.detail),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            (
+                Some(format!(
+                    "{} content lint(s) across {} section(s)",
+                    rows.len(),
+                    ca.sections.len()
+                )),
+                rows,
+            )
+        }
+        None => (
+            Some("No stored HTML snapshot available for content lint analysis.".to_string()),
+            Vec::new(),
+        ),
+    };
+
+    ExportSheet {
+        name: "Content Structure Lints".to_string(),
+        subtitle,
+        columns: vec![
+            "Severity".to_string(),
+            "Code".to_string(),
+            "Title".to_string(),
+            "Detail".to_string(),
+        ],
+        rows,
+    }
+}
+
+/// Build the Page Top Content Terms sheet from `ContentAnalysis.terms.top_terms`.
+#[must_use]
+pub fn sheet_page_top_terms(analysis: Option<&ContentAnalysis>) -> ExportSheet {
+    let (subtitle, rows) = match analysis.filter(|a| a.has_source_html) {
+        Some(ca) => {
+            let rows = ca
+                .terms
+                .top_terms
+                .iter()
+                .map(|term| {
+                    vec![
+                        CellValue::Text(term.term.clone()),
+                        CellValue::Int(i64::from(term.count)),
+                        CellValue::Bool(term.in_title),
+                        CellValue::Bool(term.in_h1),
+                        CellValue::Bool(term.in_h2),
+                        CellValue::Bool(term.in_lead),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            (
+                Some(format!(
+                    "{} top term(s) · Title/H1 {}% · In H2 {}% · In Lead {}%",
+                    rows.len(),
+                    ca.terms.title_h1_overlap_pct,
+                    ca.terms.title_in_h2_pct,
+                    ca.terms.title_in_lead_pct
+                )),
+                rows,
+            )
+        }
+        None => (
+            Some("No stored HTML snapshot available for term frequency analysis.".to_string()),
+            Vec::new(),
+        ),
+    };
+
+    ExportSheet {
+        name: "Top Content Terms".to_string(),
+        subtitle,
+        columns: vec![
+            "Term".to_string(),
+            "Occurrences".to_string(),
+            "In Title".to_string(),
+            "In H1".to_string(),
+            "In H2".to_string(),
+            "In Lead".to_string(),
+        ],
+        rows,
+    }
+}
+
+/// Build the Rich Result Eligibility sheet from `StructuredDataAnalysis.rich_results`.
+#[must_use]
+pub fn sheet_page_rich_results(sd: Option<&StructuredDataAnalysis>) -> ExportSheet {
+    let (subtitle, rows) = match sd.filter(|s| s.has_source_html) {
+        Some(sd) => {
+            let rows = sd
+                .rich_results
+                .iter()
+                .map(|rr| {
+                    let syntax_cell = sd
+                        .entities
+                        .iter()
+                        .find(|e| e.id == rr.entity_id)
+                        .map(|e| CellValue::Text(e.syntax.label().to_string()))
+                        .unwrap_or(CellValue::Empty);
+                    vec![
+                        CellValue::Text(rr.feature.clone()),
+                        CellValue::Text(rr.schema_type.clone()),
+                        CellValue::Text(rich_result_status_label(rr).to_string()),
+                        syntax_cell,
+                        join_or_empty(&rr.missing_required),
+                        join_or_empty(&rr.missing_recommended),
+                        join_or_empty(&rr.invalid_fields),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            (
+                Some(format!(
+                    "{} of {} rich result feature(s) eligible",
+                    sd.eligible_rich_count(),
+                    sd.rich_results.len()
+                )),
+                rows,
+            )
+        }
+        None => (
+            Some("No stored HTML snapshot available for rich result eligibility analysis.".to_string()),
+            Vec::new(),
+        ),
+    };
+
+    ExportSheet {
+        name: "Rich Result Eligibility".to_string(),
+        subtitle,
+        columns: vec![
+            "Family".to_string(),
+            "Schema Type".to_string(),
+            "Status".to_string(),
+            "Syntax".to_string(),
+            "Missing Required".to_string(),
+            "Missing Recommended".to_string(),
+            "Invalid Fields".to_string(),
+        ],
+        rows,
+    }
+}
+
+/// Build the Schema & Parity Findings sheet from `StructuredDataAnalysis.findings`.
+#[must_use]
+pub fn sheet_page_schema_findings(sd: Option<&StructuredDataAnalysis>) -> ExportSheet {
+    let (subtitle, rows) = match sd.filter(|s| s.has_source_html) {
+        Some(sd) => {
+            let rows = sd
+                .findings
+                .iter()
+                .map(|f| {
+                    let entity_or_source = match f
+                        .entity_type
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(et) if !f.category.trim().is_empty() => {
+                            CellValue::Text(format!("{et} ({})", f.category.trim()))
+                        }
+                        Some(et) => CellValue::Text(et.to_string()),
+                        None => text_or_empty(&f.category),
+                    };
+                    vec![
+                        CellValue::Text(schema_severity_label(f.severity).to_string()),
+                        CellValue::Text(f.code.clone()),
+                        CellValue::Text(f.message.clone()),
+                        entity_or_source,
+                        text_or_empty(&f.remediation),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            (
+                Some(format!(
+                    "{} finding(s) · {} error(s) · {} warning(s)",
+                    sd.findings.len(),
+                    sd.error_count(),
+                    sd.warning_count()
+                )),
+                rows,
+            )
+        }
+        None => (
+            Some("No stored HTML snapshot available for schema validation findings.".to_string()),
+            Vec::new(),
+        ),
+    };
+
+    ExportSheet {
+        name: "Schema & Parity Findings".to_string(),
+        subtitle,
+        columns: vec![
+            "Severity".to_string(),
+            "Code".to_string(),
+            "Message".to_string(),
+            "Entity / Source".to_string(),
+            "Remediation".to_string(),
+        ],
+        rows,
+    }
+}
+
+/// Build the Page Schema Entities sheet from `StructuredDataAnalysis.entities`.
+#[must_use]
+pub fn sheet_page_schema_entities(sd: Option<&StructuredDataAnalysis>) -> ExportSheet {
+    let (subtitle, rows) = match sd.filter(|s| s.has_source_html) {
         Some(sd) => {
             let rows = sd
                 .entities
@@ -2043,7 +2640,78 @@ fn page_schema_entities_sheet(structured: Option<&StructuredDataAnalysis>) -> Ex
     }
 }
 
-fn page_inlinks_sheet(detail: Option<&PageInspectorData>) -> ExportSheet {
+/// Build the Discovery & International Links sheet combining `hreflang_links` and `feeds`.
+#[must_use]
+pub fn sheet_page_discovery(sd: Option<&StructuredDataAnalysis>) -> ExportSheet {
+    let (subtitle, rows) = match sd.filter(|s| s.has_source_html) {
+        Some(sd) => {
+            let mut rows = Vec::with_capacity(
+                sd.discovery.hreflang_links.len() + sd.discovery.feeds.len(),
+            );
+            for hl in &sd.discovery.hreflang_links {
+                let mut notes = Vec::new();
+                notes.push(if hl.is_valid_bcp47 {
+                    "Valid BCP-47"
+                } else {
+                    "Invalid BCP-47"
+                });
+                if hl.is_self {
+                    notes.push("Self");
+                }
+                if hl.lang.eq_ignore_ascii_case("x-default") {
+                    notes.push("x-default");
+                }
+                rows.push(vec![
+                    CellValue::Text("Hreflang".to_string()),
+                    CellValue::Text(hl.lang.clone()),
+                    CellValue::Text(hl.href.clone()),
+                    CellValue::Text(notes.join(", ")),
+                ]);
+            }
+            for feed in &sd.discovery.feeds {
+                rows.push(vec![
+                    CellValue::Text("Feed".to_string()),
+                    text_or_empty(&feed.kind),
+                    CellValue::Text(feed.href.clone()),
+                    opt_text(feed.title.clone()),
+                ]);
+            }
+            (
+                Some(format!(
+                    "{} hreflang link(s) · {} feed(s) · x-default: {}",
+                    sd.discovery.hreflang_links.len(),
+                    sd.discovery.feeds.len(),
+                    if sd.discovery.has_x_default {
+                        "present"
+                    } else {
+                        "missing"
+                    }
+                )),
+                rows,
+            )
+        }
+        None => (
+            Some("No stored HTML snapshot available for discovery signal analysis.".to_string()),
+            Vec::new(),
+        ),
+    };
+
+    ExportSheet {
+        name: "Discovery & International Links".to_string(),
+        subtitle,
+        columns: vec![
+            "Kind".to_string(),
+            "Lang / Type".to_string(),
+            "URL".to_string(),
+            "Title / Notes".to_string(),
+        ],
+        rows,
+    }
+}
+
+/// Build the Page Incoming Links sheet from `PageInspectorData.inlinks`.
+#[must_use]
+pub fn sheet_page_inlinks(detail: Option<&PageInspectorData>) -> ExportSheet {
     let (subtitle, rows) = match detail {
         Some(d) => {
             let rows = d
@@ -2083,7 +2751,9 @@ fn page_inlinks_sheet(detail: Option<&PageInspectorData>) -> ExportSheet {
     }
 }
 
-fn page_outlinks_sheet(detail: Option<&PageInspectorData>) -> ExportSheet {
+/// Build the Page Outgoing Links sheet from `PageInspectorData.outlinks`.
+#[must_use]
+pub fn sheet_page_outlinks(detail: Option<&PageInspectorData>) -> ExportSheet {
     let (subtitle, rows) = match detail {
         Some(d) => {
             let rows = d
@@ -2139,7 +2809,9 @@ fn page_outlinks_sheet(detail: Option<&PageInspectorData>) -> ExportSheet {
     }
 }
 
-fn page_history_sheet(history: Option<&PageHistoryReport>) -> ExportSheet {
+/// Build the Page Crawl History sheet from `PageHistoryReport.snapshots`.
+#[must_use]
+pub fn sheet_page_history(history: Option<&PageHistoryReport>) -> ExportSheet {
     let (subtitle, rows) = match history {
         Some(hist) => {
             let rows = hist
@@ -2580,29 +3252,38 @@ fn outlier_columns() -> Vec<String> {
     ]
 }
 
-fn outlier_rows_sheet(name: String, subtitle: Option<String>, rows: &[PageRow]) -> ExportSheet {
-    let data = rows
-        .iter()
-        .map(|r| {
-            vec![
-                CellValue::Int(i64::from(r.status_code)),
-                CellValue::Text(r.url.clone()),
-                CellValue::Int(i64::from(r.depth)),
-                CellValue::Int(r.response_time_ms as i64),
-                CellValue::Int(i64::from(r.word_count)),
-                CellValue::Int(r.issues_count as i64),
-                CellValue::Int(r.critical_count as i64),
-                opt_text(r.title.clone()),
-            ]
-        })
-        .collect();
+#[allow(clippy::too_many_arguments)]
+fn outlier_table_row(
+    status_code: u16,
+    url: String,
+    depth: u32,
+    response_time_ms: u64,
+    word_count: u32,
+    issues_count: usize,
+    critical_count: usize,
+    title: Option<String>,
+) -> Vec<CellValue> {
+    vec![
+        CellValue::Int(i64::from(status_code)),
+        CellValue::Text(url),
+        CellValue::Int(i64::from(depth)),
+        CellValue::Int(response_time_ms as i64),
+        CellValue::Int(i64::from(word_count)),
+        CellValue::Int(issues_count as i64),
+        CellValue::Int(critical_count as i64),
+        opt_text(title),
+    ]
+}
 
-    ExportSheet {
-        name,
-        subtitle,
-        columns: outlier_columns(),
-        rows: data,
-    }
+fn page_callouts_columns() -> Vec<String> {
+    vec![
+        "Status".to_string(),
+        "Category".to_string(),
+        "Headline".to_string(),
+        "Detail".to_string(),
+        "Explanation".to_string(),
+        "Fix Hint".to_string(),
+    ]
 }
 
 fn root_cause_to_finding(rc: &RootCause) -> ReportFinding {
@@ -2724,6 +3405,40 @@ fn issue_severity_label(severity: IssueSeverity) -> &'static str {
     }
 }
 
+fn check_status_label(status: CheckStatus) -> &'static str {
+    match status {
+        CheckStatus::Fail => "Fail",
+        CheckStatus::Warn => "Warn",
+        CheckStatus::Pass => "Pass",
+    }
+}
+
+fn content_lint_severity_label(severity: ContentLintSeverity) -> &'static str {
+    match severity {
+        ContentLintSeverity::Critical => "Critical",
+        ContentLintSeverity::Warning => "Warning",
+        ContentLintSeverity::Info => "Info",
+    }
+}
+
+fn schema_severity_label(severity: SchemaSeverity) -> &'static str {
+    match severity {
+        SchemaSeverity::Error => "Error",
+        SchemaSeverity::Warning => "Warning",
+        SchemaSeverity::Info => "Info",
+    }
+}
+
+fn rich_result_status_label(rr: &RichResultEligibility) -> &'static str {
+    if rr.eligible {
+        "Eligible"
+    } else if !rr.invalid_fields.is_empty() {
+        "Invalid"
+    } else {
+        "Incomplete"
+    }
+}
+
 fn schema_entity_status_label(status: SchemaEntityStatus) -> &'static str {
     match status {
         SchemaEntityStatus::Eligible => "Eligible",
@@ -2765,6 +3480,20 @@ fn text_or_empty(value: &str) -> CellValue {
         CellValue::Empty
     } else {
         CellValue::Text(value.to_string())
+    }
+}
+
+fn join_or_empty(values: &[String]) -> CellValue {
+    let non_empty: Vec<&str> = values
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        CellValue::Empty
+    } else {
+        CellValue::Text(non_empty.join(", "))
     }
 }
 
@@ -3534,5 +4263,387 @@ mod tests {
                 tpl.id
             );
         }
+    }
+
+    #[test]
+    fn nine_new_chart_export_kinds_build_non_empty_typed_sheets_with_pure_helper_parity() {
+        let app = AppHandle::open_in_memory().expect("open in memory");
+        let run_id = app.seed_sounding_demo_run(true).expect("seed sounding");
+
+        let trail_id = app
+            .find_page_id_by_url(run_id, "https://example-shop.test/products/trail-runner-v4")
+            .expect("find trail")
+            .expect("trail id");
+        let slide_id = app
+            .find_page_id_by_url(run_id, "https://example-shop.test/products/recovery-slide")
+            .expect("find recovery-slide")
+            .expect("recovery-slide id");
+
+        let new_kinds = [
+            ChartExportKind::PageCallouts { page_id: slide_id },
+            ChartExportKind::PageEditorialLinks { page_id: trail_id },
+            ChartExportKind::PageContentLints { page_id: trail_id },
+            ChartExportKind::PageTopTerms { page_id: trail_id },
+            ChartExportKind::PageRichResults { page_id: slide_id },
+            ChartExportKind::PageSchemaFindings { page_id: slide_id },
+            ChartExportKind::PageDiscovery { page_id: trail_id },
+            ChartExportKind::TemplateContentOutliers {
+                template_id: "/products/*".to_string(),
+            },
+            ChartExportKind::TemplateSchemaOutliers {
+                template_id: "/products/*".to_string(),
+            },
+        ];
+
+        for kind in &new_kinds {
+            assert!(!kind.suggested_slug().is_empty());
+            assert!(!kind.display_label().is_empty());
+            assert!(!kind.display_label().contains('\u{2014}'));
+        }
+        assert_eq!(
+            ChartExportKind::PageCallouts { page_id: slide_id }.suggested_slug(),
+            "page-callouts"
+        );
+        assert_eq!(
+            ChartExportKind::PageEditorialLinks { page_id: trail_id }.suggested_slug(),
+            "editorial-links"
+        );
+        assert_eq!(
+            ChartExportKind::PageContentLints { page_id: trail_id }.suggested_slug(),
+            "content-lints"
+        );
+        assert_eq!(
+            ChartExportKind::PageTopTerms { page_id: trail_id }.suggested_slug(),
+            "top-terms"
+        );
+        assert_eq!(
+            ChartExportKind::PageRichResults { page_id: slide_id }.suggested_slug(),
+            "rich-results"
+        );
+        assert_eq!(
+            ChartExportKind::PageSchemaFindings { page_id: slide_id }.suggested_slug(),
+            "schema-findings"
+        );
+        assert_eq!(
+            ChartExportKind::PageDiscovery { page_id: trail_id }.suggested_slug(),
+            "page-discovery"
+        );
+        assert_eq!(
+            ChartExportKind::TemplateContentOutliers {
+                template_id: "/products/*".to_string(),
+            }
+            .suggested_slug(),
+            "content-outliers-products"
+        );
+        assert_eq!(
+            ChartExportKind::TemplateSchemaOutliers {
+                template_id: "/products/*".to_string(),
+            }
+            .suggested_slug(),
+            "schema-outliers-products"
+        );
+
+        // 1. PageCallouts
+        let callouts = app
+            .build_chart_sheet(run_id, &ChartExportKind::PageCallouts { page_id: slide_id })
+            .expect("page callouts");
+        assert_eq!(
+            callouts.columns,
+            vec!["Status", "Category", "Headline", "Detail", "Explanation", "Fix Hint"]
+        );
+        assert!(!callouts.rows.is_empty());
+
+        // 2. PageEditorialLinks + 1:1 parity with sheet_page_editorial_links
+        let trail_ca = app
+            .page_content_analysis(trail_id)
+            .expect("trail content analysis");
+        let ed_links = app
+            .build_chart_sheet(
+                run_id,
+                &ChartExportKind::PageEditorialLinks { page_id: trail_id },
+            )
+            .expect("editorial links");
+        assert_eq!(
+            ed_links.columns,
+            vec!["Target URL", "Anchor Text", "Section", "Kind", "Target Host"]
+        );
+        assert!(!ed_links.rows.is_empty());
+        assert_eq!(ed_links, sheet_page_editorial_links(trail_ca.as_ref()));
+
+        // 3. PageContentLints + 1:1 parity with sheet_page_content_lints
+        let lints = app
+            .build_chart_sheet(
+                run_id,
+                &ChartExportKind::PageContentLints { page_id: trail_id },
+            )
+            .expect("content lints");
+        assert_eq!(lints.columns, vec!["Severity", "Code", "Title", "Detail"]);
+        assert!(!lints.rows.is_empty());
+        assert_eq!(lints, sheet_page_content_lints(trail_ca.as_ref()));
+
+        // 4. PageTopTerms + 1:1 parity with sheet_page_top_terms
+        let terms = app
+            .build_chart_sheet(run_id, &ChartExportKind::PageTopTerms { page_id: trail_id })
+            .expect("top terms");
+        assert_eq!(
+            terms.columns,
+            vec!["Term", "Occurrences", "In Title", "In H1", "In H2", "In Lead"]
+        );
+        assert!(!terms.rows.is_empty());
+        assert!(matches!(terms.rows[0][1], CellValue::Int(_)));
+        assert!(matches!(terms.rows[0][2], CellValue::Bool(_)));
+        assert_eq!(terms, sheet_page_top_terms(trail_ca.as_ref()));
+
+        // 5. PageRichResults + 1:1 parity with sheet_page_rich_results
+        let slide_sd = app
+            .page_structured_data(slide_id)
+            .expect("slide structured data");
+        let rich = app
+            .build_chart_sheet(
+                run_id,
+                &ChartExportKind::PageRichResults { page_id: slide_id },
+            )
+            .expect("rich results");
+        assert_eq!(
+            rich.columns,
+            vec![
+                "Family",
+                "Schema Type",
+                "Status",
+                "Syntax",
+                "Missing Required",
+                "Missing Recommended",
+                "Invalid Fields",
+            ]
+        );
+        assert!(!rich.rows.is_empty());
+        assert_eq!(rich, sheet_page_rich_results(slide_sd.as_ref()));
+
+        // 6. PageSchemaFindings + 1:1 parity with sheet_page_schema_findings
+        let findings = app
+            .build_chart_sheet(
+                run_id,
+                &ChartExportKind::PageSchemaFindings { page_id: slide_id },
+            )
+            .expect("schema findings");
+        assert_eq!(
+            findings.columns,
+            vec!["Severity", "Code", "Message", "Entity / Source", "Remediation"]
+        );
+        assert!(!findings.rows.is_empty());
+        assert_eq!(findings, sheet_page_schema_findings(slide_sd.as_ref()));
+
+        // 7. PageDiscovery (contains both Hreflang and Feed rows)
+        let trail_sd = app
+            .page_structured_data(trail_id)
+            .expect("trail structured data");
+        let discovery = app
+            .build_chart_sheet(
+                run_id,
+                &ChartExportKind::PageDiscovery { page_id: trail_id },
+            )
+            .expect("discovery");
+        assert_eq!(
+            discovery.columns,
+            vec!["Kind", "Lang / Type", "URL", "Title / Notes"]
+        );
+        assert!(
+            discovery
+                .rows
+                .iter()
+                .any(|r| r[0] == CellValue::Text("Hreflang".to_string()))
+        );
+        assert!(
+            discovery
+                .rows
+                .iter()
+                .any(|r| r[0] == CellValue::Text("Feed".to_string()))
+        );
+        assert_eq!(discovery, sheet_page_discovery(trail_sd.as_ref()));
+
+        // 8. TemplateContentOutliers + 1:1 parity with sheet_template_content_outliers
+        let content_bp = app
+            .template_content_blueprint(run_id, "/products/*")
+            .expect("products content blueprint");
+        let content_outliers = app
+            .build_chart_sheet(
+                run_id,
+                &ChartExportKind::TemplateContentOutliers {
+                    template_id: "/products/*".to_string(),
+                },
+            )
+            .expect("content outliers");
+        assert_eq!(
+            content_outliers.columns,
+            vec!["URL", "Body Words", "Signal %", "Missing Headings"]
+        );
+        assert!(!content_outliers.rows.is_empty());
+        assert!(matches!(content_outliers.rows[0][1], CellValue::Int(_)));
+        assert!(matches!(content_outliers.rows[0][2], CellValue::Pct(_)));
+        assert_eq!(
+            content_outliers,
+            sheet_template_content_outliers(&content_bp)
+        );
+
+        // 9. TemplateSchemaOutliers + 1:1 parity with sheet_template_schema_outliers
+        let schema_bp = app
+            .template_schema_blueprint(run_id, "/products/*")
+            .expect("products schema blueprint");
+        let schema_outliers = app
+            .build_chart_sheet(
+                run_id,
+                &ChartExportKind::TemplateSchemaOutliers {
+                    template_id: "/products/*".to_string(),
+                },
+            )
+            .expect("schema outliers");
+        assert_eq!(
+            schema_outliers.columns,
+            vec!["URL", "Schema Score", "Reason"]
+        );
+        assert!(!schema_outliers.rows.is_empty());
+        assert!(matches!(schema_outliers.rows[0][1], CellValue::Int(_)));
+        assert_eq!(schema_outliers, sheet_template_schema_outliers(&schema_bp));
+
+        // Unification check: ALL Outliers* variants share identical 8-column schema with sheet_outliers_pages.
+        let expected_outlier_cols = sheet_outliers_pages("Test", None, &[]).columns;
+        for kind in [
+            ChartExportKind::OutliersSlow,
+            ChartExportKind::OutliersDeep,
+            ChartExportKind::OutliersIssues,
+            ChartExportKind::OutliersBroken,
+            ChartExportKind::OutliersRedirects,
+            ChartExportKind::OutliersThin,
+            ChartExportKind::OutliersMissingAlt,
+        ] {
+            let s = app.build_chart_sheet(run_id, &kind).expect("outlier sheet");
+            assert_eq!(s.columns, expected_outlier_cols, "mismatch for {kind:?}");
+        }
+    }
+
+    #[test]
+    fn export_chart_filtered_writes_filtered_rows_and_filters_applied_provenance() {
+        use std::io::Read as _;
+
+        use crawl_export::TableViewSpec;
+        use flate2::read::DeflateDecoder;
+
+        fn extract_zip_entry(zip: &[u8], target_name: &str) -> Option<String> {
+            let mut i = 0usize;
+            while i + 30 <= zip.len() {
+                if &zip[i..i + 4] != b"PK\x03\x04" {
+                    break;
+                }
+                let comp_method = u16::from_le_bytes([zip[i + 8], zip[i + 9]]);
+                let comp_size =
+                    u32::from_le_bytes([zip[i + 18], zip[i + 19], zip[i + 20], zip[i + 21]])
+                        as usize;
+                let name_len = u16::from_le_bytes([zip[i + 26], zip[i + 27]]) as usize;
+                let extra_len = u16::from_le_bytes([zip[i + 28], zip[i + 29]]) as usize;
+                let name_start = i + 30;
+                let data_start = name_start + name_len + extra_len;
+                let data_end = data_start + comp_size;
+                if data_end > zip.len() {
+                    break;
+                }
+                let name = std::str::from_utf8(&zip[name_start..name_start + name_len]).ok()?;
+                if name == target_name {
+                    let slice = &zip[data_start..data_end];
+                    if comp_method == 8 {
+                        let mut dec = DeflateDecoder::new(slice);
+                        let mut out = String::new();
+                        dec.read_to_string(&mut out).ok()?;
+                        return Some(out);
+                    }
+                    return String::from_utf8(slice.to_vec()).ok();
+                }
+                i = data_end;
+            }
+            None
+        }
+
+        let app = AppHandle::open_in_memory().expect("open in memory");
+        let run_id = app.seed_sounding_demo_run(false).expect("seed sounding");
+        let dir = temp_export_dir("chart-filtered");
+
+        let kind = ChartExportKind::UrlLedger {
+            template_scope: None,
+            issue_scope: None,
+        };
+        let full_sheet = app.build_chart_sheet(run_id, &kind).expect("full sheet");
+        assert!(full_sheet.rows.len() >= 10);
+
+        // Build an active TableViewSpec: filter Status = 200, URL contains "/products/", sort Words desc.
+        let mut view = TableViewSpec::default();
+        view.toggle_value_filter(0, "Status", "200");
+        view.set_contains_filter(1, "URL", "/products/");
+        view.set_sort(5, "Words", true);
+        view.context_filters
+            .push(("Hub".to_string(), "URL Ledger".to_string()));
+
+        // 1. XLSX embeds the "Filters Applied" worksheet as sheet2.
+        let xlsx_path = dir.join("products-ledger.xlsx");
+        let xlsx_res = app
+            .export_chart_filtered(run_id, &kind, &view, ExportFormat::Xlsx, &xlsx_path)
+            .expect("export filtered xlsx");
+        assert_eq!(xlsx_res.total_rows, full_sheet.rows.len());
+        assert_eq!(xlsx_res.rows_exported, 4);
+        assert!(xlsx_res.filter_sheet_included);
+        assert_eq!(xlsx_res.companion_filter_path, None);
+        assert!(xlsx_res.bytes_written > 0);
+        let xlsx_bytes = fs::read(&xlsx_path).expect("read xlsx");
+        let wb_xml = extract_zip_entry(&xlsx_bytes, "xl/workbook.xml").expect("workbook.xml");
+        assert!(wb_xml.contains("name=\"Filters Applied\""), "wb={wb_xml}");
+        let sheet2_xml =
+            extract_zip_entry(&xlsx_bytes, "xl/worksheets/sheet2.xml").expect("sheet2.xml");
+        assert!(sheet2_xml.contains("Status"), "sheet2={sheet2_xml}");
+        assert!(sheet2_xml.contains("/products/"), "sheet2={sheet2_xml}");
+        assert!(sheet2_xml.contains("Words"), "sheet2={sheet2_xml}");
+
+        // 2. CSV writes filtered data + companion -filters.csv provenance file.
+        let csv_path = dir.join("products-ledger.csv");
+        let csv_res = app
+            .export_chart_filtered(run_id, &kind, &view, ExportFormat::Csv, &csv_path)
+            .expect("export filtered csv");
+        assert_eq!(csv_res.total_rows, full_sheet.rows.len());
+        assert_eq!(csv_res.rows_exported, 4);
+        assert!(csv_res.filter_sheet_included);
+        let comp_path = csv_res
+            .companion_filter_path
+            .expect("companion -filters.csv path");
+        assert!(comp_path.ends_with("products-ledger-filters.csv"));
+        assert!(comp_path.exists());
+        let csv_text = fs::read_to_string(&csv_path).expect("read csv");
+        let csv_lines: Vec<&str> = csv_text.lines().collect();
+        assert_eq!(csv_lines.len(), 5); // header + 4 matching product rows
+        // Verify sorted by Words descending: carbon-racer-pro (780) -> trail-runner-v4 (640) -> recovery-slide (530) -> merino-ankle-sock (410).
+        assert!(csv_lines[1].contains("carbon-racer-pro"));
+        assert!(csv_lines[4].contains("merino-ankle-sock"));
+        let comp_text = fs::read_to_string(&comp_path).expect("read companion csv");
+        assert!(comp_text.contains("Column Filter,Status,equals,200"));
+        assert!(comp_text.contains("/products/"));
+
+        // 3. TXT appends "# Filters Applied" provenance table.
+        let txt_path = dir.join("products-ledger.txt");
+        let txt_res = app
+            .export_chart_filtered(run_id, &kind, &view, ExportFormat::Txt, &txt_path)
+            .expect("export filtered txt");
+        assert!(txt_res.filter_sheet_included);
+        assert_eq!(txt_res.companion_filter_path, None);
+        let txt = fs::read_to_string(&txt_path).expect("read txt");
+        assert!(txt.contains("# Filters Applied"), "txt={txt}");
+        assert!(txt.contains("/products/"), "txt={txt}");
+
+        // 4. Backward-compatible export_chart omits filter provenance when unfiltered.
+        let unfiltered_csv = dir.join("unfiltered.csv");
+        let unf_res = app
+            .export_chart(run_id, &kind, ExportFormat::Csv, &unfiltered_csv)
+            .expect("export unfiltered csv");
+        assert_eq!(unf_res.rows_exported, full_sheet.rows.len());
+        assert_eq!(unf_res.total_rows, full_sheet.rows.len());
+        assert!(!unf_res.filter_sheet_included);
+        assert_eq!(unf_res.companion_filter_path, None);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

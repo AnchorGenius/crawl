@@ -216,11 +216,94 @@ pub struct CrawledPage {
     pub fetched_at_unix_ms: i64,
 }
 
+/// Distinct lifecycle phase reported while a crawl run is active.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum CrawlPhase {
+    #[default]
+    Starting,
+    FetchingRobots {
+        host: String,
+    },
+    CrawlingPages {
+        queued: usize,
+        in_flight: usize,
+        max_pages: usize,
+    },
+    DiscoveringSitemaps {
+        sitemaps_checked: usize,
+        urls_found: usize,
+    },
+    ProbingOutlinks {
+        checked: usize,
+        total: usize,
+    },
+    Finalizing,
+}
+
+impl CrawlPhase {
+    /// Zero-based index into the 4-stage operator stepper:
+    /// 0 = Rules & Entry, 1 = Crawling Pages, 2 = Sitemaps, 3 = Link Checks & Sounding.
+    pub fn step_index(&self) -> usize {
+        match self {
+            Self::Starting | Self::FetchingRobots { .. } => 0,
+            Self::CrawlingPages { .. } => 1,
+            Self::DiscoveringSitemaps { .. } => 2,
+            Self::ProbingOutlinks { .. } | Self::Finalizing => 3,
+        }
+    }
+
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Self::Starting => "Starting",
+            Self::FetchingRobots { .. } => "Checking robots.txt",
+            Self::CrawlingPages { .. } => "Crawling pages",
+            Self::DiscoveringSitemaps { .. } => "Reading sitemaps",
+            Self::ProbingOutlinks { .. } => "Checking link statuses",
+            Self::Finalizing => "Building sounding",
+        }
+    }
+
+    pub fn summary_text(&self) -> String {
+        match self {
+            Self::Starting => "Preparing crawl workers and frontier...".to_owned(),
+            Self::FetchingRobots { host } => format!("Fetching robots.txt rules for {host}..."),
+            Self::CrawlingPages {
+                queued,
+                in_flight,
+                max_pages,
+            } => format!(
+                "{in_flight} active worker(s) · {queued} queued · cap {max_pages} pages"
+            ),
+            Self::DiscoveringSitemaps {
+                sitemaps_checked,
+                urls_found,
+            } => format!(
+                "Scanned {sitemaps_checked} sitemap(s) · {urls_found} in-scope URLs found"
+            ),
+            Self::ProbingOutlinks { checked, total } => {
+                if *checked > 0 {
+                    format!("Probed {checked} of {total} unvisited outgoing links...")
+                } else {
+                    format!("Running bounded HEAD checks on {total} unvisited links...")
+                }
+            }
+            Self::Finalizing => {
+                "Persisting crawl summary and computing site architecture...".to_owned()
+            }
+        }
+    }
+}
+
 /// Events emitted while a crawl is running.
 #[derive(Clone, Debug)]
 pub enum CrawlProgressEvent {
     Started {
         start_url: String,
+    },
+    PhaseChanged {
+        phase: CrawlPhase,
+        detail: String,
     },
     PageCrawled(Box<CrawledPage>),
     PageFailed {

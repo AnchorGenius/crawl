@@ -12,7 +12,10 @@ use url::{Host, Url};
 
 pub const DEFAULT_PROBE_USER_AGENT: &str =
     "AnchorGeniusCrawl/0.1 (+https://anchorgenius.com/crawl)";
+const PROBE_CONNECT_TIMEOUT_SECS: u64 = 4;
 const PROBE_TIMEOUT_SECS: u64 = 6;
+const PROBE_URL_MAX_TOTAL_SECS: u64 = 12;
+const PROBE_BATCH_DEFAULT_TIMEOUT_SECS: u64 = 25;
 const MAX_REDIRECT_HOPS: u8 = 6;
 
 /// Outcome of a lightweight redirect-aware HTTP `HEAD` (with `GET` fallback) probe.
@@ -78,6 +81,7 @@ pub fn build_probe_client(user_agent: &str) -> Result<Client, reqwest::Error> {
     Client::builder()
         .user_agent(ua)
         .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(PROBE_CONNECT_TIMEOUT_SECS))
         .timeout(Duration::from_secs(PROBE_TIMEOUT_SECS))
         .build()
 }
@@ -99,8 +103,28 @@ pub fn is_loopback_url(raw: &str) -> bool {
 }
 
 /// Probe a single URL using `HEAD` (falling back to header-only `GET` on 403/405/501)
-/// and trace up to 6 manual redirect hops.
+/// and trace up to 6 manual redirect hops within a strict overall per-URL deadline.
 pub async fn probe_url_status(client: &Client, url: &str) -> LinkProbeResult {
+    match tokio::time::timeout(
+        Duration::from_secs(PROBE_URL_MAX_TOTAL_SECS),
+        probe_url_status_inner(client, url),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => LinkProbeResult {
+            url: url.to_owned(),
+            status_code: 0,
+            initial_status_code: None,
+            redirect_hops: 0,
+            final_url: None,
+            error_message: Some("Request timed out".to_owned()),
+            checked_at_unix_ms: now_unix_ms(),
+        },
+    }
+}
+
+async fn probe_url_status_inner(client: &Client, url: &str) -> LinkProbeResult {
     let original_trimmed = url.trim();
     let parsed = match Url::parse(original_trimmed) {
         Ok(u) => u,
@@ -239,7 +263,8 @@ pub async fn probe_url_status(client: &Client, url: &str) -> LinkProbeResult {
     }
 }
 
-/// Probe a deduplicated batch of URLs with bounded concurrency (`max_concurrency.clamp(1, 8)`).
+/// Probe a deduplicated batch of URLs with bounded concurrency (`max_concurrency.clamp(1, 8)`)
+/// and a default overall wall-clock budget so stalled hosts cannot block crawl completion.
 ///
 /// Uses a `JoinSet` so dropping the returned future (e.g. via `tokio::select!` cancellation)
 /// immediately aborts all in-flight probe tasks.
@@ -247,6 +272,24 @@ pub async fn probe_urls_batch(
     urls: Vec<String>,
     max_concurrency: usize,
     user_agent: &str,
+) -> Vec<LinkProbeResult> {
+    probe_urls_batch_with_timeout(
+        urls,
+        max_concurrency,
+        user_agent,
+        Duration::from_secs(PROBE_BATCH_DEFAULT_TIMEOUT_SECS),
+    )
+    .await
+}
+
+/// Probe a deduplicated batch of URLs with bounded concurrency and an explicit overall wall-clock
+/// timeout. Any probes still in flight when `overall_timeout` elapses are aborted cleanly and all
+/// results collected so far are returned in original input order.
+pub async fn probe_urls_batch_with_timeout(
+    urls: Vec<String>,
+    max_concurrency: usize,
+    user_agent: &str,
+    overall_timeout: Duration,
 ) -> Vec<LinkProbeResult> {
     let mut seen = HashSet::new();
     let mut deduped = Vec::new();
@@ -299,10 +342,22 @@ pub async fn probe_urls_batch(
         });
     }
 
+    let deadline = tokio::time::Instant::now() + overall_timeout;
     let mut indexed = Vec::with_capacity(total);
-    while let Some(joined) = tasks.join_next().await {
-        if let Ok(pair) = joined {
-            indexed.push(pair);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            tasks.abort_all();
+            break;
+        }
+        match tokio::time::timeout(remaining, tasks.join_next()).await {
+            Ok(Some(Ok(pair))) => indexed.push(pair),
+            Ok(Some(Err(_))) => {}
+            Ok(None) => break,
+            Err(_) => {
+                tasks.abort_all();
+                break;
+            }
         }
     }
 
@@ -506,5 +561,43 @@ mod tests {
         assert_eq!(results[3].url, bad);
         assert_eq!(results[3].status_code, 0);
         assert!(results[3].error_message.is_some());
+    }
+
+    #[tokio::test]
+    async fn batch_overall_timeout_aborts_tarpit_and_returns_completed_results() {
+        let (ok_origin, _, _) = spawn_probe_fixture().await;
+        let tarpit_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let tarpit_addr = tarpit_listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = tarpit_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    // Hold TCP socket open silently without sending any HTTP response.
+                    let _keep = sock;
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                });
+            }
+        });
+
+        let ok_url = format!("{ok_origin}/ok");
+        let stall_url = format!("http://{tarpit_addr}/stall");
+        let started = tokio::time::Instant::now();
+        let results = probe_urls_batch_with_timeout(
+            vec![ok_url.clone(), stall_url],
+            4,
+            DEFAULT_PROBE_USER_AGENT,
+            Duration::from_millis(350),
+        )
+        .await;
+
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "batch timeout must abort stalled tarpit quickly"
+        );
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].url, ok_url);
+        assert_eq!(results[0].status_code, 200);
     }
 }

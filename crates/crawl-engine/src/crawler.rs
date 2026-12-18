@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
 use tokio::sync::{Mutex, Semaphore, mpsc, watch};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep};
 use url::Url;
 
@@ -13,9 +14,11 @@ use crate::parser::{compress_snapshot, detect_issues, is_in_host_scope, normaliz
 use crate::renderer::{FetchOutcome, HttpRenderer, PageRenderer, RenderError};
 use crate::robots::RobotsPolicy;
 use crate::sitemap::{ParsedSitemap, decode_sitemap_bytes, parse_sitemap_xml};
-use crate::types::{CrawlConfig, CrawlProgressEvent, CrawledPage};
+use crate::types::{CrawlConfig, CrawlPhase, CrawlProgressEvent, CrawledPage};
 
 const MAX_CHILD_SITEMAPS: usize = 64;
+const SITEMAP_CONCURRENCY: usize = 4;
+const SITEMAP_DISCOVERY_BUDGET: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Error)]
 pub enum CrawlError {
@@ -25,11 +28,68 @@ pub enum CrawlError {
     Renderer(#[from] RenderError),
 }
 
+/// Normalize and validate a user-entered start URL, prepending `https://` when no scheme is present.
+pub fn normalize_start_url(raw: &str) -> Result<String, CrawlError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CrawlError::InvalidStartUrl("start URL is empty".into()));
+    }
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let parsed = Url::parse(&with_scheme).map_err(|e| CrawlError::InvalidStartUrl(e.to_string()))?;
+    if parsed.host_str().is_none() {
+        return Err(CrawlError::InvalidStartUrl(
+            "start URL must include a valid host".into(),
+        ));
+    }
+    normalize_url(&parsed)
+        .ok_or_else(|| CrawlError::InvalidStartUrl("only http and https URLs are supported".into()))
+}
+
 fn now_unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancel_rx.borrow_and_update() {
+            return;
+        }
+        if cancel_rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+fn hosts_equal(a: &Url, b: &Url) -> bool {
+    match (a.host_str(), b.host_str()) {
+        (Some(ah), Some(bh)) => ah.eq_ignore_ascii_case(bh),
+        _ => false,
+    }
+}
+
+/// Return true when two URLs share the same host or differ only by a leading `www.` prefix.
+fn is_www_equivalent_host(a: &Url, b: &Url) -> bool {
+    let (Some(ah), Some(bh)) = (a.host_str(), b.host_str()) else {
+        return false;
+    };
+    let al = ah.to_ascii_lowercase();
+    let bl = bh.to_ascii_lowercase();
+    al == bl
+        || al.strip_prefix("www.") == Some(bl.as_str())
+        || bl.strip_prefix("www.") == Some(al.as_str())
+}
+
+fn canonical_origin_url(url: &Url) -> Option<Url> {
+    let host = url.host_str()?;
+    let port_part = url.port().map(|p| format!(":{p}")).unwrap_or_default();
+    Url::parse(&format!("{}://{}{}/", url.scheme(), host, port_part)).ok()
 }
 
 struct HostPacer {
@@ -46,7 +106,10 @@ impl HostPacer {
         }
     }
 
-    async fn wait(&self) {
+    async fn wait_cancellable(&self, cancel_rx: &mut watch::Receiver<bool>) -> bool {
+        if *cancel_rx.borrow() {
+            return false;
+        }
         let target = {
             let mut slot = self.next_slot.lock().await;
             let now = Instant::now();
@@ -56,8 +119,13 @@ impl HostPacer {
         };
         let now = Instant::now();
         if target > now {
-            sleep(target - now).await;
+            tokio::select! {
+                biased;
+                _ = wait_for_cancel(cancel_rx) => return false,
+                () = sleep(target - now) => {}
+            }
         }
+        !*cancel_rx.borrow()
     }
 }
 
@@ -178,12 +246,26 @@ impl CrawlEngine {
         tx: mpsc::Sender<CrawlProgressEvent>,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<(), CrawlError> {
-        let raw_start = Url::parse(config.start_url.trim())
-            .map_err(|e| CrawlError::InvalidStartUrl(e.to_string()))?;
-        let start_norm = normalize_url(&raw_start).ok_or_else(|| {
-            CrawlError::InvalidStartUrl("only http and https URLs are supported".into())
-        })?;
-        let base_url =
+        self.run_with_weirs_and_sitemap_budget(
+            config,
+            weirs,
+            tx,
+            cancel_rx,
+            SITEMAP_DISCOVERY_BUDGET,
+        )
+        .await
+    }
+
+    async fn run_with_weirs_and_sitemap_budget(
+        &self,
+        config: CrawlConfig,
+        weirs: LiveWeirs,
+        tx: mpsc::Sender<CrawlProgressEvent>,
+        mut cancel_rx: watch::Receiver<bool>,
+        sitemap_budget: Duration,
+    ) -> Result<(), CrawlError> {
+        let start_norm = normalize_start_url(&config.start_url)?;
+        let mut scope_base_url =
             Url::parse(&start_norm).map_err(|e| CrawlError::InvalidStartUrl(e.to_string()))?;
 
         let _ = tx
@@ -192,67 +274,153 @@ impl CrawlEngine {
             })
             .await;
 
-        let robots = if config.respect_robots {
-            fetch_robots(&base_url, &config.user_agent, config.timeout_ms).await
+        let (mut robots, mut robots_found) = if config.respect_robots {
+            let host = scope_base_url
+                .host_str()
+                .unwrap_or("target host")
+                .to_owned();
+            let _ = tx
+                .send(CrawlProgressEvent::PhaseChanged {
+                    phase: CrawlPhase::FetchingRobots { host: host.clone() },
+                    detail: format!("Checking robots.txt on {host}..."),
+                })
+                .await;
+            tokio::select! {
+                biased;
+                _ = wait_for_cancel(&mut cancel_rx) => {
+                    let _ = tx
+                        .send(CrawlProgressEvent::Completed {
+                            pages_crawled: 0,
+                            pages_failed: 0,
+                            cancelled: true,
+                        })
+                        .await;
+                    return Ok(());
+                }
+                res = fetch_robots(&scope_base_url, &config.user_agent, config.timeout_ms) => res,
+            }
         } else {
-            RobotsPolicy::default()
+            (RobotsPolicy::default(), false)
         };
 
         let effective_rps = match robots.crawl_delay_secs {
             Some(delay) if delay > 0.0 => config.requests_per_second.min(1.0 / delay),
             _ => config.requests_per_second,
         };
+        let crawl_start_detail = match robots.crawl_delay_secs {
+            Some(delay) if delay > 0.0 => format!(
+                "Robots.txt requests Crawl-delay {delay:.1}s (pacing at {effective_rps:.2} req/s)."
+            ),
+            _ if robots_found => format!("Robots.txt loaded. Fetching entry URL {start_norm}"),
+            _ => format!("Fetching entry URL {start_norm}"),
+        };
+        let _ = tx
+            .send(CrawlProgressEvent::PhaseChanged {
+                phase: CrawlPhase::CrawlingPages {
+                    queued: 1,
+                    in_flight: 0,
+                    max_pages: config.max_pages,
+                },
+                detail: crawl_start_detail,
+            })
+            .await;
         let pacer = Arc::new(HostPacer::new(effective_rps));
-        let sem = Arc::new(Semaphore::new(config.concurrency.clamp(1, 32)));
+        let max_workers = config.concurrency.clamp(1, 32);
+        let sem = Arc::new(Semaphore::new(max_workers));
 
         let mut seen = HashSet::new();
         let mut queue = VecDeque::new();
         seen.insert(start_norm.clone());
         queue.push_back((start_norm, 0u32));
 
-        // Discover sitemap URLs up front, but hold them until BFS from D0 finishes
-        // so real internal-link click depth (D0 -> D1 -> D2 -> D3+) is preserved!
+        // Discover sitemaps lazily only after BFS from D0 drains and budget remains.
+        // This guarantees D0 starts immediately (never stalling at 0 pages on large sitemap
+        // indexes), preserves real internal-link click depth (D0 -> D1 -> D2 -> D3+), and
+        // uses the canonical host if D0 redirected between apex and `www.`.
+        let mut sitemaps_discovered = !config.discover_sitemaps;
         let mut deferred_sitemaps = VecDeque::new();
-        if config.discover_sitemaps && !*cancel_rx.borrow() {
-            let sitemap_urls = self
-                .discover_sitemap_urls(&base_url, &robots, &config, &cancel_rx)
-                .await;
-            for sm_url in sitemap_urls {
-                if weirs.is_excluded(&sm_url) {
-                    continue;
-                }
-                deferred_sitemaps.push_back(sm_url);
-            }
-        }
+        let mut in_flight = JoinSet::new();
 
         let mut pages_crawled = 0usize;
         let mut pages_failed = 0usize;
         let mut cancelled = false;
 
         loop {
-            if queue.is_empty() {
+            if *cancel_rx.borrow() {
+                cancelled = true;
+                in_flight.abort_all();
+                break;
+            }
+
+            if queue.is_empty()
+                && in_flight.is_empty()
+                && pages_crawled + pages_failed < config.max_pages
+            {
+                if !sitemaps_discovered {
+                    sitemaps_discovered = true;
+                    let host = scope_base_url
+                        .host_str()
+                        .unwrap_or("target host")
+                        .to_owned();
+                    let _ = tx
+                        .send(CrawlProgressEvent::PhaseChanged {
+                            phase: CrawlPhase::DiscoveringSitemaps {
+                                sitemaps_checked: 0,
+                                urls_found: 0,
+                            },
+                            detail: format!("Scanning sitemaps on {host}..."),
+                        })
+                        .await;
+                    let sitemap_urls = self
+                        .discover_sitemap_urls_with_budget(
+                            &scope_base_url,
+                            &robots,
+                            &config,
+                            &tx,
+                            &mut cancel_rx,
+                            sitemap_budget,
+                        )
+                        .await;
+                    if *cancel_rx.borrow() {
+                        cancelled = true;
+                        break;
+                    }
+                    let mut added_count = 0usize;
+                    for sm_url in sitemap_urls {
+                        if !weirs.is_excluded(&sm_url) {
+                            deferred_sitemaps.push_back(sm_url);
+                            added_count += 1;
+                        }
+                    }
+                    if added_count > 0 {
+                        let _ = tx
+                            .send(CrawlProgressEvent::PhaseChanged {
+                                phase: CrawlPhase::CrawlingPages {
+                                    queued: queue.len() + deferred_sitemaps.len(),
+                                    in_flight: in_flight.len(),
+                                    max_pages: config.max_pages,
+                                },
+                                detail: format!(
+                                    "Queued {added_count} sitemap URLs for discovery."
+                                ),
+                            })
+                            .await;
+                    }
+                }
+
                 while let Some(sm_url) = deferred_sitemaps.pop_front() {
                     if seen.insert(sm_url.clone()) {
                         queue.push_back((sm_url, 1u32));
-                        if queue.len() >= config.concurrency.max(1) {
+                        if queue.len() >= max_workers {
                             break;
                         }
                     }
                 }
             }
-            if queue.is_empty() || pages_crawled + pages_failed >= config.max_pages {
-                break;
-            }
-            if *cancel_rx.borrow() {
-                cancelled = true;
-                break;
-            }
 
-            let remaining = config.max_pages - (pages_crawled + pages_failed);
-            let batch_size = queue.len().min(config.concurrency.max(1)).min(remaining);
-            let mut handles = Vec::with_capacity(batch_size);
-
-            for _ in 0..batch_size {
+            while in_flight.len() < max_workers
+                && pages_crawled + pages_failed + in_flight.len() < config.max_pages
+            {
                 let Some((url_str, depth)) = queue.pop_front() else {
                     break;
                 };
@@ -271,66 +439,157 @@ impl CrawlEngine {
                 let sem = Arc::clone(&sem);
                 let include_subdomains = config.include_subdomains;
                 let capture_raw_html = config.capture_raw_html;
-                let cancel = cancel_rx.clone();
+                let mut cancel = cancel_rx.clone();
 
-                handles.push(tokio::spawn(async move {
+                in_flight.spawn(async move {
                     let _permit = sem.acquire_owned().await.ok()?;
-                    if *cancel.borrow() {
+                    if !pacer.wait_cancellable(&mut cancel).await {
                         return None;
                     }
-                    pacer.wait().await;
-                    if *cancel.borrow() {
-                        return None;
-                    }
-                    let outcome = renderer.fetch(&parsed_url).await;
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = wait_for_cancel(&mut cancel) => return None,
+                        res = renderer.fetch(&parsed_url) => res,
+                    };
                     Some((url_str, depth, outcome, include_subdomains, capture_raw_html))
-                }));
+                });
             }
 
-            for handle in handles {
-                let Ok(Some((url_str, depth, outcome, include_subdomains, capture_raw_html))) =
-                    handle.await
-                else {
-                    continue;
-                };
+            if in_flight.is_empty() {
+                if pages_crawled + pages_failed >= config.max_pages {
+                    break;
+                }
+                if queue.is_empty() && deferred_sitemaps.is_empty() && sitemaps_discovered {
+                    break;
+                }
+                continue;
+            }
 
-                match outcome {
-                    Ok(fetch) => {
-                        let page = build_crawled_page(
-                            url_str,
-                            depth,
-                            fetch,
-                            include_subdomains,
-                            capture_raw_html,
-                        );
+            let joined = tokio::select! {
+                biased;
+                _ = wait_for_cancel(&mut cancel_rx) => {
+                    cancelled = true;
+                    in_flight.abort_all();
+                    break;
+                }
+                res = in_flight.join_next() => res,
+            };
 
-                        if depth < config.max_depth {
-                            for link in &page.links {
-                                if link.is_internal
-                                    && let Ok(u) = Url::parse(&link.target_url)
-                                    && is_in_host_scope(&base_url, &u, config.include_subdomains)
-                                    && !weirs.is_excluded(&link.target_url)
-                                    && !seen.contains(&link.target_url)
-                                {
-                                    seen.insert(link.target_url.clone());
-                                    queue.push_back((link.target_url.clone(), depth + 1));
+            let Some(Ok(Some((url_str, depth, outcome, include_subdomains, capture_raw_html)))) =
+                joined
+            else {
+                continue;
+            };
+
+            match outcome {
+                Ok(fetch) => {
+                    // Canonical apex <-> www. host redirect on depth 0 promotes scope_base_url
+                    // so internal links and sitemaps on the canonical host stay in scope.
+                    let mut canonical_host_note: Option<String> = None;
+                    if depth == 0
+                        && is_www_equivalent_host(&scope_base_url, &fetch.final_url)
+                        && !hosts_equal(&scope_base_url, &fetch.final_url)
+                        && let Some(canonical_origin) = canonical_origin_url(&fetch.final_url)
+                    {
+                        let new_host = canonical_origin
+                            .host_str()
+                            .unwrap_or("canonical host")
+                            .to_owned();
+                        scope_base_url = canonical_origin;
+                        canonical_host_note =
+                            Some(format!("Redirected to canonical host {new_host}."));
+                        if config.respect_robots && !robots_found {
+                            let (canonical_robots, found) = tokio::select! {
+                                biased;
+                                _ = wait_for_cancel(&mut cancel_rx) => {
+                                    cancelled = true;
+                                    in_flight.abort_all();
+                                    break;
                                 }
+                                r = fetch_robots(&scope_base_url, &config.user_agent, config.timeout_ms) => r,
+                            };
+                            if found {
+                                robots = canonical_robots;
+                                robots_found = true;
                             }
                         }
-
-                        pages_crawled += 1;
-                        let _ = tx.send(CrawlProgressEvent::PageCrawled(Box::new(page))).await;
                     }
-                    Err(err) => {
-                        pages_failed += 1;
+
+                    let page = build_crawled_page(
+                        url_str,
+                        depth,
+                        fetch,
+                        include_subdomains,
+                        capture_raw_html,
+                    );
+
+                    if depth < config.max_depth {
+                        for link in &page.links {
+                            if link.is_internal
+                                && let Ok(u) = Url::parse(&link.target_url)
+                                && is_in_host_scope(
+                                    &scope_base_url,
+                                    &u,
+                                    config.include_subdomains,
+                                )
+                                && !weirs.is_excluded(&link.target_url)
+                                && !seen.contains(&link.target_url)
+                            {
+                                seen.insert(link.target_url.clone());
+                                queue.push_back((link.target_url.clone(), depth + 1));
+                            }
+                        }
+                    }
+
+                    pages_crawled += 1;
+                    let queued_total = queue.len() + deferred_sitemaps.len();
+                    let active_workers = in_flight.len();
+                    let _ = tx.send(CrawlProgressEvent::PageCrawled(Box::new(page))).await;
+                    if canonical_host_note.is_some()
+                        || pages_crawled <= 25
+                        || pages_crawled.is_multiple_of(5)
+                    {
+                        let detail = canonical_host_note.unwrap_or_else(|| {
+                            format!(
+                                "Crawled {pages_crawled} of {} max pages · {queued_total} queued",
+                                config.max_pages
+                            )
+                        });
                         let _ = tx
-                            .send(CrawlProgressEvent::PageFailed {
-                                url: url_str,
-                                depth,
-                                error: err.to_string(),
+                            .send(CrawlProgressEvent::PhaseChanged {
+                                phase: CrawlPhase::CrawlingPages {
+                                    queued: queued_total,
+                                    in_flight: active_workers,
+                                    max_pages: config.max_pages,
+                                },
+                                detail,
                             })
                             .await;
                     }
+                }
+                Err(err) => {
+                    pages_failed += 1;
+                    let queued_total = queue.len() + deferred_sitemaps.len();
+                    let active_workers = in_flight.len();
+                    let _ = tx
+                        .send(CrawlProgressEvent::PageFailed {
+                            url: url_str,
+                            depth,
+                            error: err.to_string(),
+                        })
+                        .await;
+                    let _ = tx
+                        .send(CrawlProgressEvent::PhaseChanged {
+                            phase: CrawlPhase::CrawlingPages {
+                                queued: queued_total,
+                                in_flight: active_workers,
+                                max_pages: config.max_pages,
+                            },
+                            detail: format!(
+                                "{pages_crawled} crawled, {pages_failed} failed · {queued_total} queued"
+                            ),
+                        })
+                        .await;
                 }
             }
         }
@@ -352,7 +611,7 @@ impl CrawlEngine {
         config: CrawlConfig,
         seed_urls: Vec<String>,
         tx: mpsc::Sender<CrawlProgressEvent>,
-        cancel_rx: watch::Receiver<bool>,
+        mut cancel_rx: watch::Receiver<bool>,
     ) -> Result<(), CrawlError> {
         let mut seen = HashSet::new();
         let mut queue = VecDeque::new();
@@ -399,12 +658,35 @@ impl CrawlEngine {
 
         if config.respect_robots {
             for url_str in &queue {
+                if *cancel_rx.borrow() {
+                    let _ = tx
+                        .send(CrawlProgressEvent::Completed {
+                            pages_crawled: 0,
+                            pages_failed: 0,
+                            cancelled: true,
+                        })
+                        .await;
+                    return Ok(());
+                }
                 if let Ok(u) = Url::parse(url_str) {
                     let origin = u.origin().ascii_serialization();
                     if let std::collections::hash_map::Entry::Vacant(slot) =
                         robots_by_origin.entry(origin)
                     {
-                        let policy = fetch_robots(&u, &config.user_agent, config.timeout_ms).await;
+                        let (policy, _) = tokio::select! {
+                            biased;
+                            _ = wait_for_cancel(&mut cancel_rx) => {
+                                let _ = tx
+                                    .send(CrawlProgressEvent::Completed {
+                                        pages_crawled: 0,
+                                        pages_failed: 0,
+                                        cancelled: true,
+                                    })
+                                    .await;
+                                return Ok(());
+                            }
+                            res = fetch_robots(&u, &config.user_agent, config.timeout_ms) => res,
+                        };
                         if let Some(delay) = policy.crawl_delay_secs
                             && delay > 0.0
                         {
@@ -417,23 +699,24 @@ impl CrawlEngine {
         }
 
         let pacer = Arc::new(HostPacer::new(effective_rps));
-        let sem = Arc::new(Semaphore::new(config.concurrency.clamp(1, 32)));
+        let max_workers = config.concurrency.clamp(1, 32);
+        let sem = Arc::new(Semaphore::new(max_workers));
+        let mut in_flight = JoinSet::new();
 
         let mut pages_crawled = 0usize;
         let mut pages_failed = 0usize;
         let mut cancelled = false;
 
-        while !queue.is_empty() && pages_crawled + pages_failed < cap {
+        loop {
             if *cancel_rx.borrow() {
                 cancelled = true;
+                in_flight.abort_all();
                 break;
             }
 
-            let remaining = cap - (pages_crawled + pages_failed);
-            let batch_size = queue.len().min(config.concurrency.max(1)).min(remaining);
-            let mut handles = Vec::with_capacity(batch_size);
-
-            for _ in 0..batch_size {
+            while in_flight.len() < max_workers
+                && pages_crawled + pages_failed + in_flight.len() < cap
+            {
                 let Some(url_str) = queue.pop_front() else {
                     break;
                 };
@@ -454,51 +737,62 @@ impl CrawlEngine {
                 let sem = Arc::clone(&sem);
                 let include_subdomains = config.include_subdomains;
                 let capture_raw_html = config.capture_raw_html;
-                let cancel = cancel_rx.clone();
+                let mut cancel = cancel_rx.clone();
 
-                handles.push(tokio::spawn(async move {
+                in_flight.spawn(async move {
                     let _permit = sem.acquire_owned().await.ok()?;
-                    if *cancel.borrow() {
+                    if !pacer.wait_cancellable(&mut cancel).await {
                         return None;
                     }
-                    pacer.wait().await;
-                    if *cancel.borrow() {
-                        return None;
-                    }
-                    let outcome = renderer.fetch(&parsed_url).await;
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = wait_for_cancel(&mut cancel) => return None,
+                        res = renderer.fetch(&parsed_url) => res,
+                    };
                     Some((url_str, outcome, include_subdomains, capture_raw_html))
-                }));
+                });
             }
 
-            for handle in handles {
-                let Ok(Some((url_str, outcome, include_subdomains, capture_raw_html))) =
-                    handle.await
-                else {
-                    continue;
-                };
+            if in_flight.is_empty() {
+                break;
+            }
 
-                match outcome {
-                    Ok(fetch) => {
-                        let page = build_crawled_page(
-                            url_str,
-                            0,
-                            fetch,
-                            include_subdomains,
-                            capture_raw_html,
-                        );
-                        pages_crawled += 1;
-                        let _ = tx.send(CrawlProgressEvent::PageCrawled(Box::new(page))).await;
-                    }
-                    Err(err) => {
-                        pages_failed += 1;
-                        let _ = tx
-                            .send(CrawlProgressEvent::PageFailed {
-                                url: url_str,
-                                depth: 0,
-                                error: err.to_string(),
-                            })
-                            .await;
-                    }
+            let joined = tokio::select! {
+                biased;
+                _ = wait_for_cancel(&mut cancel_rx) => {
+                    cancelled = true;
+                    in_flight.abort_all();
+                    break;
+                }
+                res = in_flight.join_next() => res,
+            };
+
+            let Some(Ok(Some((url_str, outcome, include_subdomains, capture_raw_html)))) = joined
+            else {
+                continue;
+            };
+
+            match outcome {
+                Ok(fetch) => {
+                    let page = build_crawled_page(
+                        url_str,
+                        0,
+                        fetch,
+                        include_subdomains,
+                        capture_raw_html,
+                    );
+                    pages_crawled += 1;
+                    let _ = tx.send(CrawlProgressEvent::PageCrawled(Box::new(page))).await;
+                }
+                Err(err) => {
+                    pages_failed += 1;
+                    let _ = tx
+                        .send(CrawlProgressEvent::PageFailed {
+                            url: url_str,
+                            depth: 0,
+                            error: err.to_string(),
+                        })
+                        .await;
                 }
             }
         }
@@ -514,12 +808,14 @@ impl CrawlEngine {
         Ok(())
     }
 
-    async fn discover_sitemap_urls(
+    async fn discover_sitemap_urls_with_budget(
         &self,
         base_url: &Url,
         robots: &RobotsPolicy,
         config: &CrawlConfig,
-        cancel_rx: &watch::Receiver<bool>,
+        tx: &mpsc::Sender<CrawlProgressEvent>,
+        cancel_rx: &mut watch::Receiver<bool>,
+        budget: Duration,
     ) -> Vec<String> {
         let mut candidates = Vec::new();
         if !robots.sitemaps.is_empty() {
@@ -532,12 +828,18 @@ impl CrawlEngine {
             candidates.push(fallback);
         }
 
+        let deadline = Instant::now() + budget;
         let mut visited_sitemaps = HashSet::new();
         let mut discovered = Vec::new();
         let mut discovered_set = HashSet::new();
+        let mut sitemaps_checked = 0usize;
 
         for sm_url in candidates {
             if *cancel_rx.borrow() || discovered.len() >= config.max_pages {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 break;
             }
             let Some(sm_norm) = normalize_url(&sm_url) else {
@@ -547,7 +849,13 @@ impl CrawlEngine {
                 continue;
             }
 
-            let Some(parsed) = self.fetch_and_parse_sitemap(&sm_url).await else {
+            let fetched = tokio::select! {
+                biased;
+                _ = wait_for_cancel(cancel_rx) => break,
+                res = tokio::time::timeout(remaining, fetch_and_parse_sitemap(self.renderer.as_ref(), &sm_url)) => res,
+            };
+            sitemaps_checked += 1;
+            let Ok(Some(parsed)) = fetched else {
                 continue;
             };
 
@@ -561,12 +869,23 @@ impl CrawlEngine {
                         &mut discovered_set,
                         &mut discovered,
                     );
+                    let _ = tx
+                        .send(CrawlProgressEvent::PhaseChanged {
+                            phase: CrawlPhase::DiscoveringSitemaps {
+                                sitemaps_checked,
+                                urls_found: discovered.len(),
+                            },
+                            detail: format!(
+                                "Parsed {} ({} in-scope URLs found)",
+                                sm_url.path(),
+                                discovered.len()
+                            ),
+                        })
+                        .await;
                 }
                 ParsedSitemap::Index(child_locs) => {
+                    let mut child_urls = Vec::new();
                     for raw_child in child_locs.into_iter().take(MAX_CHILD_SITEMAPS) {
-                        if *cancel_rx.borrow() || discovered.len() >= config.max_pages {
-                            break;
-                        }
                         let Ok(child_url) = Url::parse(raw_child.trim())
                             .or_else(|_| sm_url.join(raw_child.trim()))
                         else {
@@ -575,20 +894,76 @@ impl CrawlEngine {
                         let Some(child_norm) = normalize_url(&child_url) else {
                             continue;
                         };
-                        if !visited_sitemaps.insert(child_norm) {
-                            continue;
+                        if visited_sitemaps.insert(child_norm) {
+                            child_urls.push(child_url);
                         }
-                        if let Some(ParsedSitemap::UrlSet(locs)) =
-                            self.fetch_and_parse_sitemap(&child_url).await
-                        {
-                            collect_in_scope_urls(
-                                locs,
-                                base_url,
-                                config.include_subdomains,
-                                config.max_pages,
-                                &mut discovered_set,
-                                &mut discovered,
-                            );
+                    }
+
+                    let child_sem = Arc::new(Semaphore::new(SITEMAP_CONCURRENCY));
+                    let mut child_tasks = JoinSet::new();
+                    for child_url in child_urls {
+                        let renderer = Arc::clone(&self.renderer);
+                        let sem = Arc::clone(&child_sem);
+                        child_tasks.spawn(async move {
+                            let _permit = sem.acquire_owned().await.ok()?;
+                            fetch_and_parse_sitemap(renderer.as_ref(), &child_url).await
+                        });
+                    }
+
+                    loop {
+                        if *cancel_rx.borrow() || discovered.len() >= config.max_pages {
+                            child_tasks.abort_all();
+                            break;
+                        }
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            child_tasks.abort_all();
+                            break;
+                        }
+                        let next = tokio::select! {
+                            biased;
+                            _ = wait_for_cancel(cancel_rx) => {
+                                child_tasks.abort_all();
+                                break;
+                            }
+                            res = tokio::time::timeout(remaining, child_tasks.join_next()) => res,
+                        };
+                        match next {
+                            Ok(Some(Ok(Some(ParsedSitemap::UrlSet(locs))))) => {
+                                sitemaps_checked += 1;
+                                collect_in_scope_urls(
+                                    locs,
+                                    base_url,
+                                    config.include_subdomains,
+                                    config.max_pages,
+                                    &mut discovered_set,
+                                    &mut discovered,
+                                );
+                                let _ = tx
+                                    .send(CrawlProgressEvent::PhaseChanged {
+                                        phase: CrawlPhase::DiscoveringSitemaps {
+                                            sitemaps_checked,
+                                            urls_found: discovered.len(),
+                                        },
+                                        detail: format!(
+                                            "Scanned {sitemaps_checked} sitemap(s) · {} URLs found",
+                                            discovered.len()
+                                        ),
+                                    })
+                                    .await;
+                                if discovered.len() >= config.max_pages {
+                                    child_tasks.abort_all();
+                                    break;
+                                }
+                            }
+                            Ok(Some(_)) => {
+                                sitemaps_checked += 1;
+                            }
+                            Ok(None) => break,
+                            Err(_) => {
+                                child_tasks.abort_all();
+                                break;
+                            }
                         }
                     }
                 }
@@ -597,15 +972,15 @@ impl CrawlEngine {
 
         discovered
     }
+}
 
-    async fn fetch_and_parse_sitemap(&self, url: &Url) -> Option<ParsedSitemap> {
-        let outcome = self.renderer.fetch(url).await.ok()?;
-        if !(200..300).contains(&outcome.status_code) || outcome.body.is_empty() {
-            return None;
-        }
-        let xml = decode_sitemap_bytes(&outcome.body);
-        Some(parse_sitemap_xml(&xml))
+async fn fetch_and_parse_sitemap(renderer: &dyn PageRenderer, url: &Url) -> Option<ParsedSitemap> {
+    let outcome = renderer.fetch(url).await.ok()?;
+    if !(200..300).contains(&outcome.status_code) || outcome.body.is_empty() {
+        return None;
     }
+    let xml = decode_sitemap_bytes(&outcome.body);
+    Some(parse_sitemap_xml(&xml))
 }
 
 fn collect_in_scope_urls(
@@ -743,22 +1118,184 @@ fn build_crawled_page(
     }
 }
 
-async fn fetch_robots(base_url: &Url, user_agent: &str, timeout_ms: u64) -> RobotsPolicy {
+async fn fetch_robots(base_url: &Url, user_agent: &str, timeout_ms: u64) -> (RobotsPolicy, bool) {
     let Ok(robots_url) = base_url.join("/robots.txt") else {
-        return RobotsPolicy::default();
+        return (RobotsPolicy::default(), false);
     };
     let Ok(http) = HttpRenderer::new(user_agent, timeout_ms.min(5_000)) else {
-        return RobotsPolicy::default();
+        return (RobotsPolicy::default(), false);
     };
     match http.fetch_text(&robots_url).await {
-        Ok(Some(text)) => RobotsPolicy::parse(&text, user_agent),
-        _ => RobotsPolicy::default(),
+        Ok(Some(text)) => (RobotsPolicy::parse(&text, user_agent), true),
+        _ => (RobotsPolicy::default(), false),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use async_trait::async_trait;
+
     use super::*;
+    use crate::types::RedirectHop;
+
+    struct ApexToWwwMockRenderer;
+
+    #[async_trait]
+    impl PageRenderer for ApexToWwwMockRenderer {
+        async fn fetch(&self, url: &Url) -> Result<FetchOutcome, RenderError> {
+            let raw = url.as_str();
+            match raw {
+                "https://meltwater.test/" => Ok(FetchOutcome {
+                    requested_url: raw.to_owned(),
+                    final_url: Url::parse("https://www.meltwater.test/en").expect("url"),
+                    status_code: 200,
+                    content_type: Some("text/html; charset=utf-8".into()),
+                    redirect_chain: vec![
+                        RedirectHop {
+                            url: "https://meltwater.test/".into(),
+                            status_code: 307,
+                        },
+                        RedirectHop {
+                            url: "https://www.meltwater.test/".into(),
+                            status_code: 301,
+                        },
+                    ],
+                    body: b"<html><head><title>Home</title></head><body><h1>Home</h1>\
+                            <a href=\"/en/pricing\">Pricing</a>\
+                            <a href=\"https://external.test/out\">External</a></body></html>"
+                        .to_vec(),
+                    response_time_ms: 10,
+                }),
+                "https://www.meltwater.test/en/pricing" => Ok(FetchOutcome {
+                    requested_url: raw.to_owned(),
+                    final_url: url.clone(),
+                    status_code: 200,
+                    content_type: Some("text/html; charset=utf-8".into()),
+                    redirect_chain: Vec::new(),
+                    body: b"<html><head><title>Pricing</title></head><body><h1>Pricing</h1></body></html>"
+                        .to_vec(),
+                    response_time_ms: 10,
+                }),
+                "https://www.meltwater.test/sitemap.xml" => Ok(FetchOutcome {
+                    requested_url: raw.to_owned(),
+                    final_url: url.clone(),
+                    status_code: 200,
+                    content_type: Some("application/xml".into()),
+                    redirect_chain: Vec::new(),
+                    body: b"<urlset><url><loc>https://www.meltwater.test/en/orphan</loc></url></urlset>"
+                        .to_vec(),
+                    response_time_ms: 10,
+                }),
+                "https://www.meltwater.test/en/orphan" => Ok(FetchOutcome {
+                    requested_url: raw.to_owned(),
+                    final_url: url.clone(),
+                    status_code: 200,
+                    content_type: Some("text/html; charset=utf-8".into()),
+                    redirect_chain: Vec::new(),
+                    body: b"<html><head><title>Orphan</title></head><body><h1>Orphan</h1></body></html>"
+                        .to_vec(),
+                    response_time_ms: 10,
+                }),
+                _ => Ok(FetchOutcome {
+                    requested_url: raw.to_owned(),
+                    final_url: url.clone(),
+                    status_code: 404,
+                    content_type: Some("text/html".into()),
+                    redirect_chain: Vec::new(),
+                    body: Vec::new(),
+                    response_time_ms: 5,
+                }),
+            }
+        }
+    }
+
+    struct StalledMockRenderer;
+
+    #[async_trait]
+    impl PageRenderer for StalledMockRenderer {
+        async fn fetch(&self, url: &Url) -> Result<FetchOutcome, RenderError> {
+            if url.path() == "/" {
+                return Ok(FetchOutcome {
+                    requested_url: url.to_string(),
+                    final_url: url.clone(),
+                    status_code: 200,
+                    content_type: Some("text/html".into()),
+                    redirect_chain: Vec::new(),
+                    body: b"<html><head><title>Root</title></head><body><a href=\"/slow\">Slow</a></body></html>"
+                        .to_vec(),
+                    response_time_ms: 5,
+                });
+            }
+            sleep(Duration::from_secs(30)).await;
+            Err(RenderError::Http("timed out".into()))
+        }
+    }
+
+    struct SlowSitemapMockRenderer;
+
+    #[async_trait]
+    impl PageRenderer for SlowSitemapMockRenderer {
+        async fn fetch(&self, url: &Url) -> Result<FetchOutcome, RenderError> {
+            match url.path() {
+                "/" => Ok(FetchOutcome {
+                    requested_url: url.to_string(),
+                    final_url: url.clone(),
+                    status_code: 200,
+                    content_type: Some("text/html".into()),
+                    redirect_chain: Vec::new(),
+                    body: b"<html><head><title>Root</title></head><body><h1>Root</h1></body></html>"
+                        .to_vec(),
+                    response_time_ms: 5,
+                }),
+                "/sitemap.xml" => Ok(FetchOutcome {
+                    requested_url: url.to_string(),
+                    final_url: url.clone(),
+                    status_code: 200,
+                    content_type: Some("application/xml".into()),
+                    redirect_chain: Vec::new(),
+                    body: b"<sitemapindex>\
+                            <sitemap><loc>https://slow-sm.test/sm-fast.xml</loc></sitemap>\
+                            <sitemap><loc>https://slow-sm.test/sm-tarpit.xml</loc></sitemap>\
+                            </sitemapindex>"
+                        .to_vec(),
+                    response_time_ms: 5,
+                }),
+                "/sm-fast.xml" => Ok(FetchOutcome {
+                    requested_url: url.to_string(),
+                    final_url: url.clone(),
+                    status_code: 200,
+                    content_type: Some("application/xml".into()),
+                    redirect_chain: Vec::new(),
+                    body: b"<urlset><url><loc>https://slow-sm.test/fast-orphan</loc></url></urlset>"
+                        .to_vec(),
+                    response_time_ms: 5,
+                }),
+                "/sm-tarpit.xml" => {
+                    sleep(Duration::from_secs(30)).await;
+                    Err(RenderError::Http("timed out".into()))
+                }
+                "/fast-orphan" => Ok(FetchOutcome {
+                    requested_url: url.to_string(),
+                    final_url: url.clone(),
+                    status_code: 200,
+                    content_type: Some("text/html".into()),
+                    redirect_chain: Vec::new(),
+                    body: b"<html><head><title>Fast Orphan</title></head><body><h1>Fast</h1></body></html>"
+                        .to_vec(),
+                    response_time_ms: 5,
+                }),
+                _ => Ok(FetchOutcome {
+                    requested_url: url.to_string(),
+                    final_url: url.clone(),
+                    status_code: 404,
+                    content_type: Some("text/html".into()),
+                    redirect_chain: Vec::new(),
+                    body: Vec::new(),
+                    response_time_ms: 5,
+                }),
+            }
+        }
+    }
 
     #[test]
     fn for_config_returns_renderer_error_when_render_js_enabled_without_browser() {
@@ -772,5 +1309,130 @@ mod tests {
             err,
             CrawlError::Renderer(RenderError::BrowserUnavailable(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn apex_to_www_redirect_promotes_scope_for_links_and_sitemaps() {
+        let engine = CrawlEngine::with_renderer(Arc::new(ApexToWwwMockRenderer));
+        let mut cfg = CrawlConfig::new("https://meltwater.test/");
+        cfg.respect_robots = false;
+        cfg.include_subdomains = false;
+        cfg.discover_sitemaps = true;
+        cfg.requests_per_second = 100.0;
+        cfg.max_pages = 10;
+
+        let (tx, mut rx) = mpsc::channel(32);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        engine.run(cfg, tx, cancel_rx).await.expect("run");
+
+        let mut urls = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let CrawlProgressEvent::PageCrawled(p) = ev {
+                urls.push(p.url);
+            }
+        }
+
+        assert!(
+            urls.iter().any(|u| u == "https://meltwater.test/"),
+            "root URL crawled: {urls:?}"
+        );
+        assert!(
+            urls.iter().any(|u| u == "https://www.meltwater.test/en/pricing"),
+            "internal links on canonical www host must be crawled: {urls:?}"
+        );
+        assert!(
+            urls.iter().any(|u| u == "https://www.meltwater.test/en/orphan"),
+            "sitemap URLs on canonical www host must be discovered: {urls:?}"
+        );
+        assert!(
+            urls.iter().all(|u| !u.contains("external.test")),
+            "external hosts must remain excluded: {urls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_immediately_aborts_in_flight_stalled_workers() {
+        let engine = CrawlEngine::with_renderer(Arc::new(StalledMockRenderer));
+        let mut cfg = CrawlConfig::new("https://stalled.test/");
+        cfg.respect_robots = false;
+        cfg.discover_sitemaps = false;
+        cfg.requests_per_second = 100.0;
+        cfg.max_pages = 10;
+
+        let (tx, mut rx) = mpsc::channel(32);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+
+        let started = Instant::now();
+        let crawl = tokio::spawn(async move { engine.run(cfg, tx, cancel_rx).await });
+
+        // Wait for depth 0 page, then cancel while `/slow` is stuck in flight.
+        let mut saw_root = false;
+        let mut saw_cancelled = false;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                CrawlProgressEvent::PageCrawled(p) if p.url == "https://stalled.test/" => {
+                    saw_root = true;
+                    sleep(Duration::from_millis(20)).await;
+                    let _ = cancel_tx.send(true);
+                }
+                CrawlProgressEvent::Completed { cancelled, .. } => {
+                    saw_cancelled = cancelled;
+                }
+                _ => {}
+            }
+        }
+        crawl.await.expect("join").expect("crawl ok");
+
+        assert!(saw_root);
+        assert!(saw_cancelled, "expected Completed {{ cancelled: true }}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancellation must abort stalled fetch immediately, elapsed {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_child_sitemap_is_bounded_by_discovery_budget_after_d0() {
+        let engine = CrawlEngine::with_renderer(Arc::new(SlowSitemapMockRenderer));
+        let mut cfg = CrawlConfig::new("https://slow-sm.test/");
+        cfg.respect_robots = false;
+        cfg.discover_sitemaps = true;
+        cfg.requests_per_second = 100.0;
+        cfg.max_pages = 10;
+
+        let (tx, mut rx) = mpsc::channel(32);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let weirs = LiveWeirs::default();
+
+        let started = Instant::now();
+        engine
+            .run_with_weirs_and_sitemap_budget(
+                cfg,
+                weirs,
+                tx,
+                cancel_rx,
+                Duration::from_millis(200),
+            )
+            .await
+            .expect("run");
+
+        let mut urls = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let CrawlProgressEvent::PageCrawled(p) = ev {
+                urls.push(p.url);
+            }
+        }
+
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "slow child sitemap must not block beyond discovery budget, elapsed {:?}",
+            started.elapsed()
+        );
+        assert!(urls.iter().any(|u| u == "https://slow-sm.test/"));
+        assert!(
+            urls.iter().any(|u| u == "https://slow-sm.test/fast-orphan"),
+            "fast child sitemap URLs must still be crawled even when sibling tarpits: {urls:?}"
+        );
     }
 }

@@ -14,12 +14,14 @@
 
 mod canvas;
 mod content_view;
+mod crawl_progress;
 mod export_ui;
 mod hubs;
 mod mascot;
 mod page_detail;
 mod panels;
 mod schema_view;
+mod table_ui;
 mod theme;
 
 use std::collections::{HashMap, HashSet};
@@ -30,13 +32,15 @@ use std::thread;
 use crawl_app_api::{
     ActivityLevel, ActivityLog, AppEvent, AppHandle, BridgeSimulation, CalloutAction,
     ChartExportKind, CloudSyncConfig, Command, ContentAnalysis, CorridorLinkSample, CrawlConfig,
-    CrawlHub, CrawlPreset, ExportFormat, InkwakePalette, IssueSeverity, LinkStatusInfo, OpenHint,
-    PageComparisonDelta, PageHistoryReport, PageInspectorData, PageQuery, PageRow, PageSection,
-    PageSlice, PaneSlot, PathHop, ReportExportResult, ReportOptions, ReportRequest, ReportTarget,
-    RunRecord, RunSilhouette, SamplePageSummary, SortColumn, SoundingReport, StatusFilter,
-    StructuredDataAnalysis, TemplateContentBlueprint, TemplatePageOutlier, TemplateSchemaBlueprint,
-    TemplateSectionConsensus, VerifyReport, WorkspaceRoute, WorkspaceState, classify_url_template,
-    detect_chrome_binary, is_pdf_export_available, short_host_label,
+    CrawlHub, CrawlPhase, CrawlPreset, ExportFormat, ExportSheet, InkwakePalette, IssueSeverity,
+    LinkStatusInfo, OpenHint, PageComparisonDelta, PageHistoryReport, PageInspectorData,
+    PageQuery, PageRow, PageSection, PageSlice, PaneSlot, PathHop, ReportExportResult,
+    ReportOptions, ReportRequest, ReportTarget, RunRecord, RunSilhouette, SamplePageSummary,
+    SortColumn, SoundingReport, StatusFilter, StructuredDataAnalysis, TableViewSpec,
+    TemplateContentBlueprint, TemplatePageOutlier, TemplateSchemaBlueprint,
+    TemplateSectionConsensus, VerifyReport, WorkspaceRoute, WorkspaceState, apply_table_view,
+    classify_url_template, detect_chrome_binary, is_pdf_export_available, sheet_url_ledger,
+    short_host_label,
 };
 use rune::{App, AppSpec, Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row, spacer};
 
@@ -158,6 +162,7 @@ enum PendingExportJob {
     Chart {
         run_id: i64,
         kind: ChartExportKind,
+        view: TableViewSpec,
         format: ExportFormat,
     },
     Report {
@@ -347,6 +352,13 @@ pub struct State {
     pub hub_signals_corridor: Option<(String, String)>,
     pub hub_signals_corridor_links: Vec<CorridorLinkSample>,
 
+    // Per-table Visual Sort & Cell-Value Filter State (shared 1:1 with exports)
+    pub table_views: HashMap<String, TableViewSpec>,
+    pub table_view_version: u64,
+    pub table_filter_modal: Option<table_ui::ActiveTableFilterModal>,
+    pub ledger_filtered_indices: Vec<usize>,
+    ledger_filter_sig: (u64, u64),
+
     pub activity: ActivityLog,
     pub activity_drawer_open: bool,
     csv_pick_tx: Sender<(i64, Option<PathBuf>)>,
@@ -354,21 +366,17 @@ pub struct State {
     pub csv_picker_open: bool,
 
     pub running: bool,
+    pub live_crawl: crawl_progress::LiveCrawlTelemetry,
+    pub live_clock_secs: f64,
+    last_live_tick_secs: f64,
+    last_active_sync_secs: f64,
     pub status_line: String,
     pub error_line: Option<String>,
 }
 
 impl State {
     fn new(app: AppHandle) -> Self {
-        let mut rx = app.subscribe();
-        let (tx, events_rx) = mpsc::channel();
-        thread::spawn(move || {
-            while let Ok(ev) = rx.blocking_recv() {
-                if tx.send(ev).is_err() {
-                    break;
-                }
-            }
-        });
+        let events_rx = app.subscribe_mpsc();
 
         let crawl_config = CrawlConfig::new("https://example.com");
 
@@ -485,12 +493,21 @@ impl State {
             hub_outliers_total: 0,
             hub_signals_corridor: None,
             hub_signals_corridor_links: Vec::new(),
+            table_views: HashMap::new(),
+            table_view_version: 0,
+            table_filter_modal: None,
+            ledger_filtered_indices: Vec::new(),
+            ledger_filter_sig: (u64::MAX, u64::MAX),
             activity,
             activity_drawer_open: false,
             csv_pick_tx,
             csv_pick_rx,
             csv_picker_open: false,
             running: false,
+            live_crawl: crawl_progress::LiveCrawlTelemetry::default(),
+            live_clock_secs: 0.0,
+            last_live_tick_secs: 0.0,
+            last_active_sync_secs: 0.0,
             status_line: "Ready · Safe crawl defaults active.".into(),
             error_line: None,
         };
@@ -1107,6 +1124,7 @@ impl State {
         if let Ok(slice) = self.app.query_rows(run_id, &query) {
             self.slice = slice;
             self.rows_version = self.rows_version.wrapping_add(1);
+            self.refresh_ledger_filtered_indices();
         }
 
         let keep_selected = self
@@ -2224,7 +2242,230 @@ impl State {
         self.open_export_report_modal(target);
     }
 
+    pub fn table_view_spec(&self, table_key: &str) -> &TableViewSpec {
+        static EMPTY_VIEW: std::sync::OnceLock<TableViewSpec> = std::sync::OnceLock::new();
+        self.table_views
+            .get(table_key)
+            .unwrap_or_else(|| EMPTY_VIEW.get_or_init(TableViewSpec::default))
+    }
+
+    fn bump_table_view(&mut self, table_key: &str) {
+        self.table_view_version = self.table_view_version.wrapping_add(1);
+        if table_key == "url-ledger" {
+            self.refresh_ledger_filtered_indices();
+        }
+    }
+
+    pub fn refresh_ledger_filtered_indices(&mut self) {
+        let sig = (self.rows_version, self.table_view_version);
+        if self.ledger_filter_sig == sig {
+            return;
+        }
+        self.ledger_filter_sig = sig;
+        let spec = self.table_view_spec("url-ledger").clone();
+        if !spec.has_user_controls() {
+            self.ledger_filtered_indices = (0..self.slice.rows.len()).collect();
+            return;
+        }
+        let sheet = sheet_url_ledger(
+            self.ledger_template_scope.as_deref(),
+            self.ledger_issue_scope.as_deref(),
+            &self.slice.rows,
+        );
+        self.ledger_filtered_indices = apply_table_view(&sheet, &spec).matching_row_indices;
+    }
+
+    pub fn open_table_filter_modal(
+        &mut self,
+        table_key: String,
+        title: String,
+        sheet: ExportSheet,
+        initial_col: usize,
+    ) {
+        let spec = self.table_view_spec(&table_key).clone();
+        self.table_filter_modal = Some(table_ui::ActiveTableFilterModal::open(
+            table_key,
+            title,
+            sheet,
+            initial_col,
+            &spec,
+        ));
+    }
+
+    pub fn select_table_filter_column(&mut self, col_idx: usize) {
+        let Some(table_key) = self
+            .table_filter_modal
+            .as_ref()
+            .map(|m| m.table_key.clone())
+        else {
+            return;
+        };
+        let spec = self.table_view_spec(&table_key).clone();
+        if let Some(modal) = self.table_filter_modal.as_mut() {
+            let max_col = modal.sheet.columns.len().saturating_sub(1);
+            modal.active_col = col_idx.min(max_col);
+            modal.sync_column_inputs(&spec);
+        }
+    }
+
+    pub fn toggle_table_sort(
+        &mut self,
+        table_key: &str,
+        col_idx: usize,
+        col_name: &str,
+        numeric_default_desc: bool,
+    ) {
+        self.table_views
+            .entry(table_key.to_owned())
+            .or_default()
+            .toggle_sort(col_idx, col_name, numeric_default_desc);
+        self.bump_table_view(table_key);
+    }
+
+    pub fn set_table_sort(
+        &mut self,
+        table_key: &str,
+        col_idx: usize,
+        col_name: &str,
+        descending: bool,
+    ) {
+        self.table_views
+            .entry(table_key.to_owned())
+            .or_default()
+            .set_sort(col_idx, col_name, descending);
+        self.bump_table_view(table_key);
+    }
+
+    pub fn clear_table_sort(&mut self, table_key: &str) {
+        if let Some(spec) = self.table_views.get_mut(table_key) {
+            spec.clear_sort();
+        }
+        self.bump_table_view(table_key);
+    }
+
+    pub fn toggle_table_value_filter(
+        &mut self,
+        table_key: &str,
+        col_idx: usize,
+        col_name: &str,
+        value: &str,
+    ) {
+        self.table_views
+            .entry(table_key.to_owned())
+            .or_default()
+            .toggle_value_filter(col_idx, col_name, value);
+        self.bump_table_view(table_key);
+    }
+
+    pub fn set_table_empty_filter(
+        &mut self,
+        table_key: &str,
+        col_idx: usize,
+        col_name: &str,
+        is_empty: bool,
+    ) {
+        self.table_views
+            .entry(table_key.to_owned())
+            .or_default()
+            .set_empty_filter(col_idx, col_name, is_empty);
+        self.bump_table_view(table_key);
+    }
+
+    pub fn clear_table_column_filter(&mut self, table_key: &str, col_idx: usize) {
+        if let Some(spec) = self.table_views.get_mut(table_key) {
+            spec.clear_column_filter(col_idx);
+        }
+        self.bump_table_view(table_key);
+    }
+
+    pub fn clear_table_search(&mut self, table_key: &str) {
+        if let Some(spec) = self.table_views.get_mut(table_key) {
+            spec.search.clear();
+        }
+        self.bump_table_view(table_key);
+    }
+
+    pub fn clear_table_filters(&mut self, table_key: &str) {
+        if let Some(spec) = self.table_views.get_mut(table_key) {
+            spec.clear_user_filters();
+        }
+        self.bump_table_view(table_key);
+    }
+
+    pub fn apply_modal_global_search(&mut self) {
+        let Some((table_key, query)) = self
+            .table_filter_modal
+            .as_ref()
+            .map(|m| (m.table_key.clone(), m.search_input.text.trim().to_owned()))
+        else {
+            return;
+        };
+        self.table_views
+            .entry(table_key.clone())
+            .or_default()
+            .search = query;
+        self.bump_table_view(&table_key);
+    }
+
+    pub fn apply_modal_contains_filter(&mut self) {
+        let Some((table_key, col_idx, col_name, query)) = self.table_filter_modal.as_ref().map(|m| {
+            (
+                m.table_key.clone(),
+                m.active_col,
+                m.active_col_name(),
+                m.contains_input.text.clone(),
+            )
+        }) else {
+            return;
+        };
+        self.table_views
+            .entry(table_key.clone())
+            .or_default()
+            .set_contains_filter(col_idx, &col_name, &query);
+        self.bump_table_view(&table_key);
+    }
+
+    pub fn apply_modal_numeric_range(&mut self) {
+        let Some((table_key, col_idx, col_name, min_txt, max_txt)) =
+            self.table_filter_modal.as_ref().map(|m| {
+                (
+                    m.table_key.clone(),
+                    m.active_col,
+                    m.active_col_name(),
+                    m.min_input.text.trim().to_owned(),
+                    m.max_input.text.trim().to_owned(),
+                )
+            })
+        else {
+            return;
+        };
+        let min = if min_txt.is_empty() {
+            None
+        } else {
+            min_txt.parse::<f64>().ok()
+        };
+        let max = if max_txt.is_empty() {
+            None
+        } else {
+            max_txt.parse::<f64>().ok()
+        };
+        self.table_views
+            .entry(table_key.clone())
+            .or_default()
+            .set_numeric_range(col_idx, &col_name, min, max);
+        self.bump_table_view(&table_key);
+    }
+
     pub fn trigger_chart_export(&mut self, kind: ChartExportKind, format: ExportFormat) {
+        self.trigger_filtered_chart_export(kind, TableViewSpec::default(), format);
+    }
+
+    pub fn trigger_filtered_chart_export(
+        &mut self,
+        kind: ChartExportKind,
+        view: TableViewSpec,
+        format: ExportFormat,
+    ) {
         if self.export_picker_open || self.export_in_progress {
             return;
         }
@@ -2241,15 +2482,28 @@ impl State {
             "site",
         );
         let slug = sanitize_filename_segment(&kind.suggested_slug(), 48, "export");
+        let suffix = if view.has_user_controls() {
+            "-filtered"
+        } else {
+            ""
+        };
         let ext = format.extension();
-        let default_name = format!("anchorgenius-{host}-run-{run_id}-{slug}.{ext}");
-        let title = format!("Export {} ({})", kind.display_label(), format.label());
+        let default_name = format!("anchorgenius-{host}-run-{run_id}-{slug}{suffix}.{ext}");
+        let title = if view.is_active() {
+            format!("Export Filtered {} ({})", kind.display_label(), format.label())
+        } else {
+            format!("Export {} ({})", kind.display_label(), format.label())
+        };
         let filter_label = format!("{} File", format.label());
 
         self.export_picker_open = true;
         self.record_activity(
             ActivityLevel::Working,
-            format!("Choose save location for {} ({})...", kind.display_label(), format.label()),
+            format!(
+                "Choose save location for {} ({})...",
+                kind.display_label(),
+                format.label()
+            ),
             Some(default_name.clone()),
         );
 
@@ -2257,6 +2511,7 @@ impl State {
         let job = PendingExportJob::Chart {
             run_id,
             kind,
+            view,
             format,
         };
         thread::spawn(move || {
@@ -2350,9 +2605,10 @@ impl State {
                 PendingExportJob::Chart {
                     run_id,
                     kind,
+                    view,
                     format,
                 } => app
-                    .export_chart(run_id, &kind, format, &path)
+                    .export_chart_filtered(run_id, &kind, &view, format, &path)
                     .map_err(|e| e.to_string()),
                 PendingExportJob::Report {
                     run_id,
@@ -2465,7 +2721,7 @@ impl State {
         if target.is_empty() {
             self.record_activity(
                 ActivityLevel::Error,
-                "Enter a full http:// or https:// URL first.",
+                "Enter a domain or URL to crawl first.",
                 None,
             );
             return;
@@ -2473,8 +2729,16 @@ impl State {
 
         let mut cfg = self.crawl_config.clone();
         cfg.start_url = target.clone();
+        let max_pages = cfg.max_pages;
         match self.app.start_crawl(cfg) {
             Ok(run_id) => {
+                let normalized_target = self.app.active_state().start_url;
+                let display_target = if normalized_target.is_empty() {
+                    target.clone()
+                } else {
+                    self.url_input.replace_text(&normalized_target);
+                    normalized_target
+                };
                 self.active_run_id = Some(run_id);
                 self.cold_start_mode = false;
                 self.workspace.reset_to_overview();
@@ -2488,9 +2752,14 @@ impl State {
                 self.bridge_sim = None;
                 self.last_verify = None;
                 self.running = true;
+                self.live_crawl
+                    .reset_for_run(run_id, display_target.clone(), max_pages, self.live_clock_secs);
                 self.record_activity(
                     ActivityLevel::Working,
-                    format!("Started Crawl Run #{run_id} on {}", short_host_label(&target)),
+                    format!(
+                        "Started Crawl Run #{run_id} on {}",
+                        short_host_label(&display_target)
+                    ),
                     Some(format!(
                         "{:.1} req/s · {} workers · max {} pages",
                         self.crawl_config.requests_per_second,
@@ -2505,10 +2774,72 @@ impl State {
             }
         }
     }
+
+    pub fn is_viewing_running_crawl(&self) -> bool {
+        self.running && self.live_crawl.run_id.is_some() && self.live_crawl.run_id == self.active_run_id
+    }
+
+    pub fn show_live_crawl_stage(&self) -> bool {
+        self.is_viewing_running_crawl() && !self.live_crawl.peek_preliminary
+    }
+
+    pub fn is_peeking_running_crawl(&self) -> bool {
+        self.is_viewing_running_crawl() && self.live_crawl.peek_preliminary
+    }
+
+    fn seeded_live_crawl(dark: bool, peeking: bool, with_wait_notice: bool) -> Self {
+        let mut s = Self::seeded_sounding(dark, false);
+        let run_id = s.active_run_id.unwrap_or(1);
+        s.running = true;
+        s.live_clock_secs = 26.4;
+        s.live_crawl.reset_for_run(
+            run_id,
+            "https://www.meltwater.com/".into(),
+            250,
+            0.0,
+        );
+        s.live_crawl.pages_crawled = 34;
+        s.live_crawl.pages_failed = 1;
+        s.live_crawl.queued_urls = 128;
+        s.live_crawl.in_flight = 2;
+        s.live_crawl.phase = CrawlPhase::CrawlingPages {
+            queued: 128,
+            in_flight: 2,
+            max_pages: 250,
+        };
+        s.live_crawl.phase_detail =
+            "Redirected to canonical host www.meltwater.com · Crawling D1/D2 pages.".into();
+        s.live_crawl.peek_preliminary = peeking;
+        let samples = [
+            ("https://www.meltwater.com/en", Some(200), Some(142), None),
+            ("https://www.meltwater.com/en/products", Some(200), Some(198), None),
+            ("https://www.meltwater.com/en/blog", Some(200), Some(312), None),
+            ("https://www.meltwater.com/en/old-press", Some(301), Some(84), None),
+            ("https://www.meltwater.com/en/timeout-pdf", None, None, Some("request timed out".into())),
+            ("https://www.meltwater.com/en/pricing", Some(200), Some(165), None),
+        ];
+        for (idx, (url, code, ms, err)) in samples.into_iter().enumerate() {
+            s.live_crawl.record_url_tick(
+                url.to_owned(),
+                code,
+                ms,
+                err,
+                if with_wait_notice { 14.0 } else { 25.0 + idx as f64 * 0.1 },
+            );
+        }
+        if with_wait_notice {
+            s.live_crawl.last_event_secs = 14.0;
+        }
+        s.status_line =
+            "Crawling 34/250 pages (1 failed, 128 queued) · https://www.meltwater.com/en/pricing"
+                .into();
+        s
+    }
 }
 
-fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
+fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut dirty = false;
+    s.live_clock_secs = s.live_clock_secs.max(now);
 
     if s.search_input.text != s.last_search {
         s.last_search = s.search_input.text.clone();
@@ -2543,14 +2874,37 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
             Ok(done) => {
                 let kb = (done.bytes_written as f64 / 1024.0).max(0.1);
                 s.last_export_path = Some(done.path.clone());
-                s.record_activity(
-                    ActivityLevel::Success,
+                let summary = if let Some(ref companion) = done.companion_filter_path {
+                    format!(
+                        "Exported {} ({:.1} KB, {} of {} filtered rows + Filters Applied file: {}).",
+                        done.format.label(),
+                        kb,
+                        done.rows_exported,
+                        done.total_rows,
+                        companion
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("filters.csv")
+                    )
+                } else if done.filter_sheet_included {
+                    format!(
+                        "Exported {} ({:.1} KB, {} of {} filtered rows + Filters Applied sheet).",
+                        done.format.label(),
+                        kb,
+                        done.rows_exported,
+                        done.total_rows
+                    )
+                } else {
                     format!(
                         "Exported {} ({:.1} KB, {} rows).",
                         done.format.label(),
                         kb,
                         done.rows_exported
-                    ),
+                    )
+                };
+                s.record_activity(
+                    ActivityLevel::Success,
+                    summary,
                     Some(done.path.display().to_string()),
                 );
             }
@@ -2596,10 +2950,22 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     while let Ok(ev) = s.events_rx.try_recv() {
         dirty = true;
         match ev {
-            AppEvent::CrawlStarted { run_id, start_url } => {
+            AppEvent::CrawlStarted {
+                run_id,
+                start_url,
+                max_pages,
+            } => {
                 s.active_run_id = Some(run_id);
                 s.cold_start_mode = false;
                 s.running = true;
+                if s.live_crawl.run_id != Some(run_id) {
+                    s.live_crawl
+                        .reset_for_run(run_id, start_url.clone(), max_pages, now);
+                } else {
+                    s.live_crawl.max_pages = max_pages.max(1);
+                    s.live_crawl.start_url = start_url.clone();
+                    s.live_crawl.last_event_secs = now;
+                }
                 s.record_activity(
                     ActivityLevel::Working,
                     format!("Crawling Run #{run_id} on {}", short_host_label(&start_url)),
@@ -2607,17 +2973,64 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 );
                 s.reload_runs_and_view();
             }
+            AppEvent::CrawlPhase {
+                run_id,
+                phase,
+                detail,
+            } => {
+                if s.live_crawl.run_id.is_none() || s.live_crawl.run_id == Some(run_id) {
+                    s.live_crawl.run_id = Some(run_id);
+                    if let CrawlPhase::CrawlingPages {
+                        queued,
+                        in_flight,
+                        max_pages,
+                    } = &phase
+                    {
+                        s.live_crawl.queued_urls = *queued;
+                        s.live_crawl.in_flight = *in_flight;
+                        s.live_crawl.max_pages = (*max_pages).max(1);
+                    }
+                    let phase_lbl = phase.short_label();
+                    s.live_crawl.phase = phase;
+                    s.live_crawl.phase_detail = detail.clone();
+                    s.live_crawl.last_event_secs = now;
+                    s.status_line = format!("{phase_lbl} · {detail}");
+                }
+            }
             AppEvent::CrawlProgress {
                 run_id,
                 pages_crawled,
                 pages_failed,
+                queued_urls,
+                in_flight,
+                max_pages,
                 last_url,
+                status_code,
+                response_time_ms,
+                error,
             } => {
                 s.active_run_id = Some(run_id);
-                s.status_line = format!(
-                    "Crawling {pages_crawled} pages ({pages_failed} failed) · {last_url}"
+                s.live_crawl.run_id = Some(run_id);
+                s.live_crawl.pages_crawled = pages_crawled;
+                s.live_crawl.pages_failed = pages_failed;
+                s.live_crawl.queued_urls = queued_urls;
+                s.live_crawl.in_flight = in_flight;
+                s.live_crawl.max_pages = max_pages.max(1);
+                s.live_crawl.record_url_tick(
+                    last_url.clone(),
+                    status_code,
+                    response_time_ms,
+                    error,
+                    now,
                 );
-                if pages_crawled <= 25 || pages_crawled.is_multiple_of(5) {
+                s.status_line = format!(
+                    "Crawling {pages_crawled}/{max_pages} pages ({pages_failed} failed, {queued_urls} queued) · {last_url}"
+                );
+                // Only rebuild full SQLite sounding report mid-crawl when the user opted in to
+                // peek at preliminary data; avoids DB lock contention during fast crawls.
+                if s.live_crawl.peek_preliminary
+                    && (pages_crawled <= 10 || pages_crawled.is_multiple_of(5))
+                {
                     s.refresh_sounding_and_ledger();
                 }
             }
@@ -2629,8 +3042,13 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
             } => {
                 s.active_run_id = Some(run_id);
                 s.running = false;
+                s.live_crawl.peek_preliminary = false;
+                s.live_crawl.pages_crawled = pages_crawled;
+                s.live_crawl.pages_failed = pages_failed;
+                s.live_crawl.queued_urls = 0;
+                s.live_crawl.in_flight = 0;
                 s.record_activity(
-                    if pages_failed > 0 {
+                    if pages_failed > 0 || status == "failed" {
                         ActivityLevel::Warning
                     } else {
                         ActivityLevel::Success
@@ -2691,6 +3109,39 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 s.sync_in_progress = false;
                 s.verify_in_progress = false;
                 s.record_activity(ActivityLevel::Error, message, None);
+            }
+        }
+    }
+
+    // Keep elapsed timers, indeterminate progress bar, and stall wait indicators alive at 4Hz
+    // while a crawl is active, and periodically self-heal against AppHandle::active_state().
+    if s.running {
+        if (now - s.last_live_tick_secs).abs() >= 0.25 {
+            s.last_live_tick_secs = now;
+            dirty = true;
+        }
+        if (now - s.last_active_sync_secs).abs() >= 1.0 {
+            s.last_active_sync_secs = now;
+            let active = s.app.active_state();
+            if active.running {
+                if s.live_crawl.run_id == active.run_id {
+                    s.live_crawl.pages_crawled = s.live_crawl.pages_crawled.max(active.pages_crawled);
+                    s.live_crawl.pages_failed = s.live_crawl.pages_failed.max(active.pages_failed);
+                    s.live_crawl.queued_urls = active.queued_urls;
+                    s.live_crawl.in_flight = active.in_flight;
+                    if active.max_pages > 0 {
+                        s.live_crawl.max_pages = active.max_pages;
+                    }
+                    if s.live_crawl.phase != active.phase {
+                        s.live_crawl.phase = active.phase;
+                        s.live_crawl.phase_detail = active.phase_detail;
+                    }
+                }
+            } else if active.run_id.is_some() && active.run_id == s.live_crawl.run_id {
+                s.running = false;
+                s.live_crawl.peek_preliminary = false;
+                s.reload_runs_and_view();
+                dirty = true;
             }
         }
     }
@@ -2855,7 +3306,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
 
     let is_cold = s.cold_start_mode || s.active_run_id.is_none();
-    let split_active = !is_cold && s.workspace.is_split() && vp.width >= 1040.0;
+    let is_live_stage = !is_cold && s.show_live_crawl_stage();
+    let split_active = !is_cold && !is_live_stage && s.workspace.is_split() && vp.width >= 1040.0;
     let active_pane = if s.workspace.is_split() {
         s.workspace.focused_pane
     } else {
@@ -2868,8 +3320,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .unwrap_or(WorkspaceRoute::Overview);
 
     // Compact profile pill lives in the workspace tab bar whenever we are not showing the full config ribbon.
-    let show_compact_cfg_in_tabs = split_active || !matches!(single_route, WorkspaceRoute::Overview);
-    let show_section_switcher = !is_cold && !matches!(single_route, WorkspaceRoute::Page { .. });
+    let show_compact_cfg_in_tabs =
+        split_active || is_live_stage || !matches!(single_route, WorkspaceRoute::Overview);
+    let show_section_switcher =
+        !is_cold && !is_live_stage && !matches!(single_route, WorkspaceRoute::Page { .. });
 
     let avail_w = (vp.width - vp.shell_pad() * 2.0).max(320.0);
     let max_measure = if split_active {
@@ -2893,8 +3347,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     if is_cold {
         inner = inner.child(canvas::cold_start_view(s, p, vp));
+    } else if is_live_stage {
+        let live_vp = ViewportLayout::from_size((content_w, (vp.height - 96.0).max(320.0)));
+        inner = inner.child(crawl_progress::live_crawl_processing_view(s, p, live_vp));
     } else if split_active {
         let split_vp = ViewportLayout::from_size((content_w, vp.height));
+        if let Some(banner) = crawl_progress::live_crawl_progress_banner(s, p, split_vp) {
+            inner = inner.child(banner);
+        }
         if let Some(delta) = s.active_comparison_delta() {
             inner = inner.child(panels::page_comparison_delta_bar(
                 &delta, s.dark, p, split_vp,
@@ -2936,12 +3396,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
     } else {
         let switcher_h = if show_section_switcher { 32.0 } else { 0.0 };
+        let banner_h = if s.is_peeking_running_crawl() { 54.0 } else { 0.0 };
         let drawer_h = if s.activity_drawer_open { 180.0 } else { 0.0 }
             + if s.ledger_open { 215.0 } else { 0.0 };
         let single_vp = ViewportLayout::from_size((
             content_w,
-            (vp.height - 38.0 - switcher_h - drawer_h).max(320.0),
+            (vp.height - 38.0 - switcher_h - banner_h - drawer_h).max(320.0),
         ));
+        if let Some(banner) = crawl_progress::live_crawl_progress_banner(s, p, single_vp) {
+            inner = inner.child(banner);
+        }
         inner = inner.child(render_pane(s, p, active_pane, single_vp, false));
         if let Some(drawer) = panels::scoped_ledger_drawer(s, p) {
             inner = inner.child(drawer);
@@ -3012,6 +3476,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.export_modal_open {
         root = root.child(export_ui::export_report_modal(s, p, vp));
     }
+    if let Some(filter_modal) = table_ui::column_filter_modal(s, p, vp) {
+        root = root.child(filter_modal);
+    }
     root
 }
 
@@ -3022,6 +3489,7 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             || s.connect_modal_open
             || s.settings_modal_open
             || s.export_modal_open
+            || s.table_filter_modal.is_some()
         {
             return false;
         }
@@ -3231,6 +3699,53 @@ fn spec() -> AppSpec<State> {
             }),
             ("connect-mcp-dark", |s| {
                 *s = State::seeded_connect_modal(true, UnlockIntent::AskMcp)
+            }),
+            ("table-filter-modal", |s| {
+                let mut st = State::seeded_sounding(false, false);
+                st.open_hub_in_pane(
+                    PaneSlot::Primary,
+                    CrawlHub::Templates,
+                    None,
+                    OpenHint::ReplacePane,
+                );
+                let sheet = crawl_app_api::sheet_templates(&st.sounding);
+                st.toggle_table_value_filter("hub-templates", 0, "Template", "/products/*");
+                st.set_table_sort("hub-templates", 4, "Avg TTFB (ms)", true);
+                st.open_table_filter_modal(
+                    "hub-templates".into(),
+                    "Templates Directory".into(),
+                    sheet,
+                    0,
+                );
+                *s = st;
+            }),
+            ("table-filter-modal-dark", |s| {
+                let mut st = State::seeded_sounding(true, false);
+                st.open_hub_in_pane(
+                    PaneSlot::Primary,
+                    CrawlHub::Templates,
+                    None,
+                    OpenHint::ReplacePane,
+                );
+                let sheet = crawl_app_api::sheet_templates(&st.sounding);
+                st.toggle_table_value_filter("hub-templates", 0, "Template", "/products/*");
+                st.set_table_sort("hub-templates", 4, "Avg TTFB (ms)", true);
+                st.open_table_filter_modal(
+                    "hub-templates".into(),
+                    "Templates Directory".into(),
+                    sheet,
+                    4,
+                );
+                *s = st;
+            }),
+            ("crawl-loading", |s| {
+                *s = State::seeded_live_crawl(false, false, false);
+            }),
+            ("crawl-loading-dark", |s| {
+                *s = State::seeded_live_crawl(true, false, true);
+            }),
+            ("crawl-running-banner", |s| {
+                *s = State::seeded_live_crawl(false, true, false);
             }),
             ("empty", |s| *s = State::empty()),
         ],
@@ -5657,5 +6172,131 @@ mod tests {
         let flag_like = safe_external_open_path(Path::new("-report.html"));
         assert!(!flag_like.to_string_lossy().starts_with('-'));
         assert_eq!(flag_like, PathBuf::from("./-report.html"));
+    }
+
+    #[test]
+    fn visual_table_sort_column_filter_and_provenance_export_work_end_to_end() {
+        let mut rt = Runtime::new(
+            State::seeded_sounding(false, false),
+            view,
+            (1360.0, 860.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+
+        let click = |rt: &mut Runtime<State>, key: &str| {
+            let (x, y) = rt
+                .find(key)
+                .unwrap_or_else(|| panic!("expected clickable widget key '{key}'"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+        };
+
+        // 1. Open Templates Hub and open the Column Filter & Cell-Value Picker modal.
+        click(&mut rt, "nav-sec-templates");
+        assert!(rt.find("exp-hub-templates-filter-btn").is_some());
+        click(&mut rt, "exp-hub-templates-filter-btn");
+        assert!(rt.state.table_filter_modal.is_some());
+        assert!(rt.find("table-filter-modal-card").is_some());
+
+        // 2. Toggle the first distinct cell value on column 0 ("Template") and sort desc.
+        click(&mut rt, "tfilter-val-0-0");
+        click(&mut rt, "tfilter-sort-desc");
+        click(&mut rt, "tfilter-close");
+        assert!(rt.state.table_filter_modal.is_none());
+
+        // 3. Active filter chips strip renders and table_views reflects exact filter + sort.
+        assert!(rt.find("hub-tpl-active-filters").is_some());
+        let spec = rt.state.table_view_spec("hub-templates").clone();
+        assert_eq!(spec.column_filters.len(), 1);
+        assert!(spec.sort.is_some());
+
+        // 4. Filter-aware export writes only filtered rows + "Filters Applied" worksheet in XLSX.
+        let run_id = rt.state.active_run_id.expect("active run");
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ag-rune-filter-export-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let xlsx_path = tmp_dir.join("templates-filtered.xlsx");
+        let res = rt
+            .state
+            .app
+            .export_chart_filtered(
+                run_id,
+                &ChartExportKind::Templates,
+                &spec,
+                ExportFormat::Xlsx,
+                &xlsx_path,
+            )
+            .expect("filtered xlsx export");
+        assert_eq!(res.rows_exported, 1);
+        assert!(res.total_rows > 1);
+        assert!(res.filter_sheet_included);
+        assert!(xlsx_path.exists());
+
+        // 5. Clear all filters via inline chip button.
+        click(&mut rt, "hub-tpl-chip-clear-all");
+        assert!(rt.find("hub-tpl-active-filters").is_none());
+        assert!(!rt.state.table_view_spec("hub-templates").has_user_controls());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn live_crawl_loading_stage_transitions_to_preliminary_peek_banner_and_completion() {
+        let mut rt = Runtime::new(
+            State::seeded_live_crawl(false, false, true),
+            view,
+            (1360.0, 860.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+
+        let click = |rt: &mut Runtime<State>, key: &str| {
+            let (x, y) = rt
+                .find(key)
+                .unwrap_or_else(|| panic!("expected clickable widget key '{key}'"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+        };
+
+        // 1. Dedicated loading stage hides partial sounding canvas and shows live progress + wait notice.
+        assert!(rt.find("live-crawl-hero").is_some());
+        assert!(rt.find("live-crawl-stepper").is_some());
+        assert!(rt.find("live-crawl-progress-bar").is_some());
+        assert!(rt.find("live-crawl-wait-notice").is_some());
+        assert!(rt.find("live-crawl-feed").is_some());
+        assert!(rt.find("sounding-canvas-pane").is_none());
+
+        // 2. Opting in to preliminary data reveals Site Summary with slim persistent live banner.
+        click(&mut rt, "live-crawl-peek-btn");
+        assert!(rt.state.live_crawl.peek_preliminary);
+        assert!(rt.find("live-crawl-banner").is_some());
+        assert!(rt.find("sounding-canvas-pane").is_some());
+
+        // 3. Clicking "Live Progress" in the banner returns to the full loading stage.
+        click(&mut rt, "live-banner-show-stage");
+        assert!(!rt.state.live_crawl.peek_preliminary);
+        assert!(rt.find("live-crawl-hero").is_some());
+        assert!(rt.find("live-crawl-banner").is_none());
+
+        // 4. When crawl finishes, UI transitions cleanly to completed Site Summary with no live chrome.
+        rt.update(|s, tx| {
+            s.running = false;
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("live-crawl-hero").is_none());
+        assert!(rt.find("live-crawl-banner").is_none());
+        assert!(rt.find("sounding-canvas-pane").is_some());
     }
 }

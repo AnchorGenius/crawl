@@ -8,8 +8,11 @@ use std::env;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use crawl_engine::{CrawlEngine, CrawlProgressEvent, CrawledPage, ExtractedLink, LiveWeirs, RedirectHop};
+use crawl_engine::{
+    CrawlEngine, CrawlProgressEvent, CrawledPage, ExtractedLink, LiveWeirs, RedirectHop,
+};
 use crawl_store::CrawlStore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -20,7 +23,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 // and CLI depend exclusively on `crawl-app-api`.
 pub use crawl_engine::{
     ChromeHeading, ChunkFitness, ContentAnalysis, ContentBoundaryKind, ContentLint,
-    ContentLintSeverity, ContentSection, CrawlConfig, CrawlPreset, DiscoveryMeta,
+    ContentLintSeverity, ContentSection, CrawlConfig, CrawlPhase, CrawlPreset, DiscoveryMeta,
     DuplicateLinkTarget, FeedLink, HeadingCountBreakdown, HreflangLink, IssueSeverity,
     JsonLdBlock, LinkProbeResult, MissingAltImage, PageIssue, PassageReadiness, ReadabilityStats,
     RichResultEligibility, SchemaDiff, SchemaDiffKind, SchemaEntity, SchemaEntityStatus,
@@ -29,7 +32,7 @@ pub use crawl_engine::{
     SocialCardMeta, StructuredDataAnalysis, TemplateContentBlueprint, TemplatePageOutlier,
     TemplateSchemaBlueprint, TemplateSchemaOutlier, TemplateSchemaTypeCoverage,
     TemplateSectionConsensus, TermAlignment, TermSignal, analyze_content_html,
-    analyze_structured_data_html, detect_chrome_binary, diff_structured_data,
+    analyze_structured_data_html, detect_chrome_binary, diff_structured_data, normalize_start_url,
 };
 pub use crawl_store::{
     AnomalyBucket, BridgeSimulation, CannibalizationArc, ChangeDirection, CorridorLinkSample,
@@ -43,8 +46,11 @@ pub use crawl_store::{
     human_issue_label,
 };
 pub use crawl_export::{
-    CellValue, ExportError, ExportFormat, ExportSheet, ExportWorkbook, ReportDocument,
-    ReportOptions, ReportScope, ReportSection, ReportTone, is_pdf_export_available,
+    CellValue, ColumnFilter, ColumnFilterOp, EMPTY_CELL_LABEL, ExportError, ExportFormat,
+    ExportSheet, ExportWorkbook, FilteredSheetResult, ReportDocument, ReportOptions, ReportScope,
+    ReportSection, ReportTone, TableSortSpec, TableViewSpec, apply_table_view,
+    build_filters_applied_sheet, distinct_column_values, is_column_numeric,
+    is_pdf_export_available,
 };
 pub use crawl_sync::{
     CloudConnectionState, CompleteSliceRequest, CrawlSliceLease, HttpSyncClient,
@@ -57,7 +63,15 @@ pub use digest::{
 };
 pub use report_builder::{
     ChartExportKind, ReportExportResult, ReportRequest, ReportTarget, build_chart_sheet,
-    build_report_document, template_health_score,
+    build_report_document, sheet_click_depth, sheet_content_depth, sheet_corridor_links,
+    sheet_depth_bucket_pages, sheet_latency_histogram, sheet_link_corridors,
+    sheet_outliers_pages, sheet_page_callouts, sheet_page_content_lints,
+    sheet_page_content_sections, sheet_page_discovery, sheet_page_editorial_links,
+    sheet_page_history, sheet_page_inlinks, sheet_page_outlinks, sheet_page_rich_results,
+    sheet_page_schema_entities, sheet_page_schema_findings, sheet_page_top_terms,
+    sheet_root_causes, sheet_sample_pages, sheet_template_content_blueprint,
+    sheet_template_content_outliers, sheet_template_schema_blueprint,
+    sheet_template_schema_outliers, sheet_templates, sheet_url_ledger, template_health_score,
 };
 pub use theme::{InkwakePalette, Rgba8};
 pub use workspace::{
@@ -156,12 +170,24 @@ pub enum AppEvent {
     CrawlStarted {
         run_id: i64,
         start_url: String,
+        max_pages: usize,
+    },
+    CrawlPhase {
+        run_id: i64,
+        phase: CrawlPhase,
+        detail: String,
     },
     CrawlProgress {
         run_id: i64,
         pages_crawled: usize,
         pages_failed: usize,
+        queued_urls: usize,
+        in_flight: usize,
+        max_pages: usize,
         last_url: String,
+        status_code: Option<u16>,
+        response_time_ms: Option<u64>,
+        error: Option<String>,
     },
     CrawlFinished {
         run_id: i64,
@@ -217,9 +243,26 @@ pub struct SliceRunResult {
 pub struct ActiveCrawlState {
     pub run_id: Option<i64>,
     pub running: bool,
+    pub start_url: String,
+    pub max_pages: usize,
     pub pages_crawled: usize,
     pub pages_failed: usize,
+    pub queued_urls: usize,
+    pub in_flight: usize,
     pub last_url: String,
+    pub last_status: Option<u16>,
+    pub last_ttfb_ms: Option<u64>,
+    pub phase: CrawlPhase,
+    pub phase_detail: String,
+    pub started_at_unix_ms: i64,
+    pub last_event_unix_ms: i64,
+}
+
+fn current_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 struct Inner {
@@ -265,10 +308,10 @@ impl AppHandle {
 
     fn from_store(store: CrawlStore) -> Result<Self, AppError> {
         let runtime = Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(4)
             .enable_all()
             .build()?;
-        let (events, _) = broadcast::channel(256);
+        let (events, _) = broadcast::channel(2048);
         Ok(Self {
             inner: Arc::new(Inner {
                 runtime,
@@ -284,6 +327,27 @@ impl AppHandle {
 
     pub fn subscribe(&self) -> broadcast::Receiver<AppEvent> {
         self.inner.events.subscribe()
+    }
+
+    /// Subscribe to core events over a standard library channel that survives broadcast lag
+    /// without dropping the listener.
+    pub fn subscribe_mpsc(&self) -> std::sync::mpsc::Receiver<AppEvent> {
+        let mut rx = self.inner.events.subscribe();
+        let (tx, std_rx) = std::sync::mpsc::channel();
+        self.inner.runtime.spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        if tx.send(ev).is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+        std_rx
     }
 
     pub fn active_state(&self) -> ActiveCrawlState {
@@ -369,7 +433,7 @@ impl AppHandle {
     }
 
     /// Start an async crawl run and return its persisted `run_id`.
-    pub fn start_crawl(&self, config: CrawlConfig) -> Result<i64, AppError> {
+    pub fn start_crawl(&self, mut config: CrawlConfig) -> Result<i64, AppError> {
         {
             let active = self.inner.active.lock().map_err(|_| AppError::LockPoisoned)?;
             if active.running {
@@ -377,21 +441,34 @@ impl AppHandle {
             }
         }
 
+        config.start_url = normalize_start_url(&config.start_url)?;
         let engine = CrawlEngine::for_config(&config)?;
         let run_id = {
             let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
             store.create_run(&config.start_url)?
         };
 
+        let now_ms = current_unix_ms();
+        let max_pages = config.max_pages;
         let (cancel_tx, cancel_rx) = watch::channel(false);
         {
             let mut active = self.inner.active.lock().map_err(|_| AppError::LockPoisoned)?;
             *active = ActiveCrawlState {
                 run_id: Some(run_id),
                 running: true,
+                start_url: config.start_url.clone(),
+                max_pages,
                 pages_crawled: 0,
                 pages_failed: 0,
+                queued_urls: 1,
+                in_flight: 0,
                 last_url: config.start_url.clone(),
+                last_status: None,
+                last_ttfb_ms: None,
+                phase: CrawlPhase::Starting,
+                phase_detail: format!("Preparing crawl for {}", config.start_url),
+                started_at_unix_ms: now_ms,
+                last_event_unix_ms: now_ms,
             };
         }
         {
@@ -411,10 +488,11 @@ impl AppHandle {
         let _ = self.inner.events.send(AppEvent::CrawlStarted {
             run_id,
             start_url: config.start_url.clone(),
+            max_pages,
         });
 
         let inner = Arc::clone(&self.inner);
-        let (tx, mut rx) = mpsc::channel(128);
+        let (tx, mut rx) = mpsc::channel(256);
         let mut probe_cancel_rx = cancel_rx.clone();
         let start_url_for_probe = config.start_url.clone();
         let user_agent_for_probe = config.user_agent.clone();
@@ -425,42 +503,98 @@ impl AppHandle {
 
             let mut pages_crawled = 0usize;
             let mut pages_failed = 0usize;
+            let mut queued_urls = 1usize;
+            let mut in_flight = 0usize;
             let mut final_status = "completed".to_owned();
 
             while let Some(ev) = rx.recv().await {
                 match ev {
                     CrawlProgressEvent::Started { .. } => {}
+                    CrawlProgressEvent::PhaseChanged { phase, detail } => {
+                        if let CrawlPhase::CrawlingPages {
+                            queued,
+                            in_flight: active_w,
+                            ..
+                        } = &phase
+                        {
+                            queued_urls = *queued;
+                            in_flight = *active_w;
+                        }
+                        let ts = current_unix_ms();
+                        if let Ok(mut active) = inner.active.lock() {
+                            active.phase = phase.clone();
+                            active.phase_detail = detail.clone();
+                            active.queued_urls = queued_urls;
+                            active.in_flight = in_flight;
+                            active.last_event_unix_ms = ts;
+                        }
+                        let _ = inner.events.send(AppEvent::CrawlPhase {
+                            run_id,
+                            phase,
+                            detail,
+                        });
+                    }
                     CrawlProgressEvent::PageCrawled(page) => {
                         let last_url = page.url.clone();
-                        if let Ok(mut store) = inner.store.lock() {
-                            let _ = store.record_page(run_id, &page);
-                        }
+                        let status_code = page.status_code;
+                        let response_time_ms = page.response_time_ms;
+                        let inner_db = Arc::clone(&inner);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Ok(mut store) = inner_db.store.lock() {
+                                let _ = store.record_page(run_id, &page);
+                            }
+                        })
+                        .await;
                         pages_crawled += 1;
+                        let ts = current_unix_ms();
                         if let Ok(mut active) = inner.active.lock() {
                             active.pages_crawled = pages_crawled;
                             active.last_url = last_url.clone();
+                            active.last_status = Some(status_code);
+                            active.last_ttfb_ms = Some(response_time_ms);
+                            active.last_event_unix_ms = ts;
                         }
                         let _ = inner.events.send(AppEvent::CrawlProgress {
                             run_id,
                             pages_crawled,
                             pages_failed,
+                            queued_urls,
+                            in_flight,
+                            max_pages,
                             last_url,
+                            status_code: Some(status_code),
+                            response_time_ms: Some(response_time_ms),
+                            error: None,
                         });
                     }
-                    CrawlProgressEvent::PageFailed { url, .. } => {
-                        if let Ok(store) = inner.store.lock() {
-                            let _ = store.record_failure(run_id);
-                        }
+                    CrawlProgressEvent::PageFailed { url, error, .. } => {
+                        let inner_db = Arc::clone(&inner);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Ok(store) = inner_db.store.lock() {
+                                let _ = store.record_failure(run_id);
+                            }
+                        })
+                        .await;
                         pages_failed += 1;
+                        let ts = current_unix_ms();
                         if let Ok(mut active) = inner.active.lock() {
                             active.pages_failed = pages_failed;
                             active.last_url = url.clone();
+                            active.last_status = None;
+                            active.last_ttfb_ms = None;
+                            active.last_event_unix_ms = ts;
                         }
                         let _ = inner.events.send(AppEvent::CrawlProgress {
                             run_id,
                             pages_crawled,
                             pages_failed,
+                            queued_urls,
+                            in_flight,
+                            max_pages,
                             last_url: url,
+                            status_code: None,
+                            response_time_ms: None,
+                            error: Some(error),
                         });
                     }
                     CrawlProgressEvent::Completed { cancelled, .. } => {
@@ -471,21 +605,39 @@ impl AppHandle {
                 }
             }
 
-            if let Ok(Err(err)) = crawl_task.await {
-                final_status = "failed".to_owned();
-                let _ = inner.events.send(AppEvent::Error {
-                    message: err.to_string(),
-                });
+            match crawl_task.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    final_status = "failed".to_owned();
+                    let _ = inner.events.send(AppEvent::Error {
+                        message: err.to_string(),
+                    });
+                }
+                Err(join_err) => {
+                    final_status = "failed".to_owned();
+                    let _ = inner.events.send(AppEvent::Error {
+                        message: format!("Crawl worker task aborted unexpectedly: {join_err}"),
+                    });
+                }
             }
 
             // Polite bounded post-crawl HEAD probe pass for uncrawled internal and external links.
             if final_status == "completed" && !*probe_cancel_rx.borrow() {
-                let candidate_urls = inner
-                    .store
-                    .lock()
-                    .ok()
-                    .and_then(|store| store.list_unprobed_outlinks(run_id, POST_CRAWL_PROBE_LIMIT).ok())
-                    .unwrap_or_default();
+                let inner_db = Arc::clone(&inner);
+                let candidate_urls = tokio::task::spawn_blocking(move || {
+                    inner_db
+                        .store
+                        .lock()
+                        .ok()
+                        .and_then(|store| {
+                            store
+                                .list_unprobed_outlinks(run_id, POST_CRAWL_PROBE_LIMIT)
+                                .ok()
+                        })
+                        .unwrap_or_default()
+                })
+                .await
+                .unwrap_or_default();
 
                 let is_local_crawl = crawl_engine::is_loopback_url(&start_url_for_probe);
                 let urls_to_probe: Vec<String> = if is_local_crawl {
@@ -498,6 +650,26 @@ impl AppHandle {
                 };
 
                 if !urls_to_probe.is_empty() {
+                    let probe_total = urls_to_probe.len();
+                    let phase = CrawlPhase::ProbingOutlinks {
+                        checked: 0,
+                        total: probe_total,
+                    };
+                    let detail = format!(
+                        "Checking status of {probe_total} unvisited outgoing link(s) via bounded HEAD..."
+                    );
+                    let ts = current_unix_ms();
+                    if let Ok(mut active) = inner.active.lock() {
+                        active.phase = phase.clone();
+                        active.phase_detail = detail.clone();
+                        active.last_event_unix_ms = ts;
+                    }
+                    let _ = inner.events.send(AppEvent::CrawlPhase {
+                        run_id,
+                        phase,
+                        detail,
+                    });
+
                     let probe_fut = crawl_engine::probe_urls_batch(
                         urls_to_probe,
                         DEFAULT_PROBE_CONCURRENCY,
@@ -512,11 +684,26 @@ impl AppHandle {
                     };
                     tokio::select! {
                         results = probe_fut => {
-                            if !results.is_empty()
-                                && let Ok(mut store) = inner.store.lock()
-                            {
-                                let _ = store.upsert_link_probes(run_id, &results);
+                            let checked = results.len();
+                            if !results.is_empty() {
+                                let inner_db = Arc::clone(&inner);
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    if let Ok(mut store) = inner_db.store.lock() {
+                                        let _ = store.upsert_link_probes(run_id, &results);
+                                    }
+                                })
+                                .await;
                             }
+                            let phase = CrawlPhase::ProbingOutlinks {
+                                checked,
+                                total: probe_total,
+                            };
+                            let detail = format!("Checked {checked} of {probe_total} outgoing links.");
+                            let _ = inner.events.send(AppEvent::CrawlPhase {
+                                run_id,
+                                phase,
+                                detail,
+                            });
                         }
                         () = cancel_fut => {
                             final_status = "cancelled".to_owned();
@@ -525,11 +712,36 @@ impl AppHandle {
                 }
             }
 
-            if let Ok(store) = inner.store.lock() {
-                let _ = store.finish_run(run_id, &final_status);
+            {
+                let phase = CrawlPhase::Finalizing;
+                let detail = "Finalizing run and building site sounding...".to_owned();
+                let ts = current_unix_ms();
+                if let Ok(mut active) = inner.active.lock() {
+                    active.phase = phase.clone();
+                    active.phase_detail = detail.clone();
+                    active.last_event_unix_ms = ts;
+                }
+                let _ = inner.events.send(AppEvent::CrawlPhase {
+                    run_id,
+                    phase,
+                    detail,
+                });
             }
+
+            let inner_db = Arc::clone(&inner);
+            let status_for_db = final_status.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(store) = inner_db.store.lock() {
+                    let _ = store.finish_run(run_id, &status_for_db);
+                }
+            })
+            .await;
+
             if let Ok(mut active) = inner.active.lock() {
                 active.running = false;
+                active.in_flight = 0;
+                active.queued_urls = 0;
+                active.last_event_unix_ms = current_unix_ms();
             }
             if let Ok(mut guard) = inner.cancel_tx.lock() {
                 *guard = None;
@@ -804,7 +1016,9 @@ impl AppHandle {
                     CrawlProgressEvent::PageFailed { .. } => {
                         pages_failed += 1;
                     }
-                    CrawlProgressEvent::Started { .. } | CrawlProgressEvent::Completed { .. } => {}
+                    CrawlProgressEvent::Started { .. }
+                    | CrawlProgressEvent::PhaseChanged { .. }
+                    | CrawlProgressEvent::Completed { .. } => {}
                 }
             }
 
@@ -1012,13 +1226,36 @@ impl AppHandle {
         format: ExportFormat,
         path: impl AsRef<Path>,
     ) -> Result<ReportExportResult, AppError> {
+        self.export_chart_filtered(
+            run_id,
+            kind,
+            &TableViewSpec::default(),
+            format,
+            path.as_ref(),
+        )
+    }
+
+    /// Export any `ChartExportKind` dataset using the active `TableViewSpec` filter and sort view.
+    ///
+    /// When `view.is_active()` is true, writes or embeds the `"Filters Applied"` provenance sheet
+    /// alongside the filtered and sorted rows.
+    pub fn export_chart_filtered(
+        &self,
+        run_id: i64,
+        kind: &ChartExportKind,
+        view: &TableViewSpec,
+        format: ExportFormat,
+        path: &Path,
+    ) -> Result<ReportExportResult, AppError> {
         let sheet = self.build_chart_sheet(run_id, kind)?;
-        let out_path = path.as_ref().to_path_buf();
-        let rows_exported = sheet.rows.len();
-        let bytes_written = crawl_export::write_sheet_to_path(&sheet, format, &out_path)?;
+        let out_path = path.to_path_buf();
+        let outcome = crawl_export::write_filtered_sheet_to_path(&sheet, view, format, &out_path)?;
         Ok(ReportExportResult {
-            bytes_written,
-            rows_exported,
+            bytes_written: outcome.bytes_written,
+            rows_exported: outcome.exported_rows,
+            total_rows: outcome.total_rows,
+            filter_sheet_included: outcome.filter_sheet_included,
+            companion_filter_path: outcome.companion_filter_path,
             format,
             path: out_path,
         })
@@ -1089,9 +1326,13 @@ impl AppHandle {
             let csv = crawl_export::export_sheet_csv(&sheet);
             let bytes = csv.as_bytes();
             fs::write(&out_path, bytes)?;
+            let rows_exported = sheet.rows.len();
             return Ok(ReportExportResult {
                 bytes_written: bytes.len(),
-                rows_exported: sheet.rows.len(),
+                rows_exported,
+                total_rows: rows_exported,
+                filter_sheet_included: false,
+                companion_filter_path: None,
                 format,
                 path: out_path,
             });
@@ -1132,6 +1373,9 @@ impl AppHandle {
         Ok(ReportExportResult {
             bytes_written,
             rows_exported,
+            total_rows: rows_exported,
+            filter_sheet_included: false,
+            companion_filter_path: None,
             format,
             path: out_path,
         })
@@ -4045,5 +4289,85 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_crawl_validates_url_normalizes_scheme_and_emits_live_phase_events() {
+        assert_eq!(
+            normalize_start_url("meltwater.com").expect("normalize bare host"),
+            "https://meltwater.com/"
+        );
+        assert!(normalize_start_url("   ").is_err());
+
+        let app = AppHandle::open_in_memory().expect("open in memory");
+        // Invalid URL fails before creating any crawl_runs row.
+        assert!(app.start_crawl(CrawlConfig::new("   ")).is_err());
+        assert!(app.list_runs().expect("runs").is_empty());
+
+        let rx = app.subscribe_mpsc();
+        let start = spawn_local_fixture_site();
+        let mut cfg = CrawlConfig::new(&start);
+        cfg.max_pages = 5;
+        cfg.requests_per_second = 50.0;
+        let run_id = app.start_crawl(cfg).expect("start crawl");
+
+        let mut saw_started = false;
+        let mut saw_robots_phase = false;
+        let mut saw_crawling_phase = false;
+        let mut saw_finalizing_phase = false;
+        let mut saw_progress_with_status = false;
+        let mut saw_finished = false;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            let Ok(ev) = rx.recv_timeout(std::time::Duration::from_millis(250)) else {
+                continue;
+            };
+            match ev {
+                AppEvent::CrawlStarted {
+                    run_id: rid,
+                    max_pages,
+                    ..
+                } if rid == run_id => {
+                    saw_started = true;
+                    assert_eq!(max_pages, 5);
+                }
+                AppEvent::CrawlPhase {
+                    run_id: rid, phase, ..
+                } if rid == run_id => match phase {
+                    CrawlPhase::FetchingRobots { .. } => saw_robots_phase = true,
+                    CrawlPhase::CrawlingPages { .. } => saw_crawling_phase = true,
+                    CrawlPhase::Finalizing => saw_finalizing_phase = true,
+                    _ => {}
+                },
+                AppEvent::CrawlProgress {
+                    run_id: rid,
+                    status_code,
+                    ..
+                } if rid == run_id => {
+                    if status_code.is_some() {
+                        saw_progress_with_status = true;
+                    }
+                }
+                AppEvent::CrawlFinished {
+                    run_id: rid,
+                    status,
+                    ..
+                } if rid == run_id => {
+                    assert_eq!(status, "completed");
+                    saw_finished = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        assert!(saw_started, "expected CrawlStarted");
+        assert!(saw_robots_phase, "expected FetchingRobots phase");
+        assert!(saw_crawling_phase, "expected CrawlingPages phase");
+        assert!(saw_finalizing_phase, "expected Finalizing phase");
+        assert!(saw_progress_with_status, "expected CrawlProgress with status_code");
+        assert!(saw_finished, "expected CrawlFinished");
+        assert!(!app.active_state().running);
     }
 }

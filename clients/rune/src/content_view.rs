@@ -1,19 +1,29 @@
-use std::collections::HashMap;
-
 use crawl_app_api::{
     ChartExportKind, ChunkFitness, ContentAnalysis, ContentLint, ContentLintSeverity,
     ContentSection, InkwakePalette, OpenHint, PageInspectorData, PaneSlot, SectionLink, TermSignal,
-    short_host_label, short_url_path,
+    apply_table_view, sheet_page_content_lints, sheet_page_content_sections,
+    sheet_page_editorial_links, sheet_page_top_terms, short_host_label, short_url_path,
 };
 use rune::shape::{LineCap, Shape};
 use rune::{Color, Cursor, El, canvas_with, col, el, row, spacer, text};
 
-use crate::export_ui;
+use crate::table_ui;
 use crate::theme::{
     TY_BODY, TY_EYEBROW, TY_HERO, TY_LABEL, TY_MONO_SM, ViewportLayout, calm_heading, card_col,
     icon_link, link_status_badge, pane_scroll_key, rgba, vscroll_keyed, with_alpha,
 };
 use crate::State;
+
+const fn pane_key_prefix(
+    primary: &'static str,
+    secondary: &'static str,
+    pane: PaneSlot,
+) -> &'static str {
+    match pane {
+        PaneSlot::Primary => primary,
+        PaneSlot::Secondary => secondary,
+    }
+}
 
 /// Full-width visual deterministic Content Structure tab (`PageSection::Content`).
 ///
@@ -47,7 +57,7 @@ pub fn detail_content_structure_view(
                 .w_full()
                 .gap(vp.gap())
                 .child(
-                    content_flow_minimap_card(s, detail.row.id, ca, p, vp)
+                    content_flow_minimap_card(s, detail.row.id, ca, pane, p, vp)
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0),
@@ -61,16 +71,16 @@ pub fn detail_content_structure_view(
         );
     } else {
         stack = stack
-            .child(content_flow_minimap_card(s, detail.row.id, ca, p, vp))
+            .child(content_flow_minimap_card(s, detail.row.id, ca, pane, p, vp))
             .child(content_linked_targets_card(s, detail, ca, pane, p, vp));
     }
 
     if !ca.lints.is_empty() {
-        stack = stack.child(content_lints_card(s, ca, p));
+        stack = stack.child(content_lints_card(s, detail.row.id, ca, pane, p, vp));
     }
 
     stack = stack
-        .child(content_terms_card(s, ca, p, vp))
+        .child(content_terms_card(s, detail.row.id, ca, pane, p, vp))
         .child(content_outline_tree(s, ca, pane, p, vp));
 
     if !ca.chrome_headings.is_empty() {
@@ -426,11 +436,22 @@ fn content_flow_minimap_card(
     s: &State,
     page_id: i64,
     ca: &ContentAnalysis,
+    pane: PaneSlot,
     p: InkwakePalette,
     vp: ViewportLayout,
 ) -> El {
-    let blocks: Vec<(u8, u32, usize, usize, ChunkFitness, bool)> = ca
-        .sections
+    let sheet = sheet_page_content_sections(Some(ca));
+    let spec = s.table_view_spec("page-content-sections");
+    let filtered = apply_table_view(&sheet, spec);
+    let key_prefix = pane_key_prefix("exp-page-content", "exp-page-content-sec", pane);
+
+    let matched_sections: Vec<&ContentSection> = filtered
+        .matching_row_indices
+        .iter()
+        .filter_map(|&orig_idx| ca.sections.get(orig_idx))
+        .collect();
+
+    let blocks: Vec<(u8, u32, usize, usize, ChunkFitness, bool)> = matched_sections
         .iter()
         .map(|sec| {
             let starved = sec.word_count >= 300 && sec.internal_link_count == 0;
@@ -582,59 +603,72 @@ fn content_flow_minimap_card(
                 ),
         );
 
-    let export_bar = export_ui::chart_export_bar(
-        "exp-page-content",
+    let controls_bar = table_ui::table_controls_bar(
+        key_prefix,
+        "page-content-sections",
+        "Page Content Sections",
+        sheet.clone(),
         ChartExportKind::PageContentSections { page_id },
+        Vec::new(),
+        s,
         p,
     );
-    let inline_legend = vp.width >= 1420.0;
+    let inline_legend = vp.width >= 1640.0;
 
     let mut ticks = row().w_full().gap(5.0).center_y();
     let max_ticks = if vp.width >= 1120.0 { 6 } else { 5 };
-    for (idx, sec) in ca.sections.iter().take(max_ticks).enumerate() {
-        let lvl = if sec.level == 0 {
-            "Lead".to_owned()
-        } else {
-            format!("H{}", sec.level)
-        };
-        let short_h = if sec.heading_text.chars().count() > 14 {
-            let cut: String = sec.heading_text.chars().take(13).collect();
-            format!("{cut}...")
-        } else {
-            sec.heading_text.clone()
-        };
-        let sec_ord = sec.order;
+    if !ca.sections.is_empty() && matched_sections.is_empty() {
         ticks = ticks.child(
-            row()
-                .key(format!("minimap-tick-{idx}"))
-                .role("button")
-                .label(format!("Inspect section {}", sec.heading_text))
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .px(5.0)
-                .py(2.0)
-                .gap(4.0)
-                .center_y()
-                .radius(4.0)
-                .hover_fill(rgba(p.sea_soft))
-                .on_press(move |s: &mut State| s.expand_content_section(sec_ord))
-                .child(
-                    text(lvl)
-                        .font(TY_EYEBROW)
-                        .color(with_alpha(p.muted, 0.80)),
-                )
-                .child(
-                    text(short_h)
-                        .font(TY_MONO_SM)
-                        .color(with_alpha(p.muted, 0.72))
-                        .grow(1.0)
-                        .shrink()
-                        .truncate(),
-                ),
+            text("No sections match the active column filters.")
+                .font(TY_MONO_SM)
+                .color(with_alpha(p.muted, 0.78)),
         );
+    } else {
+        for (idx, sec) in matched_sections.iter().take(max_ticks).enumerate() {
+            let lvl = if sec.level == 0 {
+                "Lead".to_owned()
+            } else {
+                format!("H{}", sec.level)
+            };
+            let short_h = if sec.heading_text.chars().count() > 14 {
+                let cut: String = sec.heading_text.chars().take(13).collect();
+                format!("{cut}...")
+            } else {
+                sec.heading_text.clone()
+            };
+            let sec_ord = sec.order;
+            ticks = ticks.child(
+                row()
+                    .key(format!("minimap-tick-{idx}"))
+                    .role("button")
+                    .label(format!("Inspect section {}", sec.heading_text))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .px(5.0)
+                    .py(2.0)
+                    .gap(4.0)
+                    .center_y()
+                    .radius(4.0)
+                    .hover_fill(rgba(p.sea_soft))
+                    .on_press(move |s: &mut State| s.expand_content_section(sec_ord))
+                    .child(
+                        text(lvl)
+                            .font(TY_EYEBROW)
+                            .color(with_alpha(p.muted, 0.80)),
+                    )
+                    .child(
+                        text(short_h)
+                            .font(TY_MONO_SM)
+                            .color(with_alpha(p.muted, 0.72))
+                            .grow(1.0)
+                            .shrink()
+                            .truncate(),
+                    ),
+            );
+        }
     }
 
     let mut card = card_col("content-flow-minimap", s.dark, p)
@@ -649,8 +683,13 @@ fn content_flow_minimap_card(
                 .justify_between()
                 .gap(8.0)
                 .child(calm_heading("Document Flow & Link Map", p))
-                .child(row().gap(10.0).center_y().child(legend).child(export_bar)),
+                .child(row().gap(10.0).center_y().child(legend).child(controls_bar)),
         );
+    } else if vp.width < 480.0 {
+        card = card
+            .child(calm_heading("Document Flow & Link Map", p))
+            .child(row().w_full().center_y().child(spacer()).child(controls_bar))
+            .child(legend);
     } else {
         card = card
             .child(
@@ -660,82 +699,64 @@ fn content_flow_minimap_card(
                     .justify_between()
                     .gap(8.0)
                     .child(calm_heading("Document Flow & Link Map", p))
-                    .child(export_bar),
+                    .child(controls_bar),
             )
             .child(legend);
+    }
+
+    if let Some(strip) = table_ui::active_filters_strip(
+        key_prefix,
+        "page-content-sections",
+        "Page Content Sections",
+        sheet,
+        filtered.total_rows,
+        filtered.matching_rows,
+        s,
+        p,
+    ) {
+        card = card.child(strip);
     }
 
     card.child(minimap_canvas).child(ticks)
 }
 
-struct AggregatedLinkTarget {
-    target_url: String,
+struct EditorialLinkRow<'a> {
+    target_url: &'a str,
+    anchor_text: &'a str,
+    section_label: String,
     is_internal: bool,
-    occurrences: usize,
-    anchors: Vec<String>,
-    sections: Vec<String>,
-    has_nofollow: bool,
-    has_new_tab: bool,
+    target_host: String,
+    nofollow: bool,
+    new_tab: bool,
 }
 
-fn aggregate_editorial_links(ca: &ContentAnalysis) -> Vec<AggregatedLinkTarget> {
-    let mut index_by_key: HashMap<(String, bool), usize> = HashMap::new();
-    let mut out: Vec<AggregatedLinkTarget> = Vec::new();
-
+fn flatten_editorial_links(ca: &ContentAnalysis) -> Vec<EditorialLinkRow<'_>> {
+    let mut out = Vec::new();
     for sec in &ca.sections {
-        let sec_tag = if sec.level == 0 {
+        let sec_label = if sec.level == 0 {
             "Intro".to_owned()
         } else if sec.heading_text.trim().is_empty() {
             format!("H{}", sec.level)
         } else {
             format!("H{}: {}", sec.level, sec.heading_text.trim())
         };
-
         for link in &sec.links {
-            let key = (link.target_url.clone(), link.is_internal);
-            let anchor = link.anchor_text.trim().to_owned();
-            if let Some(&idx) = index_by_key.get(&key) {
-                let entry = &mut out[idx];
-                entry.occurrences += 1;
-                if !anchor.is_empty() && !entry.anchors.iter().any(|a| a.eq_ignore_ascii_case(&anchor)) {
-                    entry.anchors.push(anchor);
-                }
-                if !entry.sections.contains(&sec_tag) {
-                    entry.sections.push(sec_tag.clone());
-                }
-                entry.has_nofollow |= link.nofollow;
-                entry.has_new_tab |= link.new_tab;
-            } else {
-                index_by_key.insert(key, out.len());
-                out.push(AggregatedLinkTarget {
-                    target_url: link.target_url.clone(),
-                    is_internal: link.is_internal,
-                    occurrences: 1,
-                    anchors: if anchor.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![anchor]
-                    },
-                    sections: vec![sec_tag.clone()],
-                    has_nofollow: link.nofollow,
-                    has_new_tab: link.new_tab,
-                });
-            }
+            out.push(EditorialLinkRow {
+                target_url: link.target_url.as_str(),
+                anchor_text: link.anchor_text.as_str(),
+                section_label: sec_label.clone(),
+                is_internal: link.is_internal,
+                target_host: short_host_label(&link.target_url),
+                nofollow: link.nofollow,
+                new_tab: link.new_tab,
+            });
         }
     }
-
-    // Internal links first, then by occurrence count descending.
-    out.sort_by(|a, b| {
-        b.is_internal
-            .cmp(&a.is_internal)
-            .then_with(|| b.occurrences.cmp(&a.occurrences))
-            .then_with(|| a.target_url.cmp(&b.target_url))
-    });
     out
 }
 
-/// Instant "What Is Linked" visual card right in the overview: shows anchor text, destination,
-/// internal/external tag, duplicate count, and which heading section owns each link.
+/// Instant "What Is Linked" visual card right in the overview: sortable and per-column filterable
+/// editorial links table backed 1:1 by `sheet_page_editorial_links`.
 fn content_linked_targets_card(
     s: &State,
     detail: &PageInspectorData,
@@ -744,13 +765,31 @@ fn content_linked_targets_card(
     p: InkwakePalette,
     vp: ViewportLayout,
 ) -> El {
-    let targets = aggregate_editorial_links(ca);
-    let total_links: usize = targets.iter().map(|t| t.occurrences).sum();
-    let int_unique = targets.iter().filter(|t| t.is_internal).count();
-    let ext_unique = targets.len().saturating_sub(int_unique);
+    let flat_links = flatten_editorial_links(ca);
+    let total_links = flat_links.len();
+    let int_count = flat_links.iter().filter(|l| l.is_internal).count();
+    let ext_count = total_links.saturating_sub(int_count);
+
+    let sheet = sheet_page_editorial_links(Some(ca));
+    let spec = s.table_view_spec("page-editorial-links");
+    let filtered = apply_table_view(&sheet, spec);
+    let key_prefix = pane_key_prefix(
+        "exp-page-editorial-links",
+        "exp-page-editorial-links-sec",
+        pane,
+    );
+
+    let card_w = if vp.width >= 960.0 {
+        vp.width * 0.50
+    } else {
+        vp.width
+    };
+    let show_section = card_w >= 500.0;
+    let show_host = card_w >= 760.0;
+    let display_limit = if spec.has_user_controls() { 20 } else { 6 };
 
     let mut list = col().w_full().gap(5.0);
-    if targets.is_empty() {
+    if flat_links.is_empty() {
         list = list.child(
             row()
                 .w_full()
@@ -770,45 +809,53 @@ fn content_linked_targets_card(
                         .wrap(),
                 ),
         );
+    } else if filtered.matching_row_indices.is_empty() {
+        list = list.child(
+            el().w_full()
+                .px(10.0)
+                .py(8.0)
+                .radius(7.0)
+                .fill(rgba(p.sunk))
+                .child(
+                    text("No editorial links match the active column filters.")
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.muted)),
+                ),
+        );
     } else {
-        for (idx, t) in targets.iter().take(5).enumerate() {
-            let display_url = if t.is_internal {
-                short_url_path(&t.target_url)
+        for &orig_idx in filtered.matching_row_indices.iter().take(display_limit) {
+            let Some(item) = flat_links.get(orig_idx) else {
+                continue;
+            };
+            let display_url = if item.is_internal {
+                short_url_path(item.target_url)
             } else {
                 format!(
                     "{}{}",
-                    short_host_label(&t.target_url),
-                    short_url_path(&t.target_url)
+                    short_host_label(item.target_url),
+                    short_url_path(item.target_url)
                 )
             };
-            let anchor_display = match t.anchors.first() {
-                Some(a) if t.anchors.len() > 1 => {
-                    format!("\"{a}\" (+{} alt)", t.anchors.len() - 1)
-                }
-                Some(a) => format!("\"{a}\""),
-                None => "(no anchor)".to_owned(),
-            };
-            let sec_display = match t.sections.first() {
-                Some(sec) if t.sections.len() > 1 => {
-                    format!("{sec} (+{})", t.sections.len() - 1)
-                }
-                Some(sec) => sec.clone(),
-                None => String::new(),
+            let anchor_trimmed = item.anchor_text.trim();
+            let anchor_display = if anchor_trimmed.is_empty() {
+                "(no anchor)".to_owned()
+            } else {
+                format!("\"{anchor_trimmed}\"")
             };
 
             let mut row_el = row()
-                .key(format!("linked-target-{idx}"))
+                .key(format!("linked-target-{orig_idx}"))
                 .w_full()
-                .px(10.0)
-                .py(6.5)
+                .px(8.0)
+                .py(6.0)
                 .gap(8.0)
                 .center_y()
                 .radius(7.0)
                 .fill(rgba(p.sunk))
                 .border(1.0, with_alpha(p.line_soft, if s.dark { 0.28 } else { 0.35 }));
 
-            if t.is_internal {
-                let target_url = t.target_url.clone();
+            if item.is_internal {
+                let target_url = item.target_url.to_owned();
                 row_el = row_el
                     .role("button")
                     .label(format!("Inspect linked page {display_url}"))
@@ -820,38 +867,17 @@ fn content_linked_targets_card(
                     });
             }
 
-            row_el = row_el
+            let mut url_cell = row()
+                .grow(1.3)
+                .shrink()
+                .min_w(0.0)
+                .gap(5.0)
+                .center_y()
+                .child(link_status_badge(detail.status_for_url(item.target_url), p))
                 .child(
-                    el().px(6.0)
-                        .py(2.0)
-                        .radius(4.0)
-                        .fill(if t.is_internal {
-                            rgba(p.sea_soft)
-                        } else {
-                            rgba(p.panel)
-                        })
-                        .child(
-                            text(if t.is_internal { "INT" } else { "EXT" })
-                                .font(TY_EYEBROW)
-                                .color(if t.is_internal {
-                                    rgba(p.sea)
-                                } else {
-                                    with_alpha(p.muted, 0.78)
-                                }),
-                        ),
-                )
-                .child(link_status_badge(detail.status_for_url(&t.target_url), p))
-                .child(
-                    text(anchor_display)
-                        .font(TY_LABEL)
-                        .color(rgba(p.ink))
-                        .max_w(if vp.width >= 900.0 { 230.0 } else { 150.0 })
-                        .truncate(),
-                )
-                .child(
-                    text(format!("-> {display_url}"))
+                    text(display_url)
                         .font(TY_MONO_SM)
-                        .color(if t.is_internal {
+                        .color(if item.is_internal {
                             rgba(p.sea)
                         } else {
                             rgba(p.ink2)
@@ -860,36 +886,11 @@ fn content_linked_targets_card(
                         .shrink()
                         .truncate(),
                 );
-
-            if !sec_display.is_empty() && vp.width >= 1140.0 {
-                row_el = row_el.child(
-                    text(sec_display)
-                        .font(TY_MONO_SM)
-                        .color(with_alpha(p.muted, 0.72))
-                        .max_w(135.0)
-                        .truncate(),
-                );
-            }
-
-            if t.occurrences >= 2 {
-                row_el = row_el.child(
-                    el().px(5.5)
-                        .py(1.5)
-                        .radius(4.0)
-                        .fill(rgba(p.warn_soft))
-                        .child(
-                            text(format!("x{}", t.occurrences))
-                                .font(TY_MONO_SM)
-                                .color(rgba(p.warn)),
-                        ),
-                );
-            }
-
-            if t.has_nofollow {
-                row_el = row_el.child(
-                    el().px(5.0)
-                        .py(1.5)
-                        .radius(4.0)
+            if item.nofollow {
+                url_cell = url_cell.child(
+                    el().px(4.5)
+                        .py(1.0)
+                        .radius(3.5)
                         .fill(rgba(p.panel))
                         .child(
                             text("nf")
@@ -898,12 +899,11 @@ fn content_linked_targets_card(
                         ),
                 );
             }
-
-            if t.has_new_tab {
-                row_el = row_el.child(
-                    el().px(5.0)
-                        .py(1.5)
-                        .radius(4.0)
+            if item.new_tab {
+                url_cell = url_cell.child(
+                    el().px(4.5)
+                        .py(1.0)
+                        .radius(3.5)
                         .fill(rgba(p.panel))
                         .child(
                             text("_blank")
@@ -913,14 +913,66 @@ fn content_linked_targets_card(
                 );
             }
 
+            row_el = row_el
+                .child(
+                    row().w(68.0).center_y().child(
+                        el().px(6.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .fill(if item.is_internal {
+                                rgba(p.sea_soft)
+                            } else {
+                                rgba(p.panel)
+                            })
+                            .child(
+                                text(if item.is_internal { "INT" } else { "EXT" })
+                                    .font(TY_EYEBROW)
+                                    .color(if item.is_internal {
+                                        rgba(p.sea)
+                                    } else {
+                                        with_alpha(p.muted, 0.78)
+                                    }),
+                            ),
+                    ),
+                )
+                .child(
+                    text(anchor_display)
+                        .font(TY_LABEL)
+                        .color(rgba(p.ink))
+                        .grow(0.95)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(url_cell);
+
+            if show_section {
+                row_el = row_el.child(
+                    text(item.section_label.clone())
+                        .font(TY_MONO_SM)
+                        .color(with_alpha(p.muted, 0.75))
+                        .w(118.0)
+                        .truncate(),
+                );
+            }
+            if show_host {
+                row_el = row_el.child(
+                    text(item.target_host.clone())
+                        .font(TY_MONO_SM)
+                        .color(with_alpha(p.muted, 0.72))
+                        .w(110.0)
+                        .truncate(),
+                );
+            }
+
             list = list.child(row_el);
         }
 
-        if targets.len() > 5 {
+        if filtered.matching_row_indices.len() > display_limit {
             list = list.child(
                 text(format!(
-                    "+{} more unique targets (see Outgoing Links tab)",
-                    targets.len() - 5
+                    "+{} more editorial links (use Filter or see Outgoing Links tab)",
+                    filtered.matching_row_indices.len() - display_limit
                 ))
                 .font(TY_MONO_SM)
                 .color(with_alpha(p.muted, 0.72)),
@@ -928,27 +980,172 @@ fn content_linked_targets_card(
         }
     }
 
-    card_col("content-linked-targets-card", s.dark, p)
+    let controls_bar = table_ui::table_controls_bar(
+        key_prefix,
+        "page-editorial-links",
+        "Editorial Body Links",
+        sheet.clone(),
+        ChartExportKind::PageEditorialLinks {
+            page_id: detail.row.id,
+        },
+        Vec::new(),
+        s,
+        p,
+    );
+    let summary_txt = text(format!(
+        "{total_links} links ({int_count} int · {ext_count} ext)"
+    ))
+    .font(TY_MONO_SM)
+    .color(rgba(p.sea));
+
+    let header = if card_w < 480.0 {
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(8.0)
+                    .child(calm_heading("What Is Linked in Editorial Copy", p))
+                    .child(summary_txt),
+            )
+            .child(row().w_full().center_y().child(spacer()).child(controls_bar))
+    } else if card_w >= 680.0 {
+        row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(8.0)
+            .child(calm_heading("What Is Linked in Editorial Copy", p))
+            .child(row().gap(8.0).center_y().child(summary_txt).child(controls_bar))
+    } else {
+        col()
+            .w_full()
+            .gap(4.0)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(8.0)
+                    .child(calm_heading("What Is Linked in Editorial Copy", p))
+                    .child(controls_bar),
+            )
+            .child(summary_txt)
+    };
+
+    let mut card = card_col("content-linked-targets-card", s.dark, p)
         .w_full()
         .padding(14.0)
-        .gap(9.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .gap(8.0)
-                .child(calm_heading("What Is Linked in Editorial Copy", p))
-                .child(
-                    text(format!(
-                        "{total_links} links -> {} targets ({int_unique} int · {ext_unique} ext)",
-                        targets.len()
-                    ))
-                    .font(TY_MONO_SM)
-                    .color(rgba(p.sea)),
-                ),
-        )
-        .child(list)
+        .gap(8.0)
+        .child(header);
+
+    if let Some(strip) = table_ui::active_filters_strip(
+        key_prefix,
+        "page-editorial-links",
+        "Editorial Body Links",
+        sheet.clone(),
+        filtered.total_rows,
+        filtered.matching_rows,
+        s,
+        p,
+    ) {
+        card = card.child(strip);
+    }
+
+    if !flat_links.is_empty() {
+        let mut col_hdr = row()
+            .w_full()
+            .px(8.0)
+            .py(4.0)
+            .gap(8.0)
+            .center_y()
+            .radius(5.0)
+            .fill(rgba(p.sunk))
+            .child(
+                table_ui::col_header_cell(
+                    key_prefix,
+                    "page-editorial-links",
+                    "Editorial Body Links",
+                    sheet.clone(),
+                    3,
+                    "KIND",
+                    false,
+                    s,
+                    p,
+                )
+                .w(68.0),
+            )
+            .child(
+                table_ui::col_header_cell(
+                    key_prefix,
+                    "page-editorial-links",
+                    "Editorial Body Links",
+                    sheet.clone(),
+                    1,
+                    "ANCHOR",
+                    false,
+                    s,
+                    p,
+                )
+                .grow(0.95)
+                .shrink()
+                .min_w(0.0),
+            )
+            .child(
+                table_ui::col_header_cell(
+                    key_prefix,
+                    "page-editorial-links",
+                    "Editorial Body Links",
+                    sheet.clone(),
+                    0,
+                    "TARGET URL",
+                    false,
+                    s,
+                    p,
+                )
+                .grow(1.3)
+                .shrink()
+                .min_w(0.0),
+            );
+        if show_section {
+            col_hdr = col_hdr.child(
+                table_ui::col_header_cell(
+                    key_prefix,
+                    "page-editorial-links",
+                    "Editorial Body Links",
+                    sheet.clone(),
+                    2,
+                    "SECTION",
+                    false,
+                    s,
+                    p,
+                )
+                .w(118.0),
+            );
+        }
+        if show_host {
+            col_hdr = col_hdr.child(
+                table_ui::col_header_cell(
+                    key_prefix,
+                    "page-editorial-links",
+                    "Editorial Body Links",
+                    sheet,
+                    4,
+                    "HOST",
+                    false,
+                    s,
+                    p,
+                )
+                .w(110.0),
+            );
+        }
+        card = card.child(col_hdr);
+    }
+
+    card.child(list)
 }
 
 fn lint_colors(sev: ContentLintSeverity, p: InkwakePalette) -> (Color, Color, &'static str) {
@@ -1027,10 +1224,44 @@ fn content_lint_row(idx: usize, lint: &ContentLint, dark: bool, p: InkwakePalett
     r
 }
 
-fn content_lints_card(s: &State, ca: &ContentAnalysis, p: InkwakePalette) -> El {
+fn content_lints_card(
+    s: &State,
+    page_id: i64,
+    ca: &ContentAnalysis,
+    pane: PaneSlot,
+    p: InkwakePalette,
+    vp: ViewportLayout,
+) -> El {
+    let sheet = sheet_page_content_lints(Some(ca));
+    let spec = s.table_view_spec("page-content-lints");
+    let filtered = apply_table_view(&sheet, spec);
+    let key_prefix = pane_key_prefix(
+        "exp-page-content-lints",
+        "exp-page-content-lints-sec",
+        pane,
+    );
+
     let mut list = col().w_full().gap(6.0);
-    for (idx, lint) in ca.lints.iter().enumerate() {
-        list = list.child(content_lint_row(idx, lint, s.dark, p));
+    if filtered.matching_row_indices.is_empty() {
+        list = list.child(
+            el().w_full()
+                .px(10.0)
+                .py(8.0)
+                .radius(7.0)
+                .fill(rgba(p.sunk))
+                .child(
+                    text("No content lints match the active column filters.")
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.muted)),
+                ),
+        );
+    } else {
+        for &orig_idx in &filtered.matching_row_indices {
+            let Some(lint) = ca.lints.get(orig_idx) else {
+                continue;
+            };
+            list = list.child(content_lint_row(orig_idx, lint, s.dark, p));
+        }
     }
 
     let warn_or_crit = ca
@@ -1039,32 +1270,73 @@ fn content_lints_card(s: &State, ca: &ContentAnalysis, p: InkwakePalette) -> El 
         .filter(|l| l.severity != ContentLintSeverity::Info)
         .count();
 
-    card_col("content-lints-card", s.dark, p)
+    let count_txt = text(format!(
+        "{} finding{}",
+        ca.lints.len(),
+        if ca.lints.len() == 1 { "" } else { "s" }
+    ))
+    .font(TY_MONO_SM)
+    .color(if warn_or_crit > 0 {
+        rgba(p.warn)
+    } else {
+        with_alpha(p.muted, 0.78)
+    });
+
+    let controls_bar = table_ui::table_controls_bar(
+        key_prefix,
+        "page-content-lints",
+        "Content Structure Lints",
+        sheet.clone(),
+        ChartExportKind::PageContentLints { page_id },
+        Vec::new(),
+        s,
+        p,
+    );
+
+    let header = if vp.width < 640.0 {
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(8.0)
+                    .child(calm_heading("Content Hygiene Lints", p))
+                    .child(count_txt),
+            )
+            .child(row().w_full().center_y().child(spacer()).child(controls_bar))
+    } else {
+        row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(8.0)
+            .child(calm_heading("Content Hygiene Lints", p))
+            .child(row().gap(8.0).center_y().child(count_txt).child(controls_bar))
+    };
+
+    let mut card = card_col("content-lints-card", s.dark, p)
         .w_full()
         .padding(14.0)
         .gap(9.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .gap(8.0)
-                .child(calm_heading("Content Hygiene Lints", p))
-                .child(
-                    text(format!(
-                        "{} finding{}",
-                        ca.lints.len(),
-                        if ca.lints.len() == 1 { "" } else { "s" }
-                    ))
-                    .font(TY_MONO_SM)
-                    .color(if warn_or_crit > 0 {
-                        rgba(p.warn)
-                    } else {
-                        with_alpha(p.muted, 0.78)
-                    }),
-                ),
-        )
-        .child(list)
+        .child(header);
+
+    if let Some(strip) = table_ui::active_filters_strip(
+        key_prefix,
+        "page-content-lints",
+        "Content Structure Lints",
+        sheet,
+        filtered.total_rows,
+        filtered.matching_rows,
+        s,
+        p,
+    ) {
+        card = card.child(strip);
+    }
+
+    card.child(list)
 }
 
 fn placement_tag(label: &'static str, p: InkwakePalette) -> El {
@@ -1131,7 +1403,9 @@ fn term_pill(idx: usize, term: &TermSignal, dark: bool, p: InkwakePalette) -> El
 
 fn content_terms_card(
     s: &State,
+    page_id: i64,
     ca: &ContentAnalysis,
+    pane: PaneSlot,
     p: InkwakePalette,
     vp: ViewportLayout,
 ) -> El {
@@ -1143,6 +1417,12 @@ fn content_terms_card(
         1
     };
 
+    let sheet = sheet_page_top_terms(Some(ca));
+    let spec = s.table_view_spec("page-top-terms");
+    let filtered = apply_table_view(&sheet, spec);
+    let key_prefix = pane_key_prefix("exp-page-top-terms", "exp-page-top-terms-sec", pane);
+    let display_limit = if spec.has_user_controls() { 24 } else { 8 };
+
     let mut body = col().w_full().gap(6.0);
     if ca.terms.top_terms.is_empty() {
         body = body.child(
@@ -1150,9 +1430,26 @@ fn content_terms_card(
                 .font(TY_MONO_SM)
                 .color(with_alpha(p.muted, 0.72)),
         );
+    } else if filtered.matching_row_indices.is_empty() {
+        body = body.child(
+            el().w_full()
+                .px(10.0)
+                .py(8.0)
+                .radius(7.0)
+                .fill(rgba(p.sunk))
+                .child(
+                    text("No top terms match the active column filters.")
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.muted)),
+                ),
+        );
     } else {
-        let indexed: Vec<(usize, &TermSignal)> =
-            ca.terms.top_terms.iter().take(8).enumerate().collect();
+        let indexed: Vec<(usize, &TermSignal)> = filtered
+            .matching_row_indices
+            .iter()
+            .take(display_limit)
+            .filter_map(|&orig_idx| ca.terms.top_terms.get(orig_idx).map(|t| (orig_idx, t)))
+            .collect();
         for (ridx, chunk) in indexed.chunks(per_row).enumerate() {
             let mut r = row()
                 .key(format!("content-term-row-{ridx}"))
@@ -1179,31 +1476,71 @@ fn content_terms_card(
     } else {
         with_alpha(p.muted, 0.72)
     };
+    let align_txt = text(format!(
+        "Title/H1 {}% · In H2 {}% · In Lead {}%",
+        ca.terms.title_h1_overlap_pct,
+        ca.terms.title_in_h2_pct,
+        ca.terms.title_in_lead_pct
+    ))
+    .font(TY_MONO_SM)
+    .color(align_fg)
+    .truncate();
 
-    card_col("content-terms-card", s.dark, p)
+    let controls_bar = table_ui::table_controls_bar(
+        key_prefix,
+        "page-top-terms",
+        "Top Content Terms",
+        sheet.clone(),
+        ChartExportKind::PageTopTerms { page_id },
+        Vec::new(),
+        s,
+        p,
+    );
+
+    let header = if vp.width < 920.0 {
+        col()
+            .w_full()
+            .gap(5.0)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(8.0)
+                    .child(calm_heading("Top Terms & Title/H1 Alignment", p))
+                    .child(controls_bar),
+            )
+            .child(align_txt)
+    } else {
+        row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(8.0)
+            .child(calm_heading("Top Terms & Title/H1 Alignment", p))
+            .child(row().gap(10.0).center_y().child(align_txt).child(controls_bar))
+    };
+
+    let mut card = card_col("content-terms-card", s.dark, p)
         .w_full()
         .padding(14.0)
         .gap(9.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .gap(8.0)
-                .child(calm_heading("Top Terms & Title/H1 Alignment", p))
-                .child(
-                    text(format!(
-                        "Title/H1 {}% · In H2 {}% · In Lead {}%",
-                        ca.terms.title_h1_overlap_pct,
-                        ca.terms.title_in_h2_pct,
-                        ca.terms.title_in_lead_pct
-                    ))
-                    .font(TY_MONO_SM)
-                    .color(align_fg)
-                    .truncate(),
-                ),
-        )
-        .child(body)
+        .child(header);
+
+    if let Some(strip) = table_ui::active_filters_strip(
+        key_prefix,
+        "page-top-terms",
+        "Top Content Terms",
+        sheet,
+        filtered.total_rows,
+        filtered.matching_rows,
+        s,
+        p,
+    ) {
+        card = card.child(strip);
+    }
+
+    card.child(body)
 }
 
 fn chunk_fitness_badge(fitness: ChunkFitness, p: InkwakePalette) -> El {
@@ -1593,6 +1930,15 @@ fn content_outline_tree(
     p: InkwakePalette,
     vp: ViewportLayout,
 ) -> El {
+    let sheet = sheet_page_content_sections(Some(ca));
+    let spec = s.table_view_spec("page-content-sections");
+    let filtered = apply_table_view(&sheet, spec);
+    let outline_key_prefix = pane_key_prefix(
+        "exp-page-content-outline",
+        "exp-page-content-outline-sec",
+        pane,
+    );
+
     let max_words = ca
         .sections
         .iter()
@@ -1602,22 +1948,29 @@ fn content_outline_tree(
         .max(1);
     let indent_step = if vp.is_compact() { 10.0 } else { 18.0 };
     let linked_sec_count = ca.sections.iter().filter(|sec| !sec.links.is_empty()).count();
-    let all_orders: Vec<usize> = ca.sections.iter().map(|sec| sec.order).collect();
+
+    let mut list = col().w_full().gap(7.0);
+    let visible_sections: Vec<&ContentSection> = filtered
+        .matching_row_indices
+        .iter()
+        .filter_map(|&orig_idx| ca.sections.get(orig_idx))
+        .filter(|sec| !s.content_links_only || !sec.links.is_empty())
+        .collect();
+
+    let visible_len = visible_sections.len();
+    let all_orders: Vec<usize> = visible_sections.iter().map(|sec| sec.order).collect();
     let all_expanded = !all_orders.is_empty()
         && all_orders
             .iter()
             .all(|o| s.expanded_content_sections.contains(o));
 
-    let mut list = col().w_full().gap(7.0);
-    let visible_sections: Vec<&ContentSection> = ca
-        .sections
-        .iter()
-        .filter(|sec| !s.content_links_only || !sec.links.is_empty())
-        .collect();
-
     if visible_sections.is_empty() {
         list = list.child(
-            text(if s.content_links_only {
+            text(if ca.sections.is_empty() {
+                "No heading sections were extracted from the main content container."
+            } else if spec.has_user_controls() {
+                "No sections match the active column filters."
+            } else if s.content_links_only {
                 "No sections contain links matching the Links Only filter."
             } else {
                 "No heading sections were extracted from the main content container."
@@ -2057,7 +2410,7 @@ fn content_outline_tree(
             .color(rgba(p.ink2)),
         );
 
-    card_col("content-outline-tree", s.dark, p)
+    let mut card = card_col("content-outline-tree", s.dark, p)
         .w_full()
         .padding(14.0)
         .gap(10.0)
@@ -2078,8 +2431,22 @@ fn content_outline_tree(
                         .child(filter_btn)
                         .child(expand_btn),
                 ),
-        )
-        .child(list)
+        );
+
+    if let Some(strip) = table_ui::active_filters_strip(
+        outline_key_prefix,
+        "page-content-sections",
+        "Page Content Sections",
+        sheet,
+        ca.sections.len(),
+        visible_len,
+        s,
+        p,
+    ) {
+        card = card.child(strip);
+    }
+
+    card.child(list)
 }
 
 fn chrome_headings_footnote(s: &State, ca: &ContentAnalysis, p: InkwakePalette) -> El {

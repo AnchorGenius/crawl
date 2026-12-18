@@ -1,18 +1,32 @@
 use crawl_app_api::{
-    ChartExportKind, InkwakePalette, JsonLdBlock, PageInspectorData, PaneSlot,
-    RichResultEligibility, SchemaEntity, SchemaEntityStatus, SchemaFinding, SchemaParityCheck,
-    SchemaPropStatus, SchemaProperty, SchemaSeverity, SchemaSyntax, SchemaValueKind,
-    StructuredDataAnalysis, short_host_label,
+    ChartExportKind, ColumnFilter, ColumnFilterOp, InkwakePalette, JsonLdBlock, PageInspectorData,
+    PaneSlot, RichResultEligibility, SchemaEntity, SchemaEntityStatus, SchemaFinding,
+    SchemaParityCheck, SchemaPropStatus, SchemaProperty, SchemaSeverity, SchemaSyntax,
+    SchemaValueKind, StructuredDataAnalysis, apply_table_view, sheet_page_discovery,
+    sheet_page_rich_results, sheet_page_schema_entities, sheet_page_schema_findings,
+    short_host_label,
 };
 use rune::{Color, Cursor, El, col, el, row, spacer, text};
 
 use crate::export_ui;
 use crate::mascot::{self, GeniusSlotId, GeniusState};
+use crate::table_ui;
 use crate::theme::{
     TY_BODY, TY_EYEBROW, TY_HERO, TY_LABEL, TY_MONO, TY_MONO_SM, ViewportLayout, action_button,
     calm_heading, card_col, pane_scroll_key, rgba, vscroll_keyed, with_alpha,
 };
 use crate::{SchemaEntityFilter, State};
+
+const fn pane_key_prefix(
+    primary: &'static str,
+    secondary: &'static str,
+    pane: PaneSlot,
+) -> &'static str {
+    match pane {
+        PaneSlot::Primary => primary,
+        PaneSlot::Secondary => secondary,
+    }
+}
 
 /// Full-width visual deterministic Schema & Rich Results tab (`PageSection::Schema`).
 ///
@@ -47,7 +61,7 @@ pub fn detail_schema_view(
                 .w_full()
                 .gap(vp.gap())
                 .child(
-                    rich_results_card(s, sd, p)
+                    rich_results_card(s, detail.row.id, sd, pane, p, vp)
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0),
@@ -61,15 +75,15 @@ pub fn detail_schema_view(
         );
     } else {
         stack = stack
-            .child(rich_results_card(s, sd, p))
+            .child(rich_results_card(s, detail.row.id, sd, pane, p, vp))
             .child(social_and_parity_card(s, sd, p, vp));
     }
 
     // Row 3: Validation & Parity Findings
-    stack = stack.child(findings_card(s, sd, p));
+    stack = stack.child(findings_card(s, detail.row.id, sd, pane, p, vp));
 
     // Row 4: Entity Graph & Property Inspector
-    stack = stack.child(entity_graph_card(s, detail.row.id, sd, p, vp));
+    stack = stack.child(entity_graph_card(s, detail.row.id, sd, pane, p, vp));
 
     // Row 5: Bottom 2-Column Technical Strip (Raw JSON-LD Blocks + Discovery & International)
     if !vp.is_compact() {
@@ -85,7 +99,7 @@ pub fn detail_schema_view(
                         .min_w(0.0),
                 )
                 .child(
-                    discovery_card(s, sd, p, vp)
+                    discovery_card(s, detail.row.id, sd, pane, p, vp)
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0),
@@ -94,7 +108,7 @@ pub fn detail_schema_view(
     } else {
         stack = stack
             .child(json_ld_blocks_card(s, sd, p))
-            .child(discovery_card(s, sd, p, vp));
+            .child(discovery_card(s, detail.row.id, sd, pane, p, vp));
     }
 
     if vp.is_stacked() {
@@ -588,9 +602,26 @@ fn schema_metrics_strip(
 }
 
 /// Row 2 Left Card: Rich Result Eligibility.
-fn rich_results_card(s: &State, sd: &StructuredDataAnalysis, p: InkwakePalette) -> El {
+fn rich_results_card(
+    s: &State,
+    page_id: i64,
+    sd: &StructuredDataAnalysis,
+    pane: PaneSlot,
+    p: InkwakePalette,
+    vp: ViewportLayout,
+) -> El {
     let total = sd.rich_results.len();
     let eligible = sd.eligible_rich_count();
+
+    let sheet = sheet_page_rich_results(Some(sd));
+    let spec = s.table_view_spec("page-rich-results");
+    let filtered = apply_table_view(&sheet, spec);
+    let key_prefix = pane_key_prefix(
+        "exp-page-rich-results",
+        "exp-page-rich-results-sec",
+        pane,
+    );
+
     let mut body = col().w_full().gap(7.0);
 
     if sd.rich_results.is_empty() {
@@ -661,9 +692,24 @@ fn rich_results_card(s: &State, sd: &StructuredDataAnalysis, p: InkwakePalette) 
                     ),
             );
         }
+    } else if filtered.matching_row_indices.is_empty() {
+        body = body.child(
+            el().w_full()
+                .padding(11.0)
+                .radius(8.0)
+                .fill(rgba(p.sunk))
+                .child(
+                    text("No rich result features match the active column filters.")
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.muted)),
+                ),
+        );
     } else {
-        for (idx, rr) in sd.rich_results.iter().enumerate() {
-            body = body.child(rich_result_item_card(s, sd, idx, rr, p));
+        for &orig_idx in &filtered.matching_row_indices {
+            let Some(rr) = sd.rich_results.get(orig_idx) else {
+                continue;
+            };
+            body = body.child(rich_result_item_card(s, sd, orig_idx, rr, p));
         }
     }
 
@@ -674,29 +720,74 @@ fn rich_results_card(s: &State, sd: &StructuredDataAnalysis, p: InkwakePalette) 
     } else {
         rgba(p.warn)
     };
+    let summary_txt = text(if total == 0 {
+        "0 features".to_owned()
+    } else {
+        format!("{eligible}/{total} eligible")
+    })
+    .font(TY_MONO_SM)
+    .color(summary_color);
 
-    card_col("schema-rich-results-card", s.dark, p)
+    let controls_bar = table_ui::table_controls_bar(
+        key_prefix,
+        "page-rich-results",
+        "Rich Result Eligibility",
+        sheet.clone(),
+        ChartExportKind::PageRichResults { page_id },
+        Vec::new(),
+        s,
+        p,
+    );
+
+    let card_w = if vp.is_compact() {
+        vp.width
+    } else {
+        vp.width * 0.45
+    };
+    let header = if card_w < 540.0 {
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(8.0)
+                    .child(calm_heading("Rich Result Eligibility", p))
+                    .child(summary_txt),
+            )
+            .child(row().w_full().center_y().child(spacer()).child(controls_bar))
+    } else {
+        row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(8.0)
+            .child(calm_heading("Rich Result Eligibility", p))
+            .child(row().gap(8.0).center_y().child(summary_txt).child(controls_bar))
+    };
+
+    let mut card = card_col("schema-rich-results-card", s.dark, p)
         .w_full()
         .padding(14.0)
         .gap(10.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .gap(8.0)
-                .child(calm_heading("Rich Result Eligibility", p))
-                .child(
-                    text(if total == 0 {
-                        "0 features".to_owned()
-                    } else {
-                        format!("{eligible}/{total} eligible")
-                    })
-                    .font(TY_MONO_SM)
-                    .color(summary_color),
-                ),
-        )
-        .child(body)
+        .child(header);
+
+    if let Some(strip) = table_ui::active_filters_strip(
+        key_prefix,
+        "page-rich-results",
+        "Rich Result Eligibility",
+        sheet,
+        filtered.total_rows,
+        filtered.matching_rows,
+        s,
+        p,
+    ) {
+        card = card.child(strip);
+    }
+
+    card.child(body)
 }
 
 fn rich_result_item_card(
@@ -1232,7 +1323,14 @@ fn parity_check_row(
 }
 
 /// Row 3: Validation & Parity Findings Card.
-fn findings_card(s: &State, sd: &StructuredDataAnalysis, p: InkwakePalette) -> El {
+fn findings_card(
+    s: &State,
+    page_id: i64,
+    sd: &StructuredDataAnalysis,
+    pane: PaneSlot,
+    p: InkwakePalette,
+    vp: ViewportLayout,
+) -> El {
     let err_n = sd.error_count();
     let warn_n = sd.warning_count();
     let info_n = sd
@@ -1240,6 +1338,15 @@ fn findings_card(s: &State, sd: &StructuredDataAnalysis, p: InkwakePalette) -> E
         .iter()
         .filter(|f| f.severity == SchemaSeverity::Info)
         .count();
+
+    let sheet = sheet_page_schema_findings(Some(sd));
+    let spec = s.table_view_spec("page-schema-findings");
+    let filtered = apply_table_view(&sheet, spec);
+    let key_prefix = pane_key_prefix(
+        "exp-page-schema-findings",
+        "exp-page-schema-findings-sec",
+        pane,
+    );
 
     let count_color = if err_n > 0 {
         rgba(p.coral)
@@ -1282,35 +1389,102 @@ fn findings_card(s: &State, sd: &StructuredDataAnalysis, p: InkwakePalette) -> E
         );
         list = list.child(clean_strip);
     } else {
-        let mut sorted: Vec<&SchemaFinding> = sd.findings.iter().collect();
-        sorted.sort_by_key(|f| match f.severity {
-            SchemaSeverity::Error => 0u8,
-            SchemaSeverity::Warning => 1u8,
-            SchemaSeverity::Info => 2u8,
-        });
-        for (idx, f) in sorted.iter().enumerate() {
-            list = list.child(finding_row(idx, f, s.dark, p));
+        let mut display_indices = filtered.matching_row_indices.clone();
+        if spec.sort.is_none() {
+            display_indices.sort_by_key(|&orig_idx| {
+                let rank = sd
+                    .findings
+                    .get(orig_idx)
+                    .map(|f| match f.severity {
+                        SchemaSeverity::Error => 0u8,
+                        SchemaSeverity::Warning => 1u8,
+                        SchemaSeverity::Info => 2u8,
+                    })
+                    .unwrap_or(3);
+                (rank, orig_idx)
+            });
+        }
+
+        if display_indices.is_empty() {
+            list = list.child(
+                el().w_full()
+                    .padding(11.0)
+                    .radius(8.0)
+                    .fill(rgba(p.sunk))
+                    .child(
+                        text("No validation findings match the active column filters.")
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.muted)),
+                    ),
+            );
+        } else {
+            for orig_idx in display_indices {
+                let Some(f) = sd.findings.get(orig_idx) else {
+                    continue;
+                };
+                list = list.child(finding_row(orig_idx, f, s.dark, p));
+            }
         }
     }
 
-    card_col("schema-findings-card", s.dark, p)
+    let count_txt = text(format!("{err_n} err · {warn_n} warn · {info_n} info"))
+        .font(TY_MONO_SM)
+        .color(count_color);
+    let controls_bar = table_ui::table_controls_bar(
+        key_prefix,
+        "page-schema-findings",
+        "Schema & Parity Findings",
+        sheet.clone(),
+        ChartExportKind::PageSchemaFindings { page_id },
+        Vec::new(),
+        s,
+        p,
+    );
+
+    let header = if vp.width < 700.0 {
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(8.0)
+                    .child(calm_heading("Validation & Parity Findings", p))
+                    .child(count_txt),
+            )
+            .child(row().w_full().center_y().child(spacer()).child(controls_bar))
+    } else {
+        row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(8.0)
+            .child(calm_heading("Validation & Parity Findings", p))
+            .child(row().gap(8.0).center_y().child(count_txt).child(controls_bar))
+    };
+
+    let mut card = card_col("schema-findings-card", s.dark, p)
         .w_full()
         .padding(14.0)
         .gap(9.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .gap(8.0)
-                .child(calm_heading("Validation & Parity Findings", p))
-                .child(
-                    text(format!("{err_n} err · {warn_n} warn · {info_n} info"))
-                        .font(TY_MONO_SM)
-                        .color(count_color),
-                ),
-        )
-        .child(list)
+        .child(header);
+
+    if let Some(strip) = table_ui::active_filters_strip(
+        key_prefix,
+        "page-schema-findings",
+        "Schema & Parity Findings",
+        sheet,
+        filtered.total_rows,
+        filtered.matching_rows,
+        s,
+        p,
+    ) {
+        card = card.child(strip);
+    }
+
+    card.child(list)
 }
 
 fn finding_row(idx: usize, f: &SchemaFinding, dark: bool, p: InkwakePalette) -> El {
@@ -1425,6 +1599,7 @@ fn entity_graph_card(
     s: &State,
     page_id: i64,
     sd: &StructuredDataAnalysis,
+    pane: PaneSlot,
     p: InkwakePalette,
     vp: ViewportLayout,
 ) -> El {
@@ -1446,12 +1621,68 @@ fn entity_graph_card(
         .filter(|e| e.syntax == SchemaSyntax::Rdfa)
         .count();
 
-    let visible: Vec<(usize, &SchemaEntity)> = sd
-        .entities
+    let sheet = sheet_page_schema_entities(Some(sd));
+    let base_spec = s.table_view_spec("page-schema-entities");
+    let table_filtered = apply_table_view(&sheet, base_spec);
+    let key_prefix = pane_key_prefix("exp-page-schema", "exp-page-schema-sec", pane);
+
+    let visible: Vec<(usize, &SchemaEntity)> = table_filtered
+        .matching_row_indices
         .iter()
-        .enumerate()
-        .filter(|(_, e)| entity_matches_filter(e, s.schema_filter))
+        .filter_map(|&orig_idx| {
+            let ent = sd.entities.get(orig_idx)?;
+            entity_matches_filter(ent, s.schema_filter).then_some((orig_idx, ent))
+        })
         .collect();
+
+    let mut merged_spec = base_spec.clone();
+    match s.schema_filter {
+        SchemaEntityFilter::All => {}
+        SchemaEntityFilter::JsonLd => {
+            merged_spec.column_filters.push(ColumnFilter {
+                column_index: 0,
+                column_name: "Syntax".to_owned(),
+                op: ColumnFilterOp::OneOf(vec!["JSON-LD".to_owned()]),
+            });
+            merged_spec = merged_spec.with_context_filters(vec![(
+                "Schema Filter".to_owned(),
+                "JSON-LD".to_owned(),
+            )]);
+        }
+        SchemaEntityFilter::Microdata => {
+            merged_spec.column_filters.push(ColumnFilter {
+                column_index: 0,
+                column_name: "Syntax".to_owned(),
+                op: ColumnFilterOp::OneOf(vec!["Microdata".to_owned()]),
+            });
+            merged_spec = merged_spec.with_context_filters(vec![(
+                "Schema Filter".to_owned(),
+                "Microdata".to_owned(),
+            )]);
+        }
+        SchemaEntityFilter::Rdfa => {
+            merged_spec.column_filters.push(ColumnFilter {
+                column_index: 0,
+                column_name: "Syntax".to_owned(),
+                op: ColumnFilterOp::OneOf(vec!["RDFa".to_owned()]),
+            });
+            merged_spec = merged_spec.with_context_filters(vec![(
+                "Schema Filter".to_owned(),
+                "RDFa".to_owned(),
+            )]);
+        }
+        SchemaEntityFilter::IssuesOnly => {
+            merged_spec.column_filters.push(ColumnFilter {
+                column_index: 4,
+                column_name: "Status".to_owned(),
+                op: ColumnFilterOp::OneOf(vec!["Invalid".to_owned(), "Warnings".to_owned()]),
+            });
+            merged_spec = merged_spec.with_context_filters(vec![(
+                "Schema Filter".to_owned(),
+                "Issues Only".to_owned(),
+            )]);
+        }
+    }
 
     let all_expanded = !visible.is_empty()
         && visible
@@ -1614,13 +1845,26 @@ fn entity_graph_card(
             )
     };
 
-    let export_bar = export_ui::chart_export_bar(
-        "exp-page-schema",
-        ChartExportKind::PageSchemaEntities { page_id },
-        p,
-    );
+    let table_controls = row()
+        .key(format!("{key_prefix}-table-controls"))
+        .gap(5.0)
+        .center_y()
+        .child(table_ui::table_filter_trigger_btn(
+            key_prefix,
+            "page-schema-entities",
+            "Page Schema Entities".to_owned(),
+            sheet.clone(),
+            base_spec,
+            p,
+        ))
+        .child(export_ui::chart_export_bar_filtered(
+            key_prefix,
+            ChartExportKind::PageSchemaEntities { page_id },
+            merged_spec,
+            p,
+        ));
 
-    let header = if vp.width >= 1120.0 {
+    let header = if vp.width >= 1340.0 {
         row()
             .w_full()
             .center_y()
@@ -1630,7 +1874,13 @@ fn entity_graph_card(
                 format!("Entity Graph & Property Inspector ({total_n})"),
                 p,
             ))
-            .child(row().gap(6.0).center_y().child(controls).child(export_bar))
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(controls)
+                    .child(table_controls),
+            )
     } else {
         col()
             .w_full()
@@ -1645,11 +1895,12 @@ fn entity_graph_card(
                         format!("Entity Graph & Property Inspector ({total_n})"),
                         p,
                     ))
-                    .child(export_bar),
+                    .child(table_controls),
             )
             .child(controls)
     };
 
+    let visible_len = visible.len();
     let mut list = col().w_full().gap(6.0);
     if visible.is_empty() {
         let msg = if total_n == 0 {
@@ -1675,12 +1926,26 @@ fn entity_graph_card(
         }
     }
 
-    card_col("schema-entities-card", s.dark, p)
+    let mut card = card_col("schema-entities-card", s.dark, p)
         .w_full()
         .padding(14.0)
         .gap(10.0)
-        .child(header)
-        .child(list)
+        .child(header);
+
+    if let Some(strip) = table_ui::active_filters_strip(
+        key_prefix,
+        "page-schema-entities",
+        "Page Schema Entities",
+        sheet,
+        total_n,
+        visible_len,
+        s,
+        p,
+    ) {
+        card = card.child(strip);
+    }
+
+    card.child(list)
 }
 
 fn entity_card(
@@ -2155,13 +2420,34 @@ fn json_ld_blocks_card(s: &State, sd: &StructuredDataAnalysis, p: InkwakePalette
 /// Row 5 Right Card: Discovery & International Metadata.
 fn discovery_card(
     s: &State,
+    page_id: i64,
     sd: &StructuredDataAnalysis,
+    pane: PaneSlot,
     p: InkwakePalette,
     vp: ViewportLayout,
 ) -> El {
     let disc = &sd.discovery;
     let missing_x_default = !disc.hreflang_links.is_empty() && !disc.has_x_default;
     let divider = with_alpha(p.line_soft, 0.38);
+
+    let sheet = sheet_page_discovery(Some(sd));
+    let spec = s.table_view_spec("page-discovery");
+    let filtered = apply_table_view(&sheet, spec);
+    let key_prefix = pane_key_prefix("exp-page-discovery", "exp-page-discovery-sec", pane);
+
+    let hl_len = disc.hreflang_links.len();
+    let mut matched_hreflangs: Vec<usize> = Vec::new();
+    let mut matched_feeds: Vec<usize> = Vec::new();
+    for &row_idx in &filtered.matching_row_indices {
+        if row_idx < hl_len {
+            matched_hreflangs.push(row_idx);
+        } else {
+            let fidx = row_idx - hl_len;
+            if fidx < disc.feeds.len() {
+                matched_feeds.push(fidx);
+            }
+        }
+    }
 
     let kv_line = |label: &'static str, value: String, dim: bool| {
         row()
@@ -2244,8 +2530,18 @@ fn discovery_card(
     let mut feeds_col = col().w_full().gap(4.0);
     if disc.feeds.is_empty() {
         feeds_col = feeds_col.child(kv_line("FEEDS", "None detected".to_owned(), true));
+    } else if matched_feeds.is_empty() {
+        feeds_col = feeds_col.child(kv_line(
+            "FEEDS",
+            "0 feeds match active filter".to_owned(),
+            true,
+        ));
     } else {
-        for (fidx, feed) in disc.feeds.iter().take(4).enumerate() {
+        let feed_limit = if spec.has_user_controls() { 12 } else { 4 };
+        for (display_idx, &fidx) in matched_feeds.iter().take(feed_limit).enumerate() {
+            let Some(feed) = disc.feeds.get(fidx) else {
+                continue;
+            };
             let title_part = feed
                 .title
                 .as_deref()
@@ -2260,7 +2556,7 @@ fn discovery_card(
                     .gap(8.0)
                     .center_y()
                     .child(
-                        text(if fidx == 0 { "FEEDS" } else { "" })
+                        text(if display_idx == 0 { "FEEDS" } else { "" })
                             .font(TY_EYEBROW)
                             .color(with_alpha(p.muted, 0.80))
                             .w(84.0),
@@ -2323,8 +2619,18 @@ fn discovery_card(
                 .font(TY_MONO_SM)
                 .color(with_alpha(p.muted, 0.74)),
         );
+    } else if matched_hreflangs.is_empty() {
+        hreflang_sec = hreflang_sec.child(
+            text("No hreflang alternates match the active column filters.")
+                .font(TY_MONO_SM)
+                .color(with_alpha(p.muted, 0.74)),
+        );
     } else {
-        for (hidx, hl) in disc.hreflang_links.iter().take(12).enumerate() {
+        let hl_limit = if spec.has_user_controls() { 24 } else { 12 };
+        for &hidx in matched_hreflangs.iter().take(hl_limit) {
+            let Some(hl) = disc.hreflang_links.get(hidx) else {
+                continue;
+            };
             let is_xdef = hl.lang.eq_ignore_ascii_case("x-default");
             let mut row_el = row()
                 .key(format!("disc-hreflang-{hidx}"))
@@ -2388,11 +2694,14 @@ fn discovery_card(
             );
             hreflang_sec = hreflang_sec.child(row_el);
         }
-        if disc.hreflang_links.len() > 12 {
+        if matched_hreflangs.len() > hl_limit {
             hreflang_sec = hreflang_sec.child(
-                text(format!("+{} more hreflang links", disc.hreflang_links.len() - 12))
-                    .font(TY_MONO_SM)
-                    .color(with_alpha(p.muted, 0.72)),
+                text(format!(
+                    "+{} more hreflang links",
+                    matched_hreflangs.len() - hl_limit
+                ))
+                .font(TY_MONO_SM)
+                .color(with_alpha(p.muted, 0.72)),
             );
         }
     }
@@ -2414,40 +2723,86 @@ fn discovery_card(
         .color(with_alpha(p.muted, 0.78))
     };
 
-    card_col("schema-discovery-card", s.dark, p)
+    let controls_bar = table_ui::table_controls_bar(
+        key_prefix,
+        "page-discovery",
+        "Discovery & International Links",
+        sheet.clone(),
+        ChartExportKind::PageDiscovery { page_id },
+        Vec::new(),
+        s,
+        p,
+    );
+
+    let card_w = if vp.is_compact() {
+        vp.width
+    } else {
+        vp.width * 0.47
+    };
+    let header = if card_w < 540.0 {
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(8.0)
+                    .child(calm_heading("Discovery & International", p))
+                    .child(header_pill),
+            )
+            .child(row().w_full().center_y().child(spacer()).child(controls_bar))
+    } else {
+        row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(8.0)
+            .child(calm_heading("Discovery & International", p))
+            .child(row().gap(8.0).center_y().child(header_pill).child(controls_bar))
+    };
+
+    let mut card = card_col("schema-discovery-card", s.dark, p)
         .w_full()
         .padding(14.0)
         .gap(7.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .gap(8.0)
-                .child(calm_heading("Discovery & International", p))
-                .child(header_pill),
-        )
-        .child(kv_line(
-            "HTML[LANG]",
-            disc.lang_attr
-                .clone()
-                .unwrap_or_else(|| "(not set)".to_owned()),
-            disc.lang_attr.is_none(),
-        ))
-        .child(el().w_full().h(1.0).fill(divider))
-        .child(kv_line(
-            "VIEWPORT",
-            disc.viewport_meta
-                .clone()
-                .unwrap_or_else(|| "(not set)".to_owned()),
-            disc.viewport_meta.is_none(),
-        ))
-        .child(el().w_full().h(1.0).fill(divider))
-        .child(robots_row)
-        .child(el().w_full().h(1.0).fill(divider))
-        .child(feeds_col)
-        .child(el().w_full().h(1.0).fill(divider))
-        .child(hreflang_sec)
+        .child(header);
+
+    if let Some(strip) = table_ui::active_filters_strip(
+        key_prefix,
+        "page-discovery",
+        "Discovery & International Links",
+        sheet,
+        filtered.total_rows,
+        filtered.matching_rows,
+        s,
+        p,
+    ) {
+        card = card.child(strip);
+    }
+
+    card.child(kv_line(
+        "HTML[LANG]",
+        disc.lang_attr
+            .clone()
+            .unwrap_or_else(|| "(not set)".to_owned()),
+        disc.lang_attr.is_none(),
+    ))
+    .child(el().w_full().h(1.0).fill(divider))
+    .child(kv_line(
+        "VIEWPORT",
+        disc.viewport_meta
+            .clone()
+            .unwrap_or_else(|| "(not set)".to_owned()),
+        disc.viewport_meta.is_none(),
+    ))
+    .child(el().w_full().h(1.0).fill(divider))
+    .child(robots_row)
+    .child(el().w_full().h(1.0).fill(divider))
+    .child(feeds_col)
+    .child(el().w_full().h(1.0).fill(divider))
+    .child(hreflang_sec)
 }
 
 fn format_byte_size(bytes: usize) -> String {

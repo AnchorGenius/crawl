@@ -1,6 +1,6 @@
 use crawl_app_api::{
-    ChartExportKind, ExportFormat, InkwakePalette, PaneSlot, ReportTarget, WorkspaceRoute,
-    short_host_label, short_url_path,
+    ChartExportKind, ExportFormat, InkwakePalette, PaneSlot, ReportTarget, TableViewSpec,
+    WorkspaceRoute, short_host_label, short_url_path,
 };
 use rune::{Color, Cursor, El, col, el, row, spacer, text};
 
@@ -14,12 +14,37 @@ use crate::theme::{
 
 /// Compact segmented per-chart / per-table export capsule (`CSV | XLSX | TXT`) designed
 /// for card headers without crowding titles.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn chart_export_bar(key_prefix: &'static str, kind: ChartExportKind, p: InkwakePalette) -> El {
+    chart_export_bar_filtered(key_prefix, kind, TableViewSpec::default(), p)
+}
+
+/// Filter-aware segmented per-table export capsule (`CSV | XLSX | TXT`) that passes the active
+/// `TableViewSpec` (sort, column filters, quick search, and view scope) to `export_chart_filtered`,
+/// lighting up subtly when filters are active so it is clear exported rows are filtered and carry
+/// a `"Filters Applied"` provenance sheet.
+pub fn chart_export_bar_filtered(
+    key_prefix: &'static str,
+    kind: ChartExportKind,
+    view: TableViewSpec,
+    p: InkwakePalette,
+) -> El {
+    let is_filtered = view.has_user_controls();
+    let dark = is_dark_palette(p);
     let divider = || el().w(1.0).h(12.0).fill(with_alpha(p.line_soft, 0.45));
 
     let segment = |suffix: &'static str, fmt: ExportFormat| {
         let kind_owned = kind.clone();
-        let aria_label = format!("Export {} as {}", kind.display_label(), fmt.label());
+        let view_owned = view.clone();
+        let aria_label = if is_filtered {
+            format!(
+                "Export filtered {} as {} (with Filters Applied sheet)",
+                kind.display_label(),
+                fmt.label()
+            )
+        } else {
+            format!("Export {} as {}", kind.display_label(), fmt.label())
+        };
         el().key(format!("{key_prefix}-{suffix}"))
             .role("button")
             .label(aria_label)
@@ -31,19 +56,43 @@ pub fn chart_export_bar(key_prefix: &'static str, kind: ChartExportKind, p: Inkw
             .center()
             .hover_fill(rgba(p.sea_soft))
             .on_press(move |s: &mut State| {
-                s.trigger_chart_export(kind_owned.clone(), fmt);
+                s.trigger_filtered_chart_export(kind_owned.clone(), view_owned.clone(), fmt);
             })
-            .child(text(fmt.label()).font(TY_MONO_SM).color(rgba(p.ink2)))
+            .child(
+                text(fmt.label())
+                    .font(TY_MONO_SM)
+                    .color(if is_filtered { rgba(p.sea) } else { rgba(p.ink2) }),
+            )
     };
 
-    row()
+    let mut capsule = row()
         .key(format!("{key_prefix}-export-bar"))
         .h(22.0)
         .center_y()
         .radius(6.0)
         .clip_rounded(6.0)
-        .fill(rgba(p.sunk))
-        .border(1.0, with_alpha(p.line_soft, 0.45))
+        .fill(if is_filtered {
+            with_alpha(p.sea_soft, if dark { 0.45 } else { 0.50 })
+        } else {
+            rgba(p.sunk)
+        })
+        .border(
+            1.0,
+            if is_filtered {
+                with_alpha(p.sea, if dark { 0.80 } else { 0.60 })
+            } else {
+                with_alpha(p.line_soft, 0.45)
+            },
+        );
+    if is_filtered {
+        capsule = capsule.child(
+            el().pl(6.0)
+                .pr(2.0)
+                .center()
+                .child(el().size(5.0, 5.0).radius(2.5).fill(rgba(p.sea))),
+        );
+    }
+    capsule
         .child(segment("csv", ExportFormat::Csv))
         .child(divider())
         .child(segment("xlsx", ExportFormat::Xlsx))

@@ -1,5 +1,6 @@
 //! Reusable chart export (CSV, XLSX, TXT, JSON) and single-file interactive HTML / PDF report framework.
 
+pub mod filter;
 pub mod html_report;
 pub mod pdf_report;
 pub mod tabular;
@@ -10,6 +11,11 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+pub use filter::{
+    ColumnFilter, ColumnFilterOp, EMPTY_CELL_LABEL, FilteredSheetResult, FilteredWriteOutcome,
+    TableSortSpec, TableViewSpec, apply_table_view, build_filters_applied_sheet,
+    distinct_column_values, is_column_numeric, write_filtered_sheet_to_path,
+};
 pub use html_report::{render_report_html, write_report_html};
 pub use pdf_report::{is_pdf_export_available, render_report_pdf};
 pub use tabular::{

@@ -744,6 +744,9 @@ impl CrawlStore {
 
     /// List up to `limit` distinct target URLs in `run_id` that have not been crawled in `pages`
     /// or probed in `link_probes`, prioritizing uncrawled internal links before external links.
+    ///
+    /// Runs in linear O(pages + probes + links) time via in-memory set filtering instead of
+    /// quadratic correlated `NOT EXISTS` subqueries with `RTRIM(...)`.
     pub fn list_unprobed_outlinks(
         &self,
         run_id: i64,
@@ -752,35 +755,76 @@ impl CrawlStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let mut stmt = self.conn.prepare(
-            "SELECT l.target_url
-             FROM links l
-             WHERE l.run_id = ?1
-               AND TRIM(l.target_url) != ''
-               AND (l.target_url LIKE 'http://%' OR l.target_url LIKE 'https://%')
-               AND NOT EXISTS (
-                   SELECT 1 FROM pages p
-                   WHERE p.run_id = ?1
-                     AND (
-                         p.url = l.target_url
-                         OR p.final_url = l.target_url
-                         OR RTRIM(p.url, '/') = RTRIM(l.target_url, '/')
-                         OR RTRIM(p.final_url, '/') = RTRIM(l.target_url, '/')
-                     )
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM link_probes lp
-                   WHERE lp.run_id = ?1
-                     AND (lp.url = l.target_url OR RTRIM(lp.url, '/') = RTRIM(l.target_url, '/'))
-               )
-             GROUP BY l.target_url
-             ORDER BY MAX(l.is_internal) DESC, COUNT(*) DESC, l.target_url ASC
-             LIMIT ?2",
-        )?;
-        let urls = stmt
-            .query_map(params![run_id, limit as i64], |r| r.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(urls)
+
+        let mut known = HashSet::new();
+        {
+            let mut page_stmt = self
+                .conn
+                .prepare("SELECT url, final_url FROM pages WHERE run_id = ?1")?;
+            let page_rows = page_stmt.query_map(params![run_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in page_rows {
+                let (url, final_url) = row?;
+                known.insert(url.trim_end_matches('/').to_owned());
+                known.insert(final_url.trim_end_matches('/').to_owned());
+            }
+        }
+        {
+            let mut probe_stmt = self
+                .conn
+                .prepare("SELECT url FROM link_probes WHERE run_id = ?1")?;
+            let probe_rows = probe_stmt.query_map(params![run_id], |r| r.get::<_, String>(0))?;
+            for row in probe_rows {
+                let url = row?;
+                known.insert(url.trim_end_matches('/').to_owned());
+            }
+        }
+
+        let mut aggregated: HashMap<String, (bool, usize)> = HashMap::new();
+        {
+            let mut link_stmt = self
+                .conn
+                .prepare("SELECT target_url, is_internal FROM links WHERE run_id = ?1")?;
+            let link_rows = link_stmt.query_map(params![run_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+            })?;
+            for row in link_rows {
+                let (target_url, is_internal) = row?;
+                let trimmed = target_url.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let is_http = target_url
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+                    || target_url
+                        .get(..8)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+                if !is_http {
+                    continue;
+                }
+                if known.contains(target_url.trim_end_matches('/')) {
+                    continue;
+                }
+                let entry = aggregated.entry(target_url).or_insert((false, 0));
+                entry.0 |= is_internal;
+                entry.1 += 1;
+            }
+        }
+
+        let mut ranked: Vec<(String, bool, usize)> = aggregated
+            .into_iter()
+            .map(|(url, (is_internal, count))| (url, is_internal, count))
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        ranked.truncate(limit);
+
+        Ok(ranked.into_iter().map(|(url, _, _)| url).collect())
     }
 
     pub fn query_pages(&self, run_id: i64, query: &PageQuery) -> Result<PageSlice, StoreError> {
@@ -3227,5 +3271,126 @@ mod tests {
             .expect("other buckets");
         let bucket_total: usize = other_buckets.iter().map(Vec::len).sum();
         assert_eq!(bucket_total, 3);
+    }
+
+    #[test]
+    fn list_unprobed_outlinks_normalizes_trailing_slashes_and_ranks_deterministically() {
+        let mut store = CrawlStore::open_in_memory().expect("mem");
+        let run_id = store.create_run("https://rank.test/").expect("run");
+
+        let mut p1 = sample_page("https://rank.test/", 200, Some("Home"), vec![]);
+        p1.final_url = "https://rank.test/en".into();
+        p1.links = vec![
+            // Covered by p1.url (trailing slash variant) and p1.final_url (trailing slash variant).
+            ExtractedLink {
+                target_url: "https://rank.test".into(),
+                anchor_text: "Home".into(),
+                rel: String::new(),
+                is_internal: true,
+                in_boilerplate_landmark: false,
+            },
+            ExtractedLink {
+                target_url: "https://rank.test/en/".into(),
+                anchor_text: "EN".into(),
+                rel: String::new(),
+                is_internal: true,
+                in_boilerplate_landmark: false,
+            },
+            // Covered by link_probes (trailing slash variant).
+            ExtractedLink {
+                target_url: "https://ext.test/probed/".into(),
+                anchor_text: "Probed".into(),
+                rel: String::new(),
+                is_internal: false,
+                in_boilerplate_landmark: false,
+            },
+            // Non-HTTP ignored.
+            ExtractedLink {
+                target_url: "mailto:hi@rank.test".into(),
+                anchor_text: "Mail".into(),
+                rel: String::new(),
+                is_internal: false,
+                in_boilerplate_landmark: false,
+            },
+            // Unprobed internal (appears twice -> highest priority).
+            ExtractedLink {
+                target_url: "https://rank.test/hot".into(),
+                anchor_text: "Hot 1".into(),
+                rel: String::new(),
+                is_internal: true,
+                in_boilerplate_landmark: false,
+            },
+            ExtractedLink {
+                target_url: "https://rank.test/hot".into(),
+                anchor_text: "Hot 2".into(),
+                rel: String::new(),
+                is_internal: true,
+                in_boilerplate_landmark: false,
+            },
+            // Unprobed internal (appears once).
+            ExtractedLink {
+                target_url: "https://rank.test/alpha".into(),
+                anchor_text: "Alpha".into(),
+                rel: String::new(),
+                is_internal: true,
+                in_boilerplate_landmark: false,
+            },
+            // Unprobed external (appears 3 times, still ranked after internal).
+            ExtractedLink {
+                target_url: "https://ext.test/popular".into(),
+                anchor_text: "Pop 1".into(),
+                rel: String::new(),
+                is_internal: false,
+                in_boilerplate_landmark: false,
+            },
+            ExtractedLink {
+                target_url: "https://ext.test/popular".into(),
+                anchor_text: "Pop 2".into(),
+                rel: String::new(),
+                is_internal: false,
+                in_boilerplate_landmark: false,
+            },
+            ExtractedLink {
+                target_url: "https://ext.test/popular".into(),
+                anchor_text: "Pop 3".into(),
+                rel: String::new(),
+                is_internal: false,
+                in_boilerplate_landmark: false,
+            },
+            // Unprobed external (appears once).
+            ExtractedLink {
+                target_url: "https://ext.test/rare".into(),
+                anchor_text: "Rare".into(),
+                rel: String::new(),
+                is_internal: false,
+                in_boilerplate_landmark: false,
+            },
+        ];
+        store.record_page(run_id, &p1).expect("record");
+        store
+            .upsert_link_probes(
+                run_id,
+                &[LinkProbeResult {
+                    url: "https://ext.test/probed".into(),
+                    status_code: 200,
+                    initial_status_code: None,
+                    redirect_hops: 0,
+                    final_url: None,
+                    error_message: None,
+                    checked_at_unix_ms: 1_765_000_000_000,
+                }],
+            )
+            .expect("probe");
+
+        let unprobed = store.list_unprobed_outlinks(run_id, 10).expect("unprobed");
+        assert_eq!(
+            unprobed,
+            vec![
+                "https://rank.test/hot".to_owned(),
+                "https://rank.test/alpha".to_owned(),
+                "https://ext.test/popular".to_owned(),
+                "https://ext.test/rare".to_owned(),
+            ]
+        );
     }
 }

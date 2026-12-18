@@ -2,16 +2,18 @@ use std::borrow::Cow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crawl_app_api::{
-    ActivityLevel, ChartExportKind, CloudConnectionState, CrawlHub, CrawlPreset, InkwakePalette,
-    IssueSeverity, OpenBehavior, OpenHint, PageComparisonDelta, PageRow, PaneSlot, Rgba8,
-    RootCause, SortColumn, VerdictTone, WorkspaceRoute, format_relative_unix_ms,
-    format_unix_ms_short, short_host_label, short_url_path,
+    ActivityLevel, ChartExportKind, CloudConnectionState, ColumnFilter, ColumnFilterOp, CrawlHub,
+    CrawlPreset, InkwakePalette, IssueSeverity, OpenBehavior, OpenHint, PageComparisonDelta,
+    PageRow, PaneSlot, Rgba8, RootCause, SortColumn, StatusFilter, TableSortSpec, VerdictTone,
+    WorkspaceRoute, apply_table_view, format_relative_unix_ms, format_unix_ms_short,
+    sheet_root_causes, sheet_url_ledger, short_host_label, short_url_path,
 };
 use rune::tok::{radius, type_};
 use rune::{Color, Cursor, El, GrowthSpec, TextEdit, col, el, row, spacer, text, text_input};
 
 use crate::export_ui;
 use crate::mascot::{self, GeniusSlotId};
+use crate::table_ui;
 use crate::theme::{
     LayoutTier, SCROLLBAR_GUTTER, TY_BRAND, TY_CARD_TITLE, TY_EYEBROW, TY_HERO, TY_LABEL,
     TY_MONO_SM, ViewportLayout, action_button, brand_emblem_tile, calm_heading, card_col,
@@ -199,7 +201,21 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    let (host_lbl, run_meta, status_dot, status_txt) = if let Some(run) = s.active_run() {
+    let (host_lbl, run_meta, status_dot, status_txt) = if s.is_viewing_running_crawl() {
+        let live = &s.live_crawl;
+        let run_id = live.run_id.or(s.active_run_id).unwrap_or(0);
+        let host = short_host_label(&live.start_url);
+        let elapsed = crate::crawl_progress::format_elapsed_mmss(live.elapsed_secs(s.live_clock_secs));
+        (
+            host,
+            format!(
+                "Run #{run_id} · {}/{} pages · {} queued · {elapsed}",
+                live.pages_crawled, live.max_pages, live.queued_urls
+            ),
+            rgba(p.gold),
+            live.phase.short_label().to_owned(),
+        )
+    } else if let Some(run) = s.active_run() {
         let host = short_host_label(&run.start_url);
         let status_label = if s.running {
             "Crawling"
@@ -1684,8 +1700,13 @@ pub fn executive_scoreboard(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
 
 /// Diagnostic Rail: calm supporting container on Healthy sites; urgency spotlight when Critical/Warning exists.
 pub fn verdict_proof_rail(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: PaneSlot) -> El {
+    let causes_sheet = sheet_root_causes(&s.sounding);
+    let causes_spec = s.table_view_spec("site-causes");
+    let causes_filtered = apply_table_view(&causes_sheet, causes_spec);
     let cause_count = s.sounding.root_causes.len();
-    let count_lbl = if cause_count == 1 {
+    let count_lbl = if causes_spec.has_user_controls() {
+        format!("{}/{}", causes_filtered.matching_rows, causes_filtered.total_rows)
+    } else if cause_count == 1 {
         "1 cause".to_owned()
     } else {
         format!("{cause_count} causes")
@@ -1696,6 +1717,15 @@ pub fn verdict_proof_rail(s: &State, p: InkwakePalette, vp: ViewportLayout, pane
         .iter()
         .any(|c| c.severity != IssueSeverity::Info);
 
+    let hub_chip_lbl = if vp.tier == LayoutTier::Desktop {
+        if causes_spec.has_user_controls() {
+            "All ->"
+        } else {
+            "Issues ->"
+        }
+    } else {
+        "Issues Hub ->"
+    };
     let issues_hub_chip = el()
         .key("card-open-hub-issues")
         .role("button")
@@ -1713,7 +1743,7 @@ pub fn verdict_proof_rail(s: &State, p: InkwakePalette, vp: ViewportLayout, pane
         .on_press(move |s: &mut State| {
             s.open_hub_in_pane(pane, CrawlHub::Issues, None, OpenHint::Auto);
         })
-        .child(text("Issues Hub ->").font(TY_MONO_SM).color(rgba(p.sea)));
+        .child(text(hub_chip_lbl).font(TY_MONO_SM).color(rgba(p.sea)));
 
     let header = col()
         .w_full()
@@ -1779,19 +1809,42 @@ pub fn verdict_proof_rail(s: &State, p: InkwakePalette, vp: ViewportLayout, pane
                 .gap(6.0)
                 .center_y()
                 .justify_between()
-                .child(export_ui::chart_export_bar(
+                .child(table_ui::table_controls_bar(
                     "exp-ov-causes",
+                    "site-causes",
+                    "Root Causes & X-Ray",
+                    causes_sheet.clone(),
                     ChartExportKind::RootCauses,
+                    Vec::new(),
+                    s,
                     p,
                 ))
                 .child(issues_hub_chip),
         );
 
+    let active_strip = table_ui::active_filters_strip(
+        "exp-ov-causes",
+        "site-causes",
+        "Root Causes & X-Ray",
+        causes_sheet,
+        causes_filtered.total_rows,
+        causes_filtered.matching_rows,
+        s,
+        p,
+    );
+
     let mut card = card_col("verdict-proof-rail", s.dark, p)
         .padding(vp.card_pad())
         .gap(10.0)
         .child(header)
-        .child(causes_and_xray_body(s, p, vp, pane));
+        .child(causes_and_xray_body(
+            s,
+            &causes_filtered.matching_row_indices,
+            active_strip,
+            p,
+            vp,
+            pane,
+        ));
 
     if vp.is_side_by_side() {
         card = card.w(vp.rail_width()).h_full().min_h(0.0);
@@ -1801,15 +1854,36 @@ pub fn verdict_proof_rail(s: &State, p: InkwakePalette, vp: ViewportLayout, pane
     card
 }
 
-fn causes_and_xray_body(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: PaneSlot) -> El {
+fn causes_and_xray_body(
+    s: &State,
+    matching_indices: &[usize],
+    active_strip: Option<El>,
+    p: InkwakePalette,
+    vp: ViewportLayout,
+    pane: PaneSlot,
+) -> El {
     let causes = &s.sounding.root_causes;
+    let causes_spec = s.table_view_spec("site-causes");
+    let visible_causes: Vec<&RootCause> = matching_indices
+        .iter()
+        .filter_map(|&idx| causes.get(idx))
+        .collect();
     let selected = s
         .selected_cause_id
         .as_deref()
-        .and_then(|id| causes.iter().find(|c| c.id == id))
+        .and_then(|id| visible_causes.iter().copied().find(|c| c.id == id))
+        .or_else(|| visible_causes.first().copied())
+        .or_else(|| {
+            s.selected_cause_id
+                .as_deref()
+                .and_then(|id| causes.iter().find(|c| c.id == id))
+        })
         .or_else(|| causes.first());
 
     let mut stack_col = col().key("cause-stack").w_full().gap(5.0);
+    if let Some(strip) = active_strip {
+        stack_col = stack_col.child(strip);
+    }
 
     if causes.is_empty() {
         stack_col = stack_col.child(
@@ -1825,8 +1899,24 @@ fn causes_and_xray_body(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: 
                         .wrap(),
                 ),
         );
+    } else if visible_causes.is_empty() {
+        stack_col = stack_col.child(
+            el().key("causes-filtered-empty")
+                .w_full()
+                .padding(10.0)
+                .radius(radius::SM)
+                .fill(rgba(p.sunk))
+                .child(
+                    text("No root causes match the active filters.")
+                        .font(type_::LABEL)
+                        .color(rgba(p.muted))
+                        .w_full()
+                        .wrap(),
+                ),
+        );
     } else {
-        for cause in causes.iter().take(3) {
+        let row_limit = if causes_spec.has_user_controls() { 12 } else { 3 };
+        for cause in visible_causes.into_iter().take(row_limit) {
             let is_selected = selected.is_some_and(|sel| sel.id == cause.id);
             let is_gold_lead = cause.rank == 1 && cause.severity != IssueSeverity::Info;
             let cid = cause.id.clone();
@@ -2597,6 +2687,13 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette) -> Option<El> {
         return None;
     }
     let connected = !matches!(s.app.cloud_state(), CloudConnectionState::OfflineOss);
+    let spec = s.table_view_spec("url-ledger");
+    let use_filtered = spec.has_user_controls();
+    let shown_count = if use_filtered {
+        s.ledger_filtered_indices.len()
+    } else {
+        s.slice.rows.len()
+    };
 
     let scope_desc = match (&s.ledger_template_scope, &s.ledger_issue_scope) {
         (Some(tpl), Some(code)) => format!("{tpl} · {code}"),
@@ -2604,11 +2701,114 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette) -> Option<El> {
         (None, Some(code)) => format!("All templates · {code}"),
         (None, None) => "All crawled URLs".to_owned(),
     };
+    let modal_title = format!("Scoped URL Ledger ({scope_desc})");
+
+    // Fold active Ledger toolbar filters (StatusFilter + search_input + SortColumn) into the
+    // exported TableViewSpec so exports match screen order and rows 1:1 on the full DB dataset.
+    let mut export_spec = spec.clone();
+    let mut context_filters: Vec<(String, String)> = Vec::new();
+    match s.filter {
+        StatusFilter::All => {}
+        StatusFilter::Ok2xx => {
+            export_spec.column_filters.push(ColumnFilter {
+                column_index: 0,
+                column_name: "Status".to_owned(),
+                op: ColumnFilterOp::NumericRange {
+                    min: Some(200.0),
+                    max: Some(299.0),
+                },
+            });
+            context_filters.push(("Status Filter".to_owned(), "2xx OK".to_owned()));
+        }
+        StatusFilter::Redirect3xx => {
+            export_spec.column_filters.push(ColumnFilter {
+                column_index: 0,
+                column_name: "Status".to_owned(),
+                op: ColumnFilterOp::NumericRange {
+                    min: Some(300.0),
+                    max: Some(399.0),
+                },
+            });
+            context_filters.push(("Status Filter".to_owned(), "3xx Redirects".to_owned()));
+        }
+        StatusFilter::ClientError4xx => {
+            export_spec.column_filters.push(ColumnFilter {
+                column_index: 0,
+                column_name: "Status".to_owned(),
+                op: ColumnFilterOp::NumericRange {
+                    min: Some(400.0),
+                    max: Some(499.0),
+                },
+            });
+            context_filters.push(("Status Filter".to_owned(), "4xx Client Errors".to_owned()));
+        }
+        StatusFilter::ServerError5xx => {
+            export_spec.column_filters.push(ColumnFilter {
+                column_index: 0,
+                column_name: "Status".to_owned(),
+                op: ColumnFilterOp::NumericRange {
+                    min: Some(500.0),
+                    max: Some(599.0),
+                },
+            });
+            context_filters.push(("Status Filter".to_owned(), "5xx Server Errors".to_owned()));
+        }
+        StatusFilter::WithIssues => {
+            export_spec.column_filters.push(ColumnFilter {
+                column_index: 9,
+                column_name: "Issues".to_owned(),
+                op: ColumnFilterOp::NumericRange {
+                    min: Some(1.0),
+                    max: None,
+                },
+            });
+            context_filters.push(("Status Filter".to_owned(), "With Issues".to_owned()));
+        }
+    }
+    let ledger_search = s.search_input.text.trim();
+    if !ledger_search.is_empty() {
+        if export_spec.search.trim().is_empty() {
+            export_spec.search = ledger_search.to_owned();
+        }
+        context_filters.push(("Ledger Search".to_owned(), ledger_search.to_owned()));
+    }
+    if export_spec.sort.is_none() {
+        let mapped_sort = match s.sort {
+            SortColumn::Id => None,
+            SortColumn::Status => Some((0usize, "Status")),
+            SortColumn::Url => Some((1usize, "URL")),
+            SortColumn::Depth => Some((3usize, "Depth")),
+            SortColumn::ResponseTime => Some((4usize, "TTFB (ms)")),
+            SortColumn::WordCount => Some((5usize, "Words")),
+            SortColumn::Issues => Some((9usize, "Issues")),
+        };
+        if let Some((col_idx, col_name)) = mapped_sort {
+            export_spec.sort = Some(TableSortSpec {
+                column_index: col_idx,
+                column_name: col_name.to_owned(),
+                descending: s.descending,
+            });
+        }
+    }
+    let export_spec = export_spec.with_context_filters(context_filters);
+
+    let ledger_headline = if use_filtered {
+        format!(
+            "SCOPED LEDGER · {shown_count} of {} URLs · {scope_desc}",
+            s.slice.total_matching
+        )
+    } else {
+        format!(
+            "SCOPED LEDGER · {} URLs · {scope_desc}",
+            s.slice.total_matching
+        )
+    };
 
     let dock_header = row()
         .key("ledger-dock-bar")
         .grow(1.0)
         .shrink()
+        .min_w(0.0)
         .h(28.0)
         .gap(8.0)
         .center_y()
@@ -2619,14 +2819,12 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette) -> Option<El> {
                 .center_y()
                 .grow(1.0)
                 .shrink()
+                .min_w(0.0)
                 .child(
-                    text(format!(
-                        "SCOPED LEDGER · {} URLs · {scope_desc}",
-                        s.slice.total_matching
-                    ))
-                    .font(type_::LABEL)
-                    .color(rgba(p.ink))
-                    .truncate(),
+                    text(ledger_headline)
+                        .font(type_::LABEL)
+                        .color(rgba(p.ink))
+                        .truncate(),
                 ),
         )
         .child(
@@ -2649,30 +2847,185 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette) -> Option<El> {
                 ),
         );
 
-    let sort_lbl = |name: &str, col_id: SortColumn| {
-        if s.sort == col_id {
-            format!("{name} {}", if s.descending { "v" } else { "^" })
-        } else {
-            name.to_owned()
-        }
+    // Lazy Filter button: builds capped 2,000-row modal preview sheet ONLY when clicked,
+    // keeping 10k-row virtual scrolling at zero per-frame sheet allocation overhead.
+    let active_filters = spec.active_filter_count();
+    let has_sort = spec.sort.is_some();
+    let filter_active = active_filters > 0 || has_sort;
+    let filter_label = if active_filters > 0 && has_sort {
+        format!("Filter ({active_filters}) · Sort")
+    } else if active_filters > 0 {
+        format!("Filter ({active_filters})")
+    } else if has_sort {
+        "Sorted".to_owned()
+    } else {
+        "Filter".to_owned()
     };
-    let sort_btn = |key: &'static str, lbl: &'static str, col_id: SortColumn, w: Option<f32>, g: Option<f32>| {
-        let mut cell = el()
+    let initial_col = spec
+        .column_filters
+        .first()
+        .map(|f| f.column_index)
+        .or_else(|| spec.sort.as_ref().map(|st| st.column_index))
+        .unwrap_or(0);
+    let modal_title_btn = modal_title.clone();
+    let filter_fg = if filter_active {
+        rgba(p.sea)
+    } else {
+        rgba(p.ink2)
+    };
+    let filter_bg = if filter_active {
+        rgba(p.sea_soft)
+    } else {
+        rgba(p.sunk)
+    };
+    let filter_border = if filter_active {
+        with_alpha(p.sea, if s.dark { 0.85 } else { 0.65 })
+    } else {
+        with_alpha(p.line_soft, 0.45)
+    };
+    let ledger_filter_btn = row()
+        .key("exp-ledger-filter-btn")
+        .role("button")
+        .label(format!("Sort and filter {modal_title}"))
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .h(22.0)
+        .px(7.5)
+        .gap(4.0)
+        .center_y()
+        .radius(6.0)
+        .fill(filter_bg)
+        .border(1.0, filter_border)
+        .hover_fill(rgba(p.sea_soft))
+        .on_press(move |st: &mut State| {
+            let cap = st.slice.rows.len().min(2_000);
+            let sheet = sheet_url_ledger(
+                st.ledger_template_scope.as_deref(),
+                st.ledger_issue_scope.as_deref(),
+                &st.slice.rows[..cap],
+            );
+            st.open_table_filter_modal(
+                "url-ledger".to_owned(),
+                modal_title_btn.clone(),
+                sheet,
+                initial_col,
+            );
+        })
+        .child(table_ui::icon_funnel(11.0, filter_fg))
+        .child(text(filter_label).font(TY_MONO_SM).color(filter_fg));
+
+    let ledger_controls = row()
+        .key("exp-ledger-table-controls")
+        .gap(5.0)
+        .center_y()
+        .child(ledger_filter_btn)
+        .child(export_ui::chart_export_bar_filtered(
+            "exp-ledger",
+            ChartExportKind::UrlLedger {
+                template_scope: s.ledger_template_scope.clone(),
+                issue_scope: s.ledger_issue_scope.clone(),
+            },
+            export_spec,
+            p,
+        ));
+
+    let col_funnel_btn = |col_idx: usize, col_name: &'static str| {
+        let is_filtered = spec.column_filter(col_idx).is_some();
+        let title_owned = modal_title.clone();
+        let funnel_fg = if is_filtered {
+            rgba(p.ink)
+        } else {
+            with_alpha(p.muted, 0.72)
+        };
+        el().key(format!("ledger-filt-c{col_idx}"))
+            .role("button")
+            .label(format!("Filter column {col_name}"))
+            .focusable(true)
+            .press_on_return()
+            .cursor(Cursor::Pointer)
+            .size(16.0, 16.0)
+            .center()
+            .radius(4.0)
+            .fill(if is_filtered {
+                rgba(p.gold_soft)
+            } else {
+                Color::TRANSPARENT
+            })
+            .border(
+                if is_filtered { 1.0 } else { 0.0 },
+                if is_filtered {
+                    rgba(p.gold)
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
+            .hover_fill(rgba(p.sea_soft))
+            .on_press(move |st: &mut State| {
+                let cap = st.slice.rows.len().min(2_000);
+                let sheet = sheet_url_ledger(
+                    st.ledger_template_scope.as_deref(),
+                    st.ledger_issue_scope.as_deref(),
+                    &st.slice.rows[..cap],
+                );
+                st.open_table_filter_modal(
+                    "url-ledger".to_owned(),
+                    title_owned.clone(),
+                    sheet,
+                    col_idx,
+                );
+            })
+            .child(table_ui::icon_funnel(9.5, funnel_fg))
+    };
+
+    let sort_header_cell = |key: &'static str,
+                            lbl: &'static str,
+                            col_id: SortColumn,
+                            sheet_col: usize,
+                            sheet_col_name: &'static str,
+                            w: Option<f32>,
+                            g: Option<f32>| {
+        let (is_sorted, desc) = match &spec.sort {
+            Some(ts) => (ts.column_index == sheet_col, ts.descending),
+            None => (s.sort == col_id, s.descending),
+        };
+        let label_txt = if is_sorted {
+            format!("{lbl} {}", if desc { "v" } else { "^" })
+        } else {
+            lbl.to_owned()
+        };
+        let sort_btn = el()
             .key(key)
             .role("button")
             .label(lbl)
             .focusable(true)
+            .press_on_return()
             .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut State| s.toggle_sort(col_id))
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .on_press(move |st: &mut State| {
+                if st.table_view_spec("url-ledger").sort.is_some() {
+                    st.clear_table_sort("url-ledger");
+                }
+                st.toggle_sort(col_id);
+            })
             .child(
-                text(sort_lbl(lbl, col_id))
+                text(label_txt)
                     .font(type_::LABEL)
-                    .color(if s.sort == col_id {
+                    .color(if is_sorted {
                         rgba(p.ink)
                     } else {
                         rgba(p.muted)
-                    }),
+                    })
+                    .truncate(),
             );
+        let mut cell = row()
+            .gap(2.0)
+            .center_y()
+            .min_w(0.0)
+            .child(sort_btn)
+            .child(col_funnel_btn(sheet_col, sheet_col_name));
         if let Some(width) = w {
             cell = cell.w(width);
         }
@@ -2681,6 +3034,45 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette) -> Option<El> {
         }
         cell
     };
+
+    let title_sorted = spec.sort.as_ref().is_some_and(|ts| ts.column_index == 11);
+    let title_lbl = match &spec.sort {
+        Some(ts) if ts.column_index == 11 => {
+            format!("Title {}", if ts.descending { "v" } else { "^" })
+        }
+        _ => "Title".to_owned(),
+    };
+    let title_header_cell = row()
+        .gap(2.0)
+        .center_y()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .child(
+            el().key("sort-Title")
+                .role("button")
+                .label("Sort by Title")
+                .focusable(true)
+                .press_on_return()
+                .cursor(Cursor::Pointer)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .on_press(|st: &mut State| {
+                    st.toggle_table_sort("url-ledger", 11, "Title", false);
+                })
+                .child(
+                    text(title_lbl)
+                        .font(type_::LABEL)
+                        .color(if title_sorted {
+                            rgba(p.ink)
+                        } else {
+                            rgba(p.muted)
+                        })
+                        .truncate(),
+                ),
+        )
+        .child(col_funnel_btn(11, "Title"));
 
     let mut header = row()
         .key("ledger-table-header")
@@ -2692,15 +3084,55 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette) -> Option<El> {
         .center_y()
         .fill(rgba(p.sunk))
         .radius(5.0)
-        .child(sort_btn("sort-Status", "Status", SortColumn::Status, Some(64.0), None))
-        .child(sort_btn("sort-URL", "URL", SortColumn::Url, None, Some(1.6)))
-        .child(text("Title").font(type_::LABEL).color(rgba(p.muted)).grow(1.0).shrink())
-        .child(sort_btn("sort-Depth", "Depth", SortColumn::Depth, Some(42.0), None))
-        .child(sort_btn("sort-Words", "Words", SortColumn::WordCount, Some(56.0), None));
+        .child(sort_header_cell(
+            "sort-Status",
+            "Status",
+            SortColumn::Status,
+            0,
+            "Status",
+            Some(70.0),
+            None,
+        ))
+        .child(sort_header_cell(
+            "sort-URL",
+            "URL",
+            SortColumn::Url,
+            1,
+            "URL",
+            None,
+            Some(1.6),
+        ))
+        .child(title_header_cell)
+        .child(sort_header_cell(
+            "sort-Depth",
+            "Depth",
+            SortColumn::Depth,
+            3,
+            "Depth",
+            Some(60.0),
+            None,
+        ))
+        .child(sort_header_cell(
+            "sort-Words",
+            "Words",
+            SortColumn::WordCount,
+            5,
+            "Words",
+            Some(66.0),
+            None,
+        ));
     if connected {
         header = header.child(text("Clicks").font(type_::LABEL).color(rgba(p.sea)).w(54.0));
     }
-    header = header.child(sort_btn("sort-Health", "Health", SortColumn::Issues, Some(54.0), None));
+    header = header.child(sort_header_cell(
+        "sort-Health",
+        "Health",
+        SortColumn::Issues,
+        9,
+        "Issues",
+        Some(68.0),
+        None,
+    ));
 
     let rows_area = if s.slice.rows.is_empty() {
         el().key("empty-ledger")
@@ -2712,8 +3144,22 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette) -> Option<El> {
                     .font(type_::LABEL)
                     .color(rgba(p.muted)),
             )
+    } else if use_filtered && s.ledger_filtered_indices.is_empty() {
+        el().key("empty-ledger-filtered")
+            .w_full()
+            .grow(1.0)
+            .center()
+            .child(
+                text("No URLs match the active column filters.")
+                    .font(type_::LABEL)
+                    .color(rgba(p.muted)),
+            )
     } else {
-        let count = s.slice.rows.len();
+        let count = shown_count;
+        let version = s
+            .rows_version
+            .wrapping_mul(31)
+            .wrapping_add(s.table_view_version);
         let rows_list = col()
             .key("url-rows")
             .w_full()
@@ -2722,14 +3168,32 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette) -> Option<El> {
             .virtual_rows(
                 count,
                 34.0,
-                |s: &State, i| Cow::Owned(format!("url-row-{}", s.slice.rows[i].id)),
                 move |s: &State, i| {
-                    let item = &s.slice.rows[i];
+                    let row_idx = if use_filtered {
+                        s.ledger_filtered_indices.get(i).copied().unwrap_or(0)
+                    } else {
+                        i
+                    };
+                    let id = s
+                        .slice
+                        .rows
+                        .get(row_idx)
+                        .map(|r| r.id)
+                        .unwrap_or(i as i64);
+                    Cow::Owned(format!("url-row-{id}"))
+                },
+                move |s: &State, i| {
+                    let row_idx = if use_filtered {
+                        s.ledger_filtered_indices.get(i).copied().unwrap_or(0)
+                    } else {
+                        i
+                    };
+                    let item = &s.slice.rows[row_idx.min(s.slice.rows.len() - 1)];
                     let selected = s.selected_page_id == Some(item.id);
                     ledger_row(item, selected, connected, p)
                 },
             )
-            .virtual_rows_version(s.rows_version);
+            .virtual_rows_version(version);
 
         vscroll(
             col()
@@ -2743,51 +3207,64 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette) -> Option<El> {
         )
     };
 
-    Some(
-        col()
-            .key("scoped-ledger-panel")
-            .w_full()
-            .h(215.0)
-            .padding(8.0)
-            .gap(6.0)
-            .radius(radius::MD)
-            .fill(rgba(p.panel))
-            .border(1.0, rgba(p.line))
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(dock_header)
-                    .child(export_ui::chart_export_bar(
-                        "exp-ledger",
-                        ChartExportKind::UrlLedger {
-                            template_scope: s.ledger_template_scope.clone(),
-                            issue_scope: s.ledger_issue_scope.clone(),
-                        },
-                        p,
-                    ))
-                    .child(
-                        text_input(&s.search_input, type_::BODY)
-                            .single_line()
-                            .key("search-input")
-                            .label("Filter scoped URLs")
-                            .placeholder("Filter URL or title...", rgba(p.muted))
-                            .color(rgba(p.ink))
-                            .w(210.0)
-                            .h(28.0)
-                            .px(8.0)
-                            .py(5.5)
-                            .radius(radius::SM)
-                            .fill(rgba(p.sunk))
-                            .border(1.0, rgba(p.line_soft))
-                            .focus_border(rgba(p.gold))
-                            .on_edit(|s: &mut State| &mut s.search_input),
-                    ),
-            )
-            .child(header)
-            .child(rows_area),
-    )
+    let mut panel = col()
+        .key("scoped-ledger-panel")
+        .w_full()
+        .h(if use_filtered { 246.0 } else { 215.0 })
+        .padding(8.0)
+        .gap(6.0)
+        .radius(radius::MD)
+        .fill(rgba(p.panel))
+        .border(1.0, rgba(p.line))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(dock_header)
+                .child(ledger_controls)
+                .child(
+                    text_input(&s.search_input, type_::BODY)
+                        .single_line()
+                        .key("search-input")
+                        .label("Filter scoped URLs")
+                        .placeholder("Filter URL or title...", rgba(p.muted))
+                        .color(rgba(p.ink))
+                        .w(210.0)
+                        .h(28.0)
+                        .px(8.0)
+                        .py(5.5)
+                        .radius(radius::SM)
+                        .fill(rgba(p.sunk))
+                        .border(1.0, rgba(p.line_soft))
+                        .focus_border(rgba(p.gold))
+                        .on_edit(|s: &mut State| &mut s.search_input),
+                ),
+        )
+        .child(header);
+
+    if use_filtered {
+        let cap = s.slice.rows.len().min(2_000);
+        let preview_sheet = sheet_url_ledger(
+            s.ledger_template_scope.as_deref(),
+            s.ledger_issue_scope.as_deref(),
+            &s.slice.rows[..cap],
+        );
+        if let Some(strip) = table_ui::active_filters_strip(
+            "exp-ledger",
+            "url-ledger",
+            modal_title,
+            preview_sheet,
+            s.slice.rows.len(),
+            shown_count,
+            s,
+            p,
+        ) {
+            panel = panel.child(strip);
+        }
+    }
+
+    Some(panel.child(rows_area))
 }
 
 fn ledger_row(item: &PageRow, selected: bool, connected: bool, p: InkwakePalette) -> El {
@@ -2831,7 +3308,7 @@ fn ledger_row(item: &PageRow, selected: bool, connected: bool, p: InkwakePalette
             let target_pane = s.workspace.focused_pane;
             s.open_page_in_pane(target_pane, id, OpenHint::Auto);
         })
-        .child(el().w(64.0).child(status_badge(item.status_code, item.redirect_hops, p)))
+        .child(el().w(70.0).child(status_badge(item.status_code, item.redirect_hops, p)))
         .child(
             text(item.url.clone())
                 .font(type_::LABEL)
@@ -2852,13 +3329,13 @@ fn ledger_row(item: &PageRow, selected: bool, connected: bool, p: InkwakePalette
             text(format!("d{}", item.depth))
                 .font(type_::LABEL)
                 .color(rgba(p.muted))
-                .w(42.0),
+                .w(60.0),
         )
         .child(
             text(format!("{}w", item.word_count))
                 .font(type_::LABEL)
                 .color(rgba(p.muted))
-                .w(56.0),
+                .w(66.0),
         );
 
     if connected {
@@ -2879,7 +3356,7 @@ fn ledger_row(item: &PageRow, selected: bool, connected: bool, p: InkwakePalette
         })
         .font(type_::LABEL)
         .color(issue_color)
-        .w(54.0),
+        .w(68.0),
     )
 }
 

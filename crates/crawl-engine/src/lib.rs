@@ -25,11 +25,11 @@ pub use content_types::{
     SectionElements, SectionLink, TemplateContentBlueprint, TemplatePageOutlier,
     TemplateSectionConsensus, TermAlignment, TermSignal,
 };
-pub use crawler::{CrawlEngine, CrawlError, LiveWeirs};
+pub use crawler::{CrawlEngine, CrawlError, LiveWeirs, normalize_start_url};
 pub use js_renderer::{CHROME_BIN_ENV, JsBrowserRenderer, detect_chrome_binary};
 pub use link_probe::{
     DEFAULT_PROBE_USER_AGENT, LinkProbeResult, build_probe_client, is_loopback_url,
-    probe_url_status, probe_urls_batch,
+    probe_url_status, probe_urls_batch, probe_urls_batch_with_timeout,
 };
 pub use renderer::{FetchOutcome, HttpRenderer, PageRenderer, RenderError};
 pub use robots::RobotsPolicy;
@@ -47,8 +47,8 @@ pub use schema_types::{
 pub use schema_validate::{diff_structured_data, validate_structured_data};
 pub use sitemap::{ParsedSitemap, decode_sitemap_bytes, decode_xml_entities, parse_sitemap_xml};
 pub use types::{
-    CrawlConfig, CrawlPreset, CrawlProgressEvent, CrawledPage, ExtractedLink, IssueSeverity,
-    PageIssue, RedirectHop,
+    CrawlConfig, CrawlPhase, CrawlPreset, CrawlProgressEvent, CrawledPage, ExtractedLink,
+    IssueSeverity, PageIssue, RedirectHop,
 };
 
 #[cfg(test)]
