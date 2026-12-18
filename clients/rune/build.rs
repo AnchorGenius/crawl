@@ -13,6 +13,15 @@ fn main() {
         return;
     }
 
+    // Raw `.res` files are linked directly only by MSVC link.exe / lld-link.
+    // On `windows-gnu` (MinGW), GNU `ld` rejects raw `.res` files without COFF conversion.
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
+        println!(
+            "cargo:warning=Skipping MSVC .res icon embed for non-MSVC Windows target"
+        );
+        return;
+    }
+
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
     let ico_path = manifest_dir.join("assets").join("app-icon.ico");
     if !ico_path.is_file() {
@@ -50,7 +59,10 @@ fn main() {
 
     match status {
         Ok(st) if st.success() && res_path.is_file() => {
-            println!("cargo:rustc-link-arg-bin=ag-crawl-rune={}", res_path.display());
+            println!(
+                "cargo:rustc-link-arg-bin=ag-crawl-rune={}",
+                res_path.display()
+            );
         }
         Ok(st) => {
             println!(
@@ -68,40 +80,55 @@ fn main() {
 }
 
 fn find_rc_compiler() -> Option<PathBuf> {
-    for candidate in ["rc.exe", "rc", "llvm-rc", "llvm-rc.exe"] {
-        if Command::new(candidate)
-            .arg("/?")
-            .output()
-            .is_ok()
-        {
-            return Some(PathBuf::from(candidate));
+    if cfg!(windows) {
+        for candidate in ["rc.exe", "llvm-rc.exe", "llvm-rc"] {
+            if let Ok(out) = Command::new(candidate).arg("/?").output()
+                && (out.status.success()
+                    || String::from_utf8_lossy(&out.stdout).contains("Resource Compiler")
+                    || String::from_utf8_lossy(&out.stderr).contains("Resource Compiler"))
+            {
+                return Some(PathBuf::from(candidate));
+            }
         }
+
+        let kits_root = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+        if let Ok(entries) = fs::read_dir(kits_root) {
+            let mut versions: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            versions.sort();
+            versions.reverse();
+
+            // Pick the Windows SDK rc.exe matching the *host* architecture (with x64/x86 fallbacks)
+            // so cross-compiling arm64 binaries on an x64 host executes a host-runnable rc.exe.
+            let host_arches: &[&str] = if cfg!(target_arch = "aarch64") {
+                &["arm64", "x64", "x86"]
+            } else if cfg!(target_arch = "x86") {
+                &["x86", "x64"]
+            } else {
+                &["x64", "x86"]
+            };
+
+            for ver_dir in versions {
+                for arch_dir in host_arches {
+                    let candidate = ver_dir.join(arch_dir).join("rc.exe");
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        return None;
     }
 
-    let kits_root = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
-    let Ok(entries) = fs::read_dir(kits_root) else {
-        return None;
-    };
-
-    let mut versions: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    versions.sort();
-    versions.reverse();
-
-    let arch_dir = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
-        Ok("aarch64") => "arm64",
-        Ok("x86") => "x86",
-        _ => "x64",
-    };
-
-    for ver_dir in versions {
-        let candidate = ver_dir.join(arch_dir).join("rc.exe");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
+    // On non-Windows hosts cross-compiling for Windows MSVC, only probe `llvm-rc` (never bare
+    // Unix `rc` which may be the Plan 9 shell or another unrelated tool).
+    if let Ok(out) = Command::new("llvm-rc").arg("/?").output()
+        && out.status.success()
+    {
+        return Some(PathBuf::from("llvm-rc"));
     }
     None
 }

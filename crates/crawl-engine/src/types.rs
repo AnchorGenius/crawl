@@ -1,5 +1,12 @@
 use serde::{Deserialize, Serialize};
 
+/// Default HTTP User-Agent string identifying AnchorGenius Crawl with its crate version.
+pub const DEFAULT_CRAWL_USER_AGENT: &str = concat!(
+    "AnchorGeniusCrawl/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://anchorgenius.com/crawl)"
+);
+
 fn default_true() -> bool {
     true
 }
@@ -103,7 +110,7 @@ impl CrawlConfig {
             respect_robots: true,
             include_subdomains: false,
             discover_sitemaps: true,
-            user_agent: "AnchorGeniusCrawl/0.1 (+https://anchorgenius.com/crawl)".into(),
+            user_agent: DEFAULT_CRAWL_USER_AGENT.into(),
             timeout_ms: 15_000,
             capture_raw_html: true,
             render_js: false,

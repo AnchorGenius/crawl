@@ -122,6 +122,18 @@ pub enum SortColumn {
     ResponseTime,
 }
 
+/// Canonical outlier dataset selector shared across UI triage views and tabular exports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutliersKind {
+    Slow,
+    Deep,
+    Broken,
+    Redirects,
+    Thin,
+    MissingAlt,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PageQuery {
     pub search: String,
@@ -1010,6 +1022,183 @@ impl CrawlStore {
         })
     }
 
+    /// Query one of the canonical outlier datasets using a single source-of-truth filter and
+    /// ordering definition shared across UI triage views and tabular chart exports.
+    pub fn query_outliers(
+        &self,
+        run_id: i64,
+        kind: OutliersKind,
+        limit: usize,
+    ) -> Result<PageSlice, StoreError> {
+        if limit == 0 {
+            return Ok(PageSlice {
+                total_matching: 0,
+                offset: 0,
+                rows: Vec::new(),
+            });
+        }
+        let capped_limit = limit.min(25_000);
+        match kind {
+            OutliersKind::Slow => {
+                let mut q = PageQuery {
+                    min_ttfb_ms: Some(400),
+                    sort: SortColumn::ResponseTime,
+                    descending: true,
+                    limit: capped_limit,
+                    ..Default::default()
+                };
+                let slice = self.query_pages(run_id, &q)?;
+                if slice.rows.is_empty() {
+                    q.min_ttfb_ms = None;
+                    self.query_pages(run_id, &q)
+                } else {
+                    Ok(slice)
+                }
+            }
+            OutliersKind::Deep => self.query_deep_outliers(run_id, capped_limit),
+            OutliersKind::Broken => self.query_broken_outliers(run_id, capped_limit),
+            OutliersKind::Redirects => self.query_pages(
+                run_id,
+                &PageQuery {
+                    only_redirects: true,
+                    sort: SortColumn::Status,
+                    descending: false,
+                    limit: capped_limit,
+                    ..Default::default()
+                },
+            ),
+            OutliersKind::Thin => self.query_pages(
+                run_id,
+                &PageQuery {
+                    filter: StatusFilter::Ok2xx,
+                    max_word_count: Some(300),
+                    sort: SortColumn::WordCount,
+                    descending: false,
+                    limit: capped_limit,
+                    ..Default::default()
+                },
+            ),
+            OutliersKind::MissingAlt => self.query_pages(
+                run_id,
+                &PageQuery {
+                    only_missing_alt: true,
+                    sort: SortColumn::Issues,
+                    descending: true,
+                    limit: capped_limit,
+                    ..Default::default()
+                },
+            ),
+        }
+    }
+
+    fn query_broken_outliers(&self, run_id: i64, limit: usize) -> Result<PageSlice, StoreError> {
+        let total_matching: usize = self.conn.query_row(
+            "SELECT COUNT(*) FROM pages WHERE run_id = ?1 AND status_code >= 400",
+            params![run_id],
+            |r| Ok(r.get::<_, i64>(0)? as usize),
+        )?;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT p.id, p.url, p.final_url, p.status_code, p.depth, p.title, p.h1, p.word_count,
+                    p.internal_links_count, p.external_links_count, p.redirect_hops,
+                    p.issues_count, p.critical_count, p.response_time_ms,
+                    COALESCE(o1.url, o2.url),
+                    COALESCE(o1.gsc_clicks_28d, o2.gsc_clicks_28d),
+                    COALESCE(o1.gsc_impressions_28d, o2.gsc_impressions_28d),
+                    COALESCE(o1.avg_position, o2.avg_position),
+                    COALESCE(o1.cannibalizing_with, o2.cannibalizing_with),
+                    COALESCE(o1.suggested_section_links, o2.suggested_section_links)
+             FROM pages p
+             LEFT JOIN url_overlays o1 ON o1.run_id = p.run_id AND o1.url = p.url
+             LEFT JOIN url_overlays o2 ON o1.id IS NULL AND o2.run_id = p.run_id AND o2.url = p.final_url
+             WHERE p.run_id = ?1 AND p.status_code >= 400
+             ORDER BY p.status_code DESC, p.id ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![run_id, limit as i64], read_page_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(PageSlice {
+            total_matching,
+            offset: 0,
+            rows,
+        })
+    }
+
+    fn query_deep_outliers(&self, run_id: i64, limit: usize) -> Result<PageSlice, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.id, p.url, p.final_url, p.status_code, p.depth, p.title, p.h1, p.word_count,
+                    p.internal_links_count, p.external_links_count, p.redirect_hops,
+                    p.issues_count, p.critical_count, p.response_time_ms,
+                    COALESCE(o1.url, o2.url),
+                    COALESCE(o1.gsc_clicks_28d, o2.gsc_clicks_28d),
+                    COALESCE(o1.gsc_impressions_28d, o2.gsc_impressions_28d),
+                    COALESCE(o1.avg_position, o2.avg_position),
+                    COALESCE(o1.cannibalizing_with, o2.cannibalizing_with),
+                    COALESCE(o1.suggested_section_links, o2.suggested_section_links)
+             FROM pages p
+             LEFT JOIN url_overlays o1 ON o1.run_id = p.run_id AND o1.url = p.url
+             LEFT JOIN url_overlays o2 ON o1.id IS NULL AND o2.run_id = p.run_id AND o2.url = p.final_url
+             WHERE p.run_id = ?1
+             ORDER BY p.id ASC",
+        )?;
+        let all_rows = stmt
+            .query_map(params![run_id], read_page_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        if all_rows.is_empty() {
+            return Ok(PageSlice {
+                total_matching: 0,
+                offset: 0,
+                rows: Vec::new(),
+            });
+        }
+
+        let nodes: Vec<(i64, &str, u32)> = all_rows
+            .iter()
+            .map(|r| (r.id, r.url.as_str(), r.depth))
+            .collect();
+        let bfs = sounding::compute_bfs_depths_for_nodes(&self.conn, run_id, &nodes)?;
+
+        let mut entries: Vec<(PageRow, bool)> = all_rows
+            .into_iter()
+            .zip(bfs)
+            .map(|(mut row, (bfs_depth, _, is_unlinked))| {
+                row.depth = bfs_depth;
+                (row, is_unlinked)
+            })
+            .collect();
+
+        let has_deep_or_unlinked = entries
+            .iter()
+            .any(|(row, is_unlinked)| *is_unlinked || row.depth >= 3);
+        if has_deep_or_unlinked {
+            entries.retain(|(row, is_unlinked)| *is_unlinked || row.depth >= 3);
+        }
+
+        entries.sort_by(|(a, a_unlinked), (b, b_unlinked)| {
+            b_unlinked
+                .cmp(a_unlinked)
+                .then_with(|| b.depth.cmp(&a.depth))
+                .then_with(|| b.response_time_ms.cmp(&a.response_time_ms))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let total_matching = entries.len();
+        let rows = entries
+            .into_iter()
+            .take(limit)
+            .map(|(row, _)| row)
+            .collect();
+
+        Ok(PageSlice {
+            total_matching,
+            offset: 0,
+            rows,
+        })
+    }
+
     pub fn find_page_id_by_url(
         &self,
         run_id: i64,
@@ -1687,6 +1876,26 @@ impl CrawlStore {
         )?;
         Ok(())
     }
+}
+
+fn read_page_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PageRow> {
+    Ok(PageRow {
+        id: r.get(0)?,
+        url: r.get(1)?,
+        final_url: r.get(2)?,
+        status_code: r.get::<_, i64>(3)? as u16,
+        depth: r.get::<_, i64>(4)? as u32,
+        title: r.get(5)?,
+        h1: r.get(6)?,
+        word_count: r.get::<_, i64>(7)? as u32,
+        internal_links_count: r.get::<_, i64>(8)? as u32,
+        external_links_count: r.get::<_, i64>(9)? as u32,
+        redirect_hops: r.get::<_, i64>(10)? as usize,
+        issues_count: r.get::<_, i64>(11)? as usize,
+        critical_count: r.get::<_, i64>(12)? as usize,
+        response_time_ms: r.get::<_, i64>(13)? as u64,
+        overlay: read_overlay_from_row(r, 14)?,
+    })
 }
 
 pub(crate) fn status_from_page_row(
@@ -3391,6 +3600,365 @@ mod tests {
                 "https://ext.test/popular".to_owned(),
                 "https://ext.test/rare".to_owned(),
             ]
+        );
+    }
+
+    #[test]
+    fn sample_page_summary_populates_real_critical_count_everywhere() {
+        let mut store = CrawlStore::open_in_memory().expect("mem");
+        let run_id = store.create_run("https://crit.test/").expect("run");
+
+        let mk_issue = |code: &str, severity: IssueSeverity| PageIssue {
+            code: code.to_owned(),
+            severity,
+            message: code.to_owned(),
+        };
+
+        let mut home = sample_page("https://crit.test/", 200, Some("Home"), vec![]);
+        home.depth = 0;
+        home.response_time_ms = 120;
+        home.links = vec![ExtractedLink {
+            target_url: "https://crit.test/guides/a".into(),
+            anchor_text: "Guide A".into(),
+            rel: String::new(),
+            is_internal: true,
+            in_boilerplate_landmark: false,
+        }];
+        store.record_page(run_id, &home).expect("home");
+
+        let mut guide_a = sample_page(
+            "https://crit.test/guides/a",
+            200,
+            Some("Guide A"),
+            vec![mk_issue("missing_meta_description", IssueSeverity::Warning)],
+        );
+        guide_a.depth = 1;
+        guide_a.response_time_ms = 250;
+        guide_a.links = vec![ExtractedLink {
+            target_url: "https://crit.test/guides/b".into(),
+            anchor_text: "Guide B".into(),
+            rel: String::new(),
+            is_internal: true,
+            in_boilerplate_landmark: false,
+        }];
+        store.record_page(run_id, &guide_a).expect("guide a");
+
+        let mut guide_b = sample_page(
+            "https://crit.test/guides/b",
+            200,
+            Some("Guide B"),
+            vec![
+                mk_issue("canonical_mismatch", IssueSeverity::Critical),
+                mk_issue("noindex", IssueSeverity::Critical),
+                mk_issue("long_title", IssueSeverity::Warning),
+            ],
+        );
+        guide_b.depth = 2;
+        guide_b.response_time_ms = 900;
+        guide_b.links = vec![ExtractedLink {
+            target_url: "https://crit.test/guides/deep".into(),
+            anchor_text: "Deep".into(),
+            rel: String::new(),
+            is_internal: true,
+            in_boilerplate_landmark: false,
+        }];
+        store.record_page(run_id, &guide_b).expect("guide b");
+
+        let mut deep = sample_page(
+            "https://crit.test/guides/deep",
+            404,
+            None,
+            vec![mk_issue("http_4xx", IssueSeverity::Critical)],
+        );
+        deep.depth = 3;
+        deep.response_time_ms = 600;
+        store.record_page(run_id, &deep).expect("deep");
+
+        let report = store.sounding_report(run_id, None).expect("sounding");
+
+        // slowest_pages includes guide_b (2 critical) and deep (1 critical).
+        let slow_b = report
+            .slowest_pages
+            .iter()
+            .find(|p| p.url == "https://crit.test/guides/b")
+            .expect("guide b in slowest");
+        assert_eq!(slow_b.issues_count, 3);
+        assert_eq!(slow_b.critical_count, 2);
+
+        let slow_a = report
+            .slowest_pages
+            .iter()
+            .find(|p| p.url == "https://crit.test/guides/a")
+            .expect("guide a in slowest");
+        assert_eq!(slow_a.issues_count, 1);
+        assert_eq!(slow_a.critical_count, 0);
+
+        // problem_pages includes guide_b (2 critical) and deep (1 critical).
+        let prob_b = report
+            .problem_pages
+            .iter()
+            .find(|p| p.url == "https://crit.test/guides/b")
+            .expect("guide b in problem_pages");
+        assert_eq!(prob_b.critical_count, 2);
+
+        // deep_or_unlinked_pages includes deep (1 critical).
+        let deep_summary = report
+            .deep_or_unlinked_pages
+            .iter()
+            .find(|p| p.url == "https://crit.test/guides/deep")
+            .expect("deep in deep_or_unlinked");
+        assert_eq!(deep_summary.critical_count, 1);
+
+        // site_samples, template sample_pages, and depth bucket drill-downs all carry real critical_count.
+        let guides_tpl = report
+            .templates
+            .iter()
+            .find(|t| t.id == "/guides/*")
+            .expect("guides template");
+        for sp in &guides_tpl.sample_pages {
+            match sp.url.as_str() {
+                "https://crit.test/guides/b" => assert_eq!(sp.critical_count, 2),
+                "https://crit.test/guides/deep" => assert_eq!(sp.critical_count, 1),
+                "https://crit.test/guides/a" => assert_eq!(sp.critical_count, 0),
+                _ => {}
+            }
+        }
+
+        let d2_pages = store
+            .list_pages_for_depth_bucket(run_id, Some(2), None, 20)
+            .expect("d2 pages");
+        let d2_b = d2_pages
+            .iter()
+            .find(|p| p.url == "https://crit.test/guides/b")
+            .expect("guide b in D2");
+        assert_eq!(d2_b.critical_count, 2);
+
+        let all_buckets = store
+            .list_pages_by_depth_buckets(run_id, None, 20)
+            .expect("all buckets");
+        let shelf_deep = all_buckets[5]
+            .iter()
+            .find(|p| p.url == "https://crit.test/guides/deep")
+            .expect("deep 404 in SHELF");
+        assert_eq!(shelf_deep.critical_count, 1);
+    }
+
+    #[test]
+    fn query_outliers_covers_all_six_kinds_and_fallbacks_deterministically() {
+        let mut store = CrawlStore::open_in_memory().expect("mem");
+        let mk_issue = |code: &str, severity: IssueSeverity| PageIssue {
+            code: code.to_owned(),
+            severity,
+            message: code.to_owned(),
+        };
+        let mk_link = |target: &str| ExtractedLink {
+            target_url: target.to_owned(),
+            anchor_text: "Link".into(),
+            rel: String::new(),
+            is_internal: true,
+            in_boilerplate_landmark: false,
+        };
+
+        // Run 1: Rich site with slow pages (>=400ms), BFS D3/D4/unlinked pages, 5xx+4xx, redirects, thin, missing alt.
+        let run1 = store.create_run("https://out.test/").expect("run1");
+        let mut p_home = sample_page("https://out.test/", 200, Some("Home"), vec![]);
+        p_home.depth = 0;
+        p_home.word_count = 800;
+        p_home.response_time_ms = 120;
+        p_home.links = vec![
+            mk_link("https://out.test/d1"),
+            mk_link("https://out.test/broken-404"),
+            mk_link("https://out.test/broken-503"),
+        ];
+        store.record_page(run1, &p_home).expect("home");
+
+        let mut p_d1 = sample_page("https://out.test/d1", 200, Some("D1"), vec![]);
+        p_d1.depth = 1;
+        p_d1.word_count = 150; // thin 2xx
+        p_d1.response_time_ms = 450; // slow >=400ms
+        p_d1.links = vec![mk_link("https://out.test/d2"), mk_link("https://out.test/")];
+        store.record_page(run1, &p_d1).expect("d1");
+
+        let mut p_d2 = sample_page(
+            "https://out.test/d2",
+            200,
+            Some("D2"),
+            vec![mk_issue("images_missing_alt", IssueSeverity::Info)],
+        );
+        p_d2.depth = 1; // BFS will compute depth = 2
+        p_d2.word_count = 700;
+        p_d2.images_missing_alt = 2;
+        p_d2.response_time_ms = 920; // slowest >=400ms
+        p_d2.links = vec![mk_link("https://out.test/d3"), mk_link("https://out.test/d1")];
+        store.record_page(run1, &p_d2).expect("d2");
+
+        let mut p_d3 = sample_page(
+            "https://out.test/d3",
+            200,
+            Some("D3"),
+            vec![
+                mk_issue("canonical_mismatch", IssueSeverity::Critical),
+                mk_issue("images_missing_alt", IssueSeverity::Info),
+            ],
+        );
+        p_d3.depth = 1; // BFS will compute depth = 3
+        p_d3.word_count = 90; // thinnest 2xx
+        p_d3.images_missing_alt = 1;
+        p_d3.response_time_ms = 210;
+        p_d3.links = vec![mk_link("https://out.test/d4"), mk_link("https://out.test/")];
+        store.record_page(run1, &p_d3).expect("d3");
+
+        let mut p_d4 = sample_page("https://out.test/d4", 200, Some("D4"), vec![]);
+        p_d4.depth = 1; // BFS will compute depth = 4
+        p_d4.word_count = 500;
+        p_d4.response_time_ms = 180;
+        p_d4.links = vec![mk_link("https://out.test/"), mk_link("https://out.test/d2")];
+        store.record_page(run1, &p_d4).expect("d4");
+
+        let mut p_orphan = sample_page("https://out.test/orphan", 200, Some("Orphan"), vec![]);
+        p_orphan.depth = 1; // unreachable -> unlinked SHELF
+        p_orphan.word_count = 600;
+        p_orphan.response_time_ms = 140;
+        p_orphan.links = vec![mk_link("https://out.test/")];
+        store.record_page(run1, &p_orphan).expect("orphan");
+
+        let mut p_404 = sample_page(
+            "https://out.test/broken-404",
+            404,
+            None,
+            vec![mk_issue("http_4xx", IssueSeverity::Critical)],
+        );
+        p_404.depth = 1;
+        p_404.word_count = 20;
+        p_404.response_time_ms = 90;
+        store.record_page(run1, &p_404).expect("404");
+
+        let mut p_503 = sample_page(
+            "https://out.test/broken-503",
+            503,
+            None,
+            vec![mk_issue("http_5xx", IssueSeverity::Critical)],
+        );
+        p_503.depth = 1;
+        p_503.word_count = 10;
+        p_503.response_time_ms = 110;
+        store.record_page(run1, &p_503).expect("503");
+
+        let mut p_redir = sample_page("https://out.test/moved", 200, Some("Moved"), vec![]);
+        p_redir.depth = 1;
+        p_redir.word_count = 50; // redirected -> excluded from Thin (Ok2xx)
+        p_redir.final_url = "https://out.test/".into();
+        p_redir.redirect_chain = vec![RedirectHop {
+            url: "https://out.test/moved".into(),
+            status_code: 301,
+        }];
+        p_redir.links = vec![mk_link("https://out.test/")];
+        store.record_page(run1, &p_redir).expect("redir");
+
+        let urls = |slice: &PageSlice| -> Vec<String> {
+            slice.rows.iter().map(|r| r.url.clone()).collect()
+        };
+
+        // Slow: only >= 400ms (d2 920ms then d1 450ms).
+        let slow = store.query_outliers(run1, OutliersKind::Slow, 50).expect("slow");
+        assert_eq!(slow.total_matching, 2);
+        assert_eq!(urls(&slow), vec!["https://out.test/d2", "https://out.test/d1"]);
+
+        // Deep: unlinked first (orphan, moved), then BFS D4, then BFS D3 (with real BFS depth and critical_count).
+        let deep = store.query_outliers(run1, OutliersKind::Deep, 50).expect("deep");
+        assert!(deep.rows.iter().any(|r| r.url == "https://out.test/orphan"));
+        assert!(deep.rows.iter().any(|r| r.url == "https://out.test/d4" && r.depth == 4));
+        assert!(
+            deep.rows
+                .iter()
+                .any(|r| r.url == "https://out.test/d3" && r.depth == 3 && r.critical_count == 1)
+        );
+        assert!(!deep.rows.iter().any(|r| r.url == "https://out.test/"));
+        assert!(!deep.rows.iter().any(|r| r.url == "https://out.test/d1"));
+        assert!(!deep.rows.iter().any(|r| r.url == "https://out.test/d2"));
+        let d4_pos = deep
+            .rows
+            .iter()
+            .position(|r| r.url == "https://out.test/d4")
+            .unwrap();
+        let d3_pos = deep
+            .rows
+            .iter()
+            .position(|r| r.url == "https://out.test/d3")
+            .unwrap();
+        assert!(d4_pos < d3_pos);
+
+        // Broken: 503 before 404, exact total_matching even with tight limit.
+        let broken = store.query_outliers(run1, OutliersKind::Broken, 50).expect("broken");
+        assert_eq!(broken.total_matching, 2);
+        assert_eq!(
+            urls(&broken),
+            vec!["https://out.test/broken-503", "https://out.test/broken-404"]
+        );
+        let broken_one = store.query_outliers(run1, OutliersKind::Broken, 1).expect("broken 1");
+        assert_eq!(broken_one.total_matching, 2);
+        assert_eq!(urls(&broken_one), vec!["https://out.test/broken-503"]);
+
+        // Redirects: only redirected pages.
+        let redirs = store
+            .query_outliers(run1, OutliersKind::Redirects, 50)
+            .expect("redirects");
+        assert_eq!(redirs.total_matching, 1);
+        assert_eq!(urls(&redirs), vec!["https://out.test/moved"]);
+
+        // Thin: only Ok2xx <= 300w, thinnest first (d3 90w then d1 150w).
+        let thin = store.query_outliers(run1, OutliersKind::Thin, 50).expect("thin");
+        assert_eq!(thin.total_matching, 2);
+        assert_eq!(urls(&thin), vec!["https://out.test/d3", "https://out.test/d1"]);
+
+        // MissingAlt: issues DESC (d3 has 2 issues, d2 has 1 issue).
+        let alt = store
+            .query_outliers(run1, OutliersKind::MissingAlt, 50)
+            .expect("alt");
+        assert_eq!(alt.total_matching, 2);
+        assert_eq!(urls(&alt), vec!["https://out.test/d3", "https://out.test/d2"]);
+
+        // Limit 0 returns empty slice cleanly.
+        let empty = store.query_outliers(run1, OutliersKind::Slow, 0).expect("zero");
+        assert_eq!(empty.total_matching, 0);
+        assert!(empty.rows.is_empty());
+
+        // Run 2: Fast shallow fully-linked site -> Slow and Deep both fall back to all pages.
+        let run2 = store.create_run("https://fast.test/").expect("run2");
+        let mut f0 = sample_page("https://fast.test/", 200, Some("Home"), vec![]);
+        f0.depth = 0;
+        f0.response_time_ms = 80;
+        f0.links = vec![mk_link("https://fast.test/a")];
+        store.record_page(run2, &f0).expect("f0");
+
+        let mut f1 = sample_page("https://fast.test/a", 200, Some("A"), vec![]);
+        f1.depth = 1;
+        f1.response_time_ms = 220;
+        f1.links = vec![mk_link("https://fast.test/b")];
+        store.record_page(run2, &f1).expect("f1");
+
+        let mut f2 = sample_page("https://fast.test/b", 200, Some("B"), vec![]);
+        f2.depth = 2;
+        f2.response_time_ms = 150;
+        f2.links = vec![mk_link("https://fast.test/")];
+        store.record_page(run2, &f2).expect("f2");
+
+        let slow_fb = store
+            .query_outliers(run2, OutliersKind::Slow, 50)
+            .expect("slow fallback");
+        assert_eq!(slow_fb.total_matching, 3);
+        assert_eq!(
+            urls(&slow_fb),
+            vec!["https://fast.test/a", "https://fast.test/b", "https://fast.test/"]
+        );
+
+        let deep_fb = store
+            .query_outliers(run2, OutliersKind::Deep, 50)
+            .expect("deep fallback");
+        assert_eq!(deep_fb.total_matching, 3);
+        assert_eq!(
+            urls(&deep_fb),
+            vec!["https://fast.test/b", "https://fast.test/a", "https://fast.test/"]
         );
     }
 }

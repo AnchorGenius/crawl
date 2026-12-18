@@ -120,8 +120,11 @@ impl HttpRenderer {
     }
 
     /// Fetch a plain-text resource (such as `robots.txt`), following up to 5 HTTP redirects
-    /// with bounded body size and overall deadline.
-    pub async fn fetch_text(&self, url: &Url) -> Result<Option<String>, RenderError> {
+    /// with bounded body size and overall deadline, returning both body text and final resolved URL.
+    pub async fn fetch_text_with_final_url(
+        &self,
+        url: &Url,
+    ) -> Result<Option<(String, Url)>, RenderError> {
         let mut current = url.clone();
         let deadline = Instant::now() + Duration::from_millis(self.timeout_ms);
 
@@ -153,10 +156,19 @@ impl HttpRenderer {
             }
 
             let bytes = read_bounded_body(resp, MAX_TEXT_BODY_BYTES, deadline).await?;
-            return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
+            return Ok(Some((String::from_utf8_lossy(&bytes).into_owned(), current)));
         }
 
         Ok(None)
+    }
+
+    /// Fetch a plain-text resource (such as `robots.txt`), following up to 5 HTTP redirects
+    /// with bounded body size and overall deadline.
+    pub async fn fetch_text(&self, url: &Url) -> Result<Option<String>, RenderError> {
+        Ok(self
+            .fetch_text_with_final_url(url)
+            .await?
+            .map(|(text, _)| text))
     }
 }
 
@@ -268,13 +280,21 @@ mod tests {
 
         let http = HttpRenderer::new("TestAgent/1.0", 2_000).expect("client");
         let url = Url::parse(&format!("http://{addr}/robots.txt")).expect("url");
-        let text = http
+        let (text, final_url) = http
+            .fetch_text_with_final_url(&url)
+            .await
+            .expect("fetch_text_with_final_url")
+            .expect("robots body");
+        assert!(text.contains("Disallow: /secret"));
+        assert!(text.contains("Sitemap: https://example.test/sitemap.xml"));
+        assert_eq!(final_url.path(), "/canonical-robots.txt");
+
+        let plain = http
             .fetch_text(&url)
             .await
             .expect("fetch_text")
             .expect("robots body");
-        assert!(text.contains("Disallow: /secret"));
-        assert!(text.contains("Sitemap: https://example.test/sitemap.xml"));
+        assert_eq!(plain, text);
     }
 
     #[tokio::test]

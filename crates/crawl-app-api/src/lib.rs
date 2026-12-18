@@ -37,13 +37,13 @@ pub use crawl_engine::{
 pub use crawl_store::{
     AnomalyBucket, BridgeSimulation, CannibalizationArc, ChangeDirection, CorridorLinkSample,
     CrawlDiff, DEPTH_LABELS, DepthCell, DepthFlowEdge, InlinkRef, LatencyHistogram, LinkCorridor,
-    LinkStatusInfo, LinkStatusSource, PageChangeItem, PageHistoryReport, PageInspectorData,
-    PageQuery, PageRow, PageRunDelta, PageRunSnapshot, PageSlice, PageTransitionEvent, PathHop,
-    ProofKind, RootCause, RunRecord, RunSilhouette, RunSummary, SamplePageSummary, SemanticBridge,
-    SortColumn, SoundingReport, StatusChange, StatusFilter, TemplateColumn, TemplateContract,
-    TitleChange, UrlOverlayRecord, VerdictSummary, VerdictTone, VerifyReport, VerifyUrlOutcome,
-    WordDepthBreakdown, classify_url_template, format_relative_unix_ms, format_unix_ms_short,
-    human_issue_label,
+    LinkStatusInfo, LinkStatusSource, OutliersKind, PageChangeItem, PageHistoryReport,
+    PageInspectorData, PageQuery, PageRow, PageRunDelta, PageRunSnapshot, PageSlice,
+    PageTransitionEvent, PathHop, ProofKind, RootCause, RunRecord, RunSilhouette, RunSummary,
+    SamplePageSummary, SemanticBridge, SortColumn, SoundingReport, StatusChange, StatusFilter,
+    TemplateColumn, TemplateContract, TitleChange, UrlOverlayRecord, VerdictSummary, VerdictTone,
+    VerifyReport, VerifyUrlOutcome, WordDepthBreakdown, classify_url_template,
+    format_relative_unix_ms, format_unix_ms_short, human_issue_label,
 };
 pub use crawl_export::{
     CellValue, ColumnFilter, ColumnFilterOp, EMPTY_CELL_LABEL, ExportError, ExportFormat,
@@ -62,9 +62,9 @@ pub use digest::{
     CalloutAction, CalloutEvidenceItem, CheckStatus, ContractCheck, PageCallout, PageDigest,
 };
 pub use report_builder::{
-    ChartExportKind, ReportExportResult, ReportRequest, ReportTarget, build_chart_sheet,
-    build_report_document, sheet_click_depth, sheet_content_depth, sheet_corridor_links,
-    sheet_depth_bucket_pages, sheet_latency_histogram, sheet_link_corridors,
+    ChartExportKind, LEDGER_EXPORT_LIMIT, ReportExportResult, ReportRequest, ReportTarget,
+    build_chart_sheet, build_report_document, sheet_click_depth, sheet_content_depth,
+    sheet_corridor_links, sheet_depth_bucket_pages, sheet_latency_histogram, sheet_link_corridors,
     sheet_outliers_pages, sheet_page_callouts, sheet_page_content_lints,
     sheet_page_content_sections, sheet_page_discovery, sheet_page_editorial_links,
     sheet_page_history, sheet_page_inlinks, sheet_page_outlinks, sheet_page_rich_results,
@@ -1083,6 +1083,18 @@ impl AppHandle {
         Ok(store.query_pages(run_id, query)?)
     }
 
+    /// Query a canonical outlier dataset using the exact same filter and sort semantics as
+    /// `ChartExportKind::Outliers*` tabular exports.
+    pub fn query_outliers(
+        &self,
+        run_id: i64,
+        kind: OutliersKind,
+        limit: usize,
+    ) -> Result<PageSlice, AppError> {
+        let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+        Ok(store.query_outliers(run_id, kind, limit)?)
+    }
+
     pub fn inspect_page(&self, page_id: i64) -> Result<Option<PageInspectorData>, AppError> {
         let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
         Ok(store.inspect_page(page_id)?)
@@ -1294,6 +1306,8 @@ impl AppHandle {
                     &ChartExportKind::UrlLedger {
                         template_scope: None,
                         issue_scope: None,
+                        status_filter: StatusFilter::All,
+                        search: None,
                     },
                 )?,
                 ReportTarget::Template { template_id } => self.build_chart_sheet(
@@ -1301,6 +1315,8 @@ impl AppHandle {
                     &ChartExportKind::UrlLedger {
                         template_scope: Some(template_id.clone()),
                         issue_scope: None,
+                        status_filter: StatusFilter::All,
+                        search: None,
                     },
                 )?,
                 ReportTarget::Page { page_id } => {

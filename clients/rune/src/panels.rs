@@ -1,12 +1,13 @@
 use std::borrow::Cow;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crawl_app_api::{
-    ActivityLevel, ChartExportKind, CloudConnectionState, ColumnFilter, ColumnFilterOp, CrawlHub,
-    CrawlPreset, InkwakePalette, IssueSeverity, OpenBehavior, OpenHint, PageComparisonDelta,
-    PageRow, PaneSlot, Rgba8, RootCause, SortColumn, StatusFilter, TableSortSpec, VerdictTone,
-    WorkspaceRoute, apply_table_view, format_relative_unix_ms, format_unix_ms_short,
-    sheet_root_causes, sheet_url_ledger, short_host_label, short_url_path,
+    ActivityLevel, ChartExportKind, CloudConnectionState, CrawlHub, CrawlPreset, InkwakePalette,
+    IssueSeverity, OpenBehavior, OpenHint, PageComparisonDelta, PageRow, PaneSlot, Rgba8,
+    RootCause, SortColumn, StatusFilter, TableSortSpec, VerdictTone, WorkspaceRoute,
+    apply_table_view, format_relative_unix_ms, format_unix_ms_short, sheet_root_causes,
+    sheet_url_ledger, short_host_label, short_url_path,
 };
 use rune::tok::{radius, type_};
 use rune::{Color, Cursor, El, GrowthSpec, TextEdit, col, el, row, spacer, text, text_input};
@@ -1700,7 +1701,7 @@ pub fn executive_scoreboard(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
 
 /// Diagnostic Rail: calm supporting container on Healthy sites; urgency spotlight when Critical/Warning exists.
 pub fn verdict_proof_rail(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: PaneSlot) -> El {
-    let causes_sheet = sheet_root_causes(&s.sounding);
+    let causes_sheet = Arc::new(sheet_root_causes(&s.sounding));
     let causes_spec = s.table_view_spec("site-causes");
     let causes_filtered = apply_table_view(&causes_sheet, causes_spec);
     let cause_count = s.sounding.root_causes.len();
@@ -2703,75 +2704,36 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette) -> Option<El> {
     };
     let modal_title = format!("Scoped URL Ledger ({scope_desc})");
 
-    // Fold active Ledger toolbar filters (StatusFilter + search_input + SortColumn) into the
-    // exported TableViewSpec so exports match screen order and rows 1:1 on the full DB dataset.
+    // Pass exact SQL StatusFilter + toolbar search directly to ChartExportKind::UrlLedger so
+    // Ok2xx (redirect_hops = 0), Redirect3xx (redirect_hops > 0 OR 3xx), and combined toolbar +
+    // modal search match the visible UI rows 1:1 on the full DB dataset.
     let mut export_spec = spec.clone();
     let mut context_filters: Vec<(String, String)> = Vec::new();
     match s.filter {
         StatusFilter::All => {}
         StatusFilter::Ok2xx => {
-            export_spec.column_filters.push(ColumnFilter {
-                column_index: 0,
-                column_name: "Status".to_owned(),
-                op: ColumnFilterOp::NumericRange {
-                    min: Some(200.0),
-                    max: Some(299.0),
-                },
-            });
-            context_filters.push(("Status Filter".to_owned(), "2xx OK".to_owned()));
+            context_filters.push(("Status Filter".to_owned(), "2xx OK (no redirects)".to_owned()));
         }
         StatusFilter::Redirect3xx => {
-            export_spec.column_filters.push(ColumnFilter {
-                column_index: 0,
-                column_name: "Status".to_owned(),
-                op: ColumnFilterOp::NumericRange {
-                    min: Some(300.0),
-                    max: Some(399.0),
-                },
-            });
             context_filters.push(("Status Filter".to_owned(), "3xx Redirects".to_owned()));
         }
         StatusFilter::ClientError4xx => {
-            export_spec.column_filters.push(ColumnFilter {
-                column_index: 0,
-                column_name: "Status".to_owned(),
-                op: ColumnFilterOp::NumericRange {
-                    min: Some(400.0),
-                    max: Some(499.0),
-                },
-            });
             context_filters.push(("Status Filter".to_owned(), "4xx Client Errors".to_owned()));
         }
         StatusFilter::ServerError5xx => {
-            export_spec.column_filters.push(ColumnFilter {
-                column_index: 0,
-                column_name: "Status".to_owned(),
-                op: ColumnFilterOp::NumericRange {
-                    min: Some(500.0),
-                    max: Some(599.0),
-                },
-            });
             context_filters.push(("Status Filter".to_owned(), "5xx Server Errors".to_owned()));
         }
         StatusFilter::WithIssues => {
-            export_spec.column_filters.push(ColumnFilter {
-                column_index: 9,
-                column_name: "Issues".to_owned(),
-                op: ColumnFilterOp::NumericRange {
-                    min: Some(1.0),
-                    max: None,
-                },
-            });
             context_filters.push(("Status Filter".to_owned(), "With Issues".to_owned()));
         }
     }
     let ledger_search = s.search_input.text.trim();
-    if !ledger_search.is_empty() {
-        if export_spec.search.trim().is_empty() {
-            export_spec.search = ledger_search.to_owned();
-        }
+    let ledger_search_opt = if ledger_search.is_empty() {
+        None
+    } else {
         context_filters.push(("Ledger Search".to_owned(), ledger_search.to_owned()));
-    }
+        Some(ledger_search.to_owned())
+    };
     if export_spec.sort.is_none() {
         let mapped_sort = match s.sort {
             SortColumn::Id => None,
@@ -2925,6 +2887,8 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette) -> Option<El> {
             ChartExportKind::UrlLedger {
                 template_scope: s.ledger_template_scope.clone(),
                 issue_scope: s.ledger_issue_scope.clone(),
+                status_filter: s.filter,
+                search: ledger_search_opt,
             },
             export_spec,
             p,
@@ -3244,21 +3208,28 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette) -> Option<El> {
         .child(header);
 
     if use_filtered {
-        let cap = s.slice.rows.len().min(2_000);
-        let preview_sheet = sheet_url_ledger(
-            s.ledger_template_scope.as_deref(),
-            s.ledger_issue_scope.as_deref(),
-            &s.slice.rows[..cap],
-        );
-        if let Some(strip) = table_ui::active_filters_strip(
+        let title_lazy = modal_title;
+        if let Some(strip) = table_ui::active_filters_strip_lazy(
             "exp-ledger",
             "url-ledger",
-            modal_title,
-            preview_sheet,
             s.slice.rows.len(),
             shown_count,
             s,
             p,
+            move |st: &mut State| {
+                let cap = st.slice.rows.len().min(2_000);
+                let sheet = sheet_url_ledger(
+                    st.ledger_template_scope.as_deref(),
+                    st.ledger_issue_scope.as_deref(),
+                    &st.slice.rows[..cap],
+                );
+                st.open_table_filter_modal(
+                    "url-ledger".to_owned(),
+                    title_lazy.clone(),
+                    sheet,
+                    0,
+                );
+            },
         ) {
             panel = panel.child(strip);
         }

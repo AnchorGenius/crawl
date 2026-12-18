@@ -29,7 +29,7 @@
         {
           ag-crawl = pkgs.rustPlatform.buildRustPackage {
             pname = "ag-crawl";
-            version = "0.2.0";
+            version = "0.3.0";
             src = self;
             cargoLock.lockFile = ./Cargo.lock;
             cargoBuildFlags = [ "-p" "crawl-cli" ];
@@ -46,7 +46,7 @@
 
           ag-crawl-rune = pkgs.rustPlatform.buildRustPackage {
             pname = "ag-crawl-rune";
-            version = "0.2.0";
+            version = "0.3.0";
             src = self;
             buildAndTestSubdir = "clients/rune";
             cargoLock = {

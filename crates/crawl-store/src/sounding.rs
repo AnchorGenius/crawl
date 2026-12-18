@@ -102,6 +102,8 @@ pub struct SamplePageSummary {
     pub response_time_ms: u64,
     pub redirect_hops: usize,
     pub issues_count: usize,
+    #[serde(default)]
+    pub critical_count: usize,
     pub gsc_clicks_28d: Option<u64>,
     pub role_tag: String,
 }
@@ -335,6 +337,15 @@ struct ScanPage {
     json_ld_non_empty: bool,
     issues: Vec<PageIssue>,
     overlay: Option<UrlOverlayRecord>,
+}
+
+impl ScanPage {
+    fn critical_count(&self) -> usize {
+        self.issues
+            .iter()
+            .filter(|i| i.severity == IssueSeverity::Critical)
+            .count()
+    }
 }
 
 /// Deterministically classify a URL into `(raw_template_id, is_param_trap, weir_pattern)`.
@@ -636,31 +647,33 @@ fn load_scan_pages(conn: &Connection, run_id: i64) -> Result<Vec<ScanPage>, Stor
     Ok(pages)
 }
 
-/// Recompute real click depths via BFS over recorded internal links from D0.
+/// Compute `(bfs_depth, bfs_parent_idx, is_unlinked)` for each `(page_id, url, recorded_depth)`
+/// node over the run's recorded internal link graph.
 ///
-/// Older or sitemap-seeded crawls can record every sitemap URL at depth 1 even when the real
-/// internal link graph descends D0 -> D1 -> D2 -> D3 -> D4+. Recomputing true BFS distances
-/// from the stored `links` table restores real click depth immediately and surfaces unlinked
-/// (sitemap-only) pages on `SHELF`.
-fn apply_true_bfs_depths(
+/// Shared by `apply_true_bfs_depths` (Sounding / Architecture depth buckets) and
+/// `CrawlStore::query_outliers(..., OutliersKind::Deep, ...)` so BFS click depth and unlinked
+/// SHELF classification never diverge across views or exports.
+pub(crate) fn compute_bfs_depths_for_nodes(
     conn: &Connection,
     run_id: i64,
-    pages: &mut [ScanPage],
-) -> Result<(), StoreError> {
-    if pages.len() <= 1 {
-        return Ok(());
+    nodes: &[(i64, &str, u32)],
+) -> Result<Vec<(u32, Option<usize>, bool)>, StoreError> {
+    let mut result: Vec<(u32, Option<usize>, bool)> =
+        nodes.iter().map(|&(_, _, d)| (d, None, false)).collect();
+    if nodes.len() <= 1 {
+        return Ok(result);
     }
 
-    let mut id_to_idx: HashMap<i64, usize> = HashMap::with_capacity(pages.len());
-    let mut url_to_idx: HashMap<String, usize> = HashMap::with_capacity(pages.len());
-    let mut norm_to_idx: HashMap<String, usize> = HashMap::with_capacity(pages.len());
+    let mut id_to_idx: HashMap<i64, usize> = HashMap::with_capacity(nodes.len());
+    let mut url_to_idx: HashMap<&str, usize> = HashMap::with_capacity(nodes.len());
+    let mut norm_to_idx: HashMap<&str, usize> = HashMap::with_capacity(nodes.len());
     let mut roots: Vec<usize> = Vec::new();
 
-    for (idx, p) in pages.iter().enumerate() {
-        id_to_idx.insert(p.id, idx);
-        url_to_idx.insert(p.url.clone(), idx);
-        norm_to_idx.insert(p.url.trim_end_matches('/').to_owned(), idx);
-        if p.depth == 0 {
+    for (idx, &(id, url, depth)) in nodes.iter().enumerate() {
+        id_to_idx.insert(id, idx);
+        url_to_idx.insert(url, idx);
+        norm_to_idx.insert(url.trim_end_matches('/'), idx);
+        if depth == 0 {
             roots.push(idx);
         }
     }
@@ -682,7 +695,7 @@ fn apply_true_bfs_depths(
             continue;
         };
         let tgt_idx = url_to_idx
-            .get(&tgt_url)
+            .get(tgt_url.as_str())
             .copied()
             .or_else(|| norm_to_idx.get(tgt_url.trim_end_matches('/')).copied());
         if let Some(t) = tgt_idx {
@@ -693,11 +706,11 @@ fn apply_true_bfs_depths(
 
     // Keep recorded depths when no internal link graph exists for this run.
     if matched_edges == 0 {
-        return Ok(());
+        return Ok(result);
     }
 
-    let mut dist: Vec<Option<u32>> = vec![None; pages.len()];
-    let mut parent: Vec<Option<usize>> = vec![None; pages.len()];
+    let mut dist: Vec<Option<u32>> = vec![None; nodes.len()];
+    let mut parent: Vec<Option<usize>> = vec![None; nodes.len()];
     let mut queue = VecDeque::new();
     for r in roots {
         if dist[r].is_none() {
@@ -723,16 +736,40 @@ fn apply_true_bfs_depths(
 
     // Only mark unreachable pages as unlinked/sitemap-only when link coverage is dense enough
     // that the graph actually reflects the site structure.
-    let mark_unlinked = reached >= 2 && matched_edges >= pages.len();
-    for (idx, p) in pages.iter_mut().enumerate() {
+    let mark_unlinked = reached >= 2 && matched_edges >= nodes.len();
+    for (idx, slot) in result.iter_mut().enumerate() {
         if let Some(d) = dist[idx] {
-            p.depth = d;
-            p.bfs_parent_idx = parent[idx];
-            p.is_unlinked = false;
+            *slot = (d, parent[idx], false);
         } else if mark_unlinked {
-            p.bfs_parent_idx = None;
-            p.is_unlinked = true;
+            *slot = (slot.0, None, true);
         }
+    }
+    Ok(result)
+}
+
+/// Recompute real click depths via BFS over recorded internal links from D0.
+///
+/// Older or sitemap-seeded crawls can record every sitemap URL at depth 1 even when the real
+/// internal link graph descends D0 -> D1 -> D2 -> D3 -> D4+. Recomputing true BFS distances
+/// from the stored `links` table restores real click depth immediately and surfaces unlinked
+/// (sitemap-only) pages on `SHELF`.
+fn apply_true_bfs_depths(
+    conn: &Connection,
+    run_id: i64,
+    pages: &mut [ScanPage],
+) -> Result<(), StoreError> {
+    if pages.len() <= 1 {
+        return Ok(());
+    }
+    let nodes: Vec<(i64, &str, u32)> = pages
+        .iter()
+        .map(|p| (p.id, p.url.as_str(), p.depth))
+        .collect();
+    let bfs = compute_bfs_depths_for_nodes(conn, run_id, &nodes)?;
+    for (p, (depth, parent, is_unlinked)) in pages.iter_mut().zip(bfs) {
+        p.depth = depth;
+        p.bfs_parent_idx = parent;
+        p.is_unlinked = is_unlinked;
     }
     Ok(())
 }
@@ -1449,21 +1486,7 @@ pub fn build_sounding_report(
     verdict.slow_over_800ms = slow_over_800ms;
 
     // Build real clickable outlier lists for the Overview's Attention & Outliers card.
-    let to_summary = |p: &ScanPage, role: &str| SamplePageSummary {
-        page_id: p.id,
-        url: p.url.clone(),
-        status_code: p.status_code,
-        depth: p.depth,
-        title: p.title.clone(),
-        h1: p.h1.clone(),
-        canonical_url: p.canonical_url.clone(),
-        word_count: p.word_count,
-        response_time_ms: p.response_time_ms,
-        redirect_hops: p.redirect_hops,
-        issues_count: p.issues.len(),
-        gsc_clicks_28d: p.overlay.as_ref().and_then(|o| o.gsc_clicks_28d),
-        role_tag: role.to_owned(),
-    };
+    let to_summary = |p: &ScanPage, role: &str| sample_page_summary_from_scan(p, role);
 
     let mut slow_idxs: Vec<usize> = (0..pages.len()).collect();
     slow_idxs.sort_by(|&a, &b| pages[b].response_time_ms.cmp(&pages[a].response_time_ms));
@@ -1729,24 +1752,7 @@ fn pick_sample_pages(pages: &[ScanPage], idxs: &[usize]) -> Vec<SamplePageSummar
 
     picked
         .into_iter()
-        .map(|(i, role)| {
-            let p = &pages[i];
-            SamplePageSummary {
-                page_id: p.id,
-                url: p.url.clone(),
-                status_code: p.status_code,
-                depth: p.depth,
-                title: p.title.clone(),
-                h1: p.h1.clone(),
-                canonical_url: p.canonical_url.clone(),
-                word_count: p.word_count,
-                response_time_ms: p.response_time_ms,
-                redirect_hops: p.redirect_hops,
-                issues_count: p.issues.len(),
-                gsc_clicks_28d: p.overlay.as_ref().and_then(|o| o.gsc_clicks_28d),
-                role_tag: role.to_owned(),
-            }
-        })
+        .map(|(i, role)| sample_page_summary_from_scan(&pages[i], role))
         .collect()
 }
 
@@ -2190,6 +2196,7 @@ fn sample_page_summary_from_scan(p: &ScanPage, role_tag: &str) -> SamplePageSumm
         response_time_ms: p.response_time_ms,
         redirect_hops: p.redirect_hops,
         issues_count: p.issues.len(),
+        critical_count: p.critical_count(),
         gsc_clicks_28d: p.overlay.as_ref().and_then(|o| o.gsc_clicks_28d),
         role_tag: role_tag.to_owned(),
     }

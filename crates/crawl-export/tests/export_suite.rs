@@ -421,6 +421,8 @@ fn json_exporter_emits_structured_sheet_payload() {
     assert_eq!(parsed["name"], "Crawl Depth & Status");
     assert_eq!(parsed["subtitle"], "Distribution by click depth");
     assert_eq!(parsed["columns"].as_array().unwrap().len(), 6);
+    assert_eq!(parsed["row_count"], 3);
+    assert_eq!(parsed["total_rows"], 3);
     assert_eq!(parsed["rows"][0][1], 1);
     assert_eq!(parsed["rows"][0][3], 85.2);
     assert_eq!(parsed["rows"][0][4], true);

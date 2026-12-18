@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crawl_app_api::{
@@ -755,7 +756,7 @@ fn depth_architecture_card(
         ),
     };
 
-    let depth_sheet = sheet_click_depth(&s.sounding);
+    let depth_sheet = Arc::new(sheet_click_depth(&s.sounding));
     let depth_spec = s.table_view_spec("site-depth");
     let depth_filtered = apply_table_view(&depth_sheet, depth_spec);
     let visible_tpl_indices: Vec<usize> = if depth_spec.has_user_controls() {
@@ -1793,7 +1794,7 @@ fn sheet_site_outliers(title: &str, items: &[SamplePageSummary]) -> ExportSheet 
                 CellValue::Int(sp.response_time_ms as i64),
                 CellValue::Int(i64::from(sp.word_count)),
                 CellValue::Int(sp.issues_count as i64),
-                CellValue::Int(0),
+                CellValue::Int(sp.critical_count as i64),
                 title_cell,
             ]
         })
@@ -1825,7 +1826,7 @@ fn templates_breakdown_card(
     vp: ViewportLayout,
 ) -> El {
     let report = &s.sounding;
-    let tpl_sheet = sheet_templates(&s.sounding);
+    let tpl_sheet = Arc::new(sheet_templates(&s.sounding));
     let tpl_spec = s.table_view_spec("site-templates");
     let tpl_filtered = apply_table_view(&tpl_sheet, tpl_spec);
     let max_metric = report
@@ -2120,7 +2121,7 @@ fn outliers_attention_card(
         OutlierTab::Problems => &report.problem_pages,
     };
     let modal_title = format!("Attention & Outliers ({tab_label})");
-    let outliers_sheet = sheet_site_outliers(&modal_title, items);
+    let outliers_sheet = Arc::new(sheet_site_outliers(&modal_title, items));
     let outliers_spec = s.table_view_spec("site-outliers");
     let outliers_filtered = apply_table_view(&outliers_sheet, outliers_spec);
 
@@ -2443,7 +2444,7 @@ fn speed_and_corridors_card(
     vp: ViewportLayout,
 ) -> El {
     let report = &s.sounding;
-    let signals_sheet = sheet_latency_histogram(&s.sounding);
+    let signals_sheet = Arc::new(sheet_latency_histogram(&s.sounding));
     let signals_spec = s.table_view_spec("site-signals");
     let signals_filtered = apply_table_view(&signals_sheet, signals_spec);
     let mut bucket_active = [true; 5];
@@ -2456,7 +2457,7 @@ fn speed_and_corridors_card(
         }
     }
 
-    let corridors_sheet = sheet_link_corridors(&s.sounding);
+    let corridors_sheet = Arc::new(sheet_link_corridors(&s.sounding));
     let corridors_spec = s.table_view_spec("site-corridors");
     let corridors_filtered = apply_table_view(&corridors_sheet, corridors_spec);
 
@@ -3263,7 +3264,7 @@ fn template_content_blueprint_card(
     };
 
     let bp_title = format!("Content Blueprint · {}", bp.template_id);
-    let bp_sheet = sheet_template_content_blueprint(bp);
+    let bp_sheet = Arc::new(sheet_template_content_blueprint(bp));
     let bp_spec = s.table_view_spec("cutaway-content-bp");
     let bp_filtered = apply_table_view(&bp_sheet, bp_spec);
 
@@ -3419,7 +3420,7 @@ fn template_content_blueprint_card(
 
     if !bp.outliers.is_empty() {
         let co_title = format!("Content Outliers · {}", bp.template_id);
-        let co_sheet = sheet_template_content_outliers(bp);
+        let co_sheet = Arc::new(sheet_template_content_outliers(bp));
         let co_spec = s.table_view_spec("cutaway-content-outliers");
         let co_filtered = apply_table_view(&co_sheet, co_spec);
 
@@ -3589,7 +3590,7 @@ fn template_schema_blueprint_card(
     );
 
     let sbp_title = format!("Schema Blueprint · {}", sbp.template_id);
-    let sbp_sheet = sheet_template_schema_blueprint(sbp);
+    let sbp_sheet = Arc::new(sheet_template_schema_blueprint(sbp));
     let sbp_spec = s.table_view_spec("cutaway-schema-bp");
     let sbp_filtered = apply_table_view(&sbp_sheet, sbp_spec);
 
@@ -3833,7 +3834,7 @@ fn template_schema_blueprint_card(
 
     if !sbp.outliers.is_empty() {
         let so_title = format!("Schema Outliers · {}", sbp.template_id);
-        let so_sheet = sheet_template_schema_outliers(sbp);
+        let so_sheet = Arc::new(sheet_template_schema_outliers(sbp));
         let so_spec = s.table_view_spec("cutaway-schema-outliers");
         let so_filtered = apply_table_view(&so_sheet, so_spec);
 

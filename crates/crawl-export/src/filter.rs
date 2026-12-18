@@ -3,13 +3,15 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::tabular::{
-    export_sheet_csv, export_sheet_txt, format_cell_display, is_numeric_cell,
+    JsonExportSheet, export_sheet_csv, export_sheet_txt, format_cell_display, is_numeric_cell,
+    sheet_rows_to_json, sheet_to_json_payload,
 };
 use crate::{
     CellValue, ExportError, ExportFormat, ExportSheet, ExportWorkbook, ReportDocument,
@@ -205,16 +207,21 @@ impl TableViewSpec {
 
     /// Toggle a distinct cell display value inside a column's `OneOf` selection.
     pub fn toggle_value_filter(&mut self, column_index: usize, column_name: &str, value: &str) {
+        let normalized = value.trim().to_string();
+        let target_lower = normalized.to_lowercase();
         if let Some(existing) = self
             .column_filters
             .iter_mut()
             .find(|f| f.column_index == column_index)
         {
             if let ColumnFilterOp::OneOf(ref mut values) = existing.op {
-                if let Some(pos) = values.iter().position(|v| v.eq_ignore_ascii_case(value)) {
+                if let Some(pos) = values
+                    .iter()
+                    .position(|v| v.trim().to_lowercase() == target_lower)
+                {
                     values.remove(pos);
                 } else {
-                    values.push(value.to_string());
+                    values.push(normalized);
                 }
                 if values.is_empty() {
                     self.clear_column_filter(column_index);
@@ -222,14 +229,14 @@ impl TableViewSpec {
                 return;
             }
             existing.column_name = column_name.to_string();
-            existing.op = ColumnFilterOp::OneOf(vec![value.to_string()]);
+            existing.op = ColumnFilterOp::OneOf(vec![normalized]);
             return;
         }
 
         self.column_filters.push(ColumnFilter {
             column_index,
             column_name: column_name.to_string(),
-            op: ColumnFilterOp::OneOf(vec![value.to_string()]),
+            op: ColumnFilterOp::OneOf(vec![normalized]),
         });
     }
 
@@ -381,12 +388,7 @@ pub fn is_column_numeric(sheet: &ExportSheet, col_idx: usize) -> bool {
         let Some(cell) = row.get(col_idx) else {
             continue;
         };
-        if matches!(cell, CellValue::Empty) {
-            continue;
-        }
-        if let CellValue::Text(s) = cell
-            && s.trim().is_empty()
-        {
+        if cell_is_blank(cell) {
             continue;
         }
         non_empty += 1;
@@ -398,27 +400,42 @@ pub fn is_column_numeric(sheet: &ExportSheet, col_idx: usize) -> bool {
 }
 
 /// Return the top `limit` distinct cell display values for `col_idx` with row counts,
-/// ordered by frequency descending then value ascending.
+/// bucketed case-insensitively (Unicode) and ordered by frequency descending then value ascending.
 #[must_use]
 pub fn distinct_column_values(
     sheet: &ExportSheet,
     col_idx: usize,
     limit: usize,
 ) -> Vec<(String, usize)> {
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut buckets: BTreeMap<String, (usize, BTreeMap<String, usize>)> = BTreeMap::new();
     for row in &sheet.rows {
         let raw = row
             .get(col_idx)
             .map(format_cell_display)
             .unwrap_or_default();
-        let normalized = raw.trim().to_string();
-        *counts.entry(normalized).or_insert(0) += 1;
+        let trimmed = raw.trim().to_string();
+        let key = trimmed.to_lowercase();
+        let entry = buckets
+            .entry(key)
+            .or_insert_with(|| (0usize, BTreeMap::new()));
+        entry.0 += 1;
+        *entry.1.entry(trimmed).or_insert(0) += 1;
     }
 
-    let mut pairs: Vec<(String, usize)> = counts.into_iter().collect();
+    let mut pairs: Vec<(String, usize)> = buckets
+        .into_values()
+        .map(|(total, spellings)| {
+            let best_spelling = spellings
+                .into_iter()
+                .min_by(|(sa, ca), (sb, cb)| cb.cmp(ca).then_with(|| sa.cmp(sb)))
+                .map(|(s, _)| s)
+                .unwrap_or_default();
+            (best_spelling, total)
+        })
+        .collect();
     pairs.sort_by(|(va, ca), (vb, cb)| {
         cb.cmp(ca)
-            .then_with(|| va.to_ascii_lowercase().cmp(&vb.to_ascii_lowercase()))
+            .then_with(|| va.to_lowercase().cmp(&vb.to_lowercase()))
             .then_with(|| va.cmp(vb))
     });
     if limit > 0 && pairs.len() > limit {
@@ -432,7 +449,7 @@ pub fn distinct_column_values(
 #[must_use]
 pub fn apply_table_view(sheet: &ExportSheet, spec: &TableViewSpec) -> FilteredSheetResult {
     let total_rows = sheet.rows.len();
-    let search_needle = spec.search.trim().to_ascii_lowercase();
+    let search_needle = spec.search.trim().to_lowercase();
 
     let mut matching_indices: Vec<usize> = Vec::with_capacity(total_rows);
     for (idx, row) in sheet.rows.iter().enumerate() {
@@ -716,12 +733,12 @@ pub fn write_filtered_sheet_to_path(
 }
 
 fn companion_filters_csv_path(csv_path: &Path) -> PathBuf {
-    let stem = csv_path
+    let mut file_name = csv_path
         .file_stem()
-        .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
-        .unwrap_or("export");
-    let file_name = format!("{stem}-filters.csv");
+        .map(OsStr::to_os_string)
+        .unwrap_or_else(|| OsString::from("export"));
+    file_name.push("-filters.csv");
     match csv_path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
         _ => PathBuf::from(file_name),
@@ -741,18 +758,8 @@ fn export_filtered_sheet_json(
         row_count: usize,
         total_rows: usize,
         filters_applied: &'a TableViewSpec,
-        filters_sheet: &'a ExportSheet,
-        rows: Vec<serde_json::Map<String, serde_json::Value>>,
-    }
-
-    let mut rows = Vec::with_capacity(result.sheet.rows.len());
-    for row in &result.sheet.rows {
-        let mut obj = serde_json::Map::with_capacity(result.sheet.columns.len());
-        for (idx, col_name) in result.sheet.columns.iter().enumerate() {
-            let cell = row.get(idx).unwrap_or(&CellValue::Empty);
-            obj.insert(col_name.clone(), cell_to_json_value(cell));
-        }
-        rows.push(obj);
+        filters_sheet: JsonExportSheet<'a>,
+        rows: Vec<Vec<serde_json::Value>>,
     }
 
     let payload = FilteredJsonPayload {
@@ -762,22 +769,13 @@ fn export_filtered_sheet_json(
         row_count: result.matching_rows,
         total_rows: result.total_rows,
         filters_applied: spec,
-        filters_sheet: &result.filters_sheet,
-        rows,
+        filters_sheet: sheet_to_json_payload(
+            &result.filters_sheet,
+            result.filters_sheet.rows.len(),
+        ),
+        rows: sheet_rows_to_json(&result.sheet),
     };
     Ok(serde_json::to_string_pretty(&payload)?)
-}
-
-fn cell_to_json_value(cell: &CellValue) -> serde_json::Value {
-    match cell {
-        CellValue::Text(s) => serde_json::Value::String(s.clone()),
-        CellValue::Int(n) => serde_json::Value::Number(serde_json::Number::from(*n)),
-        CellValue::Float(v) | CellValue::Pct(v) => serde_json::Number::from_f64(*v)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
-        CellValue::Bool(b) => serde_json::Value::Bool(*b),
-        CellValue::Empty => serde_json::Value::Null,
-    }
 }
 
 fn filtered_result_to_report_document(
@@ -830,7 +828,7 @@ fn filtered_result_to_report_document(
 fn row_matches_search(row: &[CellValue], needle_lower: &str) -> bool {
     row.iter().any(|cell| {
         let display = format_cell_display(cell);
-        display.to_ascii_lowercase().contains(needle_lower)
+        display.to_lowercase().contains(needle_lower)
     })
 }
 
@@ -838,7 +836,8 @@ fn cell_is_blank(cell: &CellValue) -> bool {
     match cell {
         CellValue::Empty => true,
         CellValue::Text(s) => s.trim().is_empty(),
-        _ => false,
+        CellValue::Float(v) | CellValue::Pct(v) => !v.is_finite(),
+        CellValue::Int(_) | CellValue::Bool(_) => false,
     }
 }
 
@@ -867,25 +866,24 @@ fn parse_cell_number(cell: &CellValue) -> Option<f64> {
 fn cell_matches_filter(cell: &CellValue, op: &ColumnFilterOp) -> bool {
     match op {
         ColumnFilterOp::Contains(query) => {
-            let needle = query.trim().to_ascii_lowercase();
+            let needle = query.trim().to_lowercase();
             if needle.is_empty() {
                 return true;
             }
-            format_cell_display(cell)
-                .to_ascii_lowercase()
-                .contains(&needle)
+            format_cell_display(cell).to_lowercase().contains(&needle)
         }
         ColumnFilterOp::OneOf(values) => {
             if values.is_empty() {
                 return true;
             }
             let display = format_cell_display(cell);
-            let trimmed = display.trim();
+            let cell_lower = display.trim().to_lowercase();
             values.iter().any(|target| {
-                if target.is_empty() || target.eq_ignore_ascii_case(EMPTY_CELL_LABEL) {
-                    trimmed.is_empty()
+                let target_trimmed = target.trim();
+                if target_trimmed.is_empty() {
+                    cell_lower.is_empty()
                 } else {
-                    trimmed.eq_ignore_ascii_case(target.trim())
+                    cell_lower == target_trimmed.to_lowercase()
                 }
             })
         }
@@ -910,6 +908,18 @@ fn cell_matches_filter(cell: &CellValue, op: &ColumnFilterOp) -> bool {
     }
 }
 
+fn normalize_zero(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+fn compare_display_strings(a: &CellValue, b: &CellValue) -> Ordering {
+    let sa = format_cell_display(a);
+    let sb = format_cell_display(b);
+    sa.to_lowercase()
+        .cmp(&sb.to_lowercase())
+        .then_with(|| sa.cmp(&sb))
+}
+
 fn compare_cells_for_sort(a: &CellValue, b: &CellValue, descending: bool) -> Ordering {
     let a_empty = cell_is_blank(a);
     let b_empty = cell_is_blank(b);
@@ -924,16 +934,12 @@ fn compare_cells_for_sort(a: &CellValue, b: &CellValue, descending: bool) -> Ord
     }
 
     let base = match (parse_cell_number(a), parse_cell_number(b)) {
-        (Some(na), Some(nb)) if is_numeric_cell(a) || is_numeric_cell(b) => {
-            na.partial_cmp(&nb).unwrap_or(Ordering::Equal)
-        }
-        _ => {
-            let sa = format_cell_display(a);
-            let sb = format_cell_display(b);
-            sa.to_ascii_lowercase()
-                .cmp(&sb.to_ascii_lowercase())
-                .then_with(|| sa.cmp(&sb))
-        }
+        (Some(na), Some(nb)) => normalize_zero(na)
+            .total_cmp(&normalize_zero(nb))
+            .then_with(|| compare_display_strings(a, b)),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => compare_display_strings(a, b),
     };
 
     if descending { base.reverse() } else { base }
@@ -1077,7 +1083,7 @@ mod tests {
         assert!(txt.contains("# Filters Applied"), "txt={txt}");
         assert!(txt.contains("404, 301"), "txt={txt}");
 
-        // 3. JSON embeds filters_applied and filters_sheet.
+        // 3. JSON embeds filters_applied and filters_sheet using consistent array rows.
         let json_path = dir.join("filtered.json");
         write_filtered_sheet_to_path(&sheet, &spec, ExportFormat::Json, &json_path)
             .expect("json export");
@@ -1087,6 +1093,28 @@ mod tests {
         assert_eq!(json_val["row_count"], 2);
         assert_eq!(json_val["total_rows"], 4);
         assert_eq!(json_val["filters_sheet"]["name"], "Filters Applied");
+        assert!(json_val["rows"][0].is_array());
+        assert_eq!(json_val["rows"][0][0], 404);
+        assert_eq!(json_val["rows"][1][0], 301);
+
+        // Unfiltered JSON export uses the exact same array-row schema and row counts.
+        let unfiltered_json_path = dir.join("unfiltered.json");
+        write_filtered_sheet_to_path(
+            &sheet,
+            &TableViewSpec::default(),
+            ExportFormat::Json,
+            &unfiltered_json_path,
+        )
+        .expect("unfiltered json export");
+        let unf_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&unfiltered_json_path).expect("read json"))
+                .expect("parse unfiltered json");
+        assert_eq!(unf_val["row_count"], 4);
+        assert_eq!(unf_val["total_rows"], 4);
+        assert!(unf_val["rows"][0].is_array());
+        assert_eq!(unf_val["rows"][0][0], 200);
+        assert!(unf_val.get("filters_applied").is_none());
+        assert!(unf_val.get("filters_sheet").is_none());
 
         // 4. CSV writes pure RFC 4180 data + companion -filters.csv provenance sheet.
         let csv_path = dir.join("filtered.csv");
@@ -1102,6 +1130,243 @@ mod tests {
         assert!(csv_filters.contains("Column Filter,Status,in,\"404, 301\""));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compare_cells_is_strict_total_order_on_mixed_types_and_sorts_text_numbers() {
+        let samples = vec![
+            CellValue::Int(10),
+            CellValue::Text("10".into()),
+            CellValue::Text("2".into()),
+            CellValue::Int(2),
+            CellValue::Float(-0.0),
+            CellValue::Float(0.0),
+            CellValue::Pct(50.0),
+            CellValue::Text("D2".into()),
+            CellValue::Text("D10".into()),
+            CellValue::Text("450ms".into()),
+            CellValue::Text("1200ms".into()),
+            CellValue::Text("200".into()),
+            CellValue::Text("404".into()),
+            CellValue::Text("alpha".into()),
+            CellValue::Text("Beta".into()),
+            CellValue::Text("München".into()),
+            CellValue::Text("münchen".into()),
+            CellValue::Empty,
+            CellValue::Text("   ".into()),
+            CellValue::Float(f64::NAN),
+            CellValue::Float(f64::INFINITY),
+            CellValue::Pct(f64::NEG_INFINITY),
+        ];
+
+        for descending in [false, true] {
+            for a in &samples {
+                assert_eq!(compare_cells_for_sort(a, a, descending), Ordering::Equal);
+                for b in &samples {
+                    let ab = compare_cells_for_sort(a, b, descending);
+                    let ba = compare_cells_for_sort(b, a, descending);
+                    assert_eq!(ab, ba.reverse(), "antisymmetry failed for {a:?} vs {b:?}");
+                    for c in &samples {
+                        let bc = compare_cells_for_sort(b, c, descending);
+                        let ac = compare_cells_for_sort(a, c, descending);
+                        if ab == Ordering::Less && bc == Ordering::Less {
+                            assert_eq!(
+                                ac,
+                                Ordering::Less,
+                                "transitivity (<) failed for {a:?}, {b:?}, {c:?}"
+                            );
+                        }
+                        if ab == Ordering::Equal && bc == Ordering::Equal {
+                            assert_eq!(
+                                ac,
+                                Ordering::Equal,
+                                "transitivity (==) failed for {a:?}, {b:?}, {c:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Repeat samples to exceed driftsort small-slice threshold without panicking.
+        let mut big_rows = Vec::new();
+        for _ in 0..4 {
+            for cell in &samples {
+                big_rows.push(vec![cell.clone()]);
+            }
+        }
+        let big_sheet = ExportSheet {
+            name: "Mixed".into(),
+            subtitle: None,
+            columns: vec!["Val".into()],
+            rows: big_rows,
+        };
+        let mut asc = TableViewSpec::default();
+        asc.set_sort(0, "Val", false);
+        let sorted_asc = apply_table_view(&big_sheet, &asc);
+        assert_eq!(sorted_asc.matching_rows, samples.len() * 4);
+
+        let mut desc = TableViewSpec::default();
+        desc.set_sort(0, "Val", true);
+        let sorted_desc = apply_table_view(&big_sheet, &desc);
+        assert_eq!(sorted_desc.matching_rows, samples.len() * 4);
+
+        // Text-formatted numeric columns sort numerically (D2 < D10, 450ms < 1200ms, 200 < 404).
+        let text_num_sheet = ExportSheet {
+            name: "Text Metrics".into(),
+            subtitle: None,
+            columns: vec!["Depth".into(), "TTFB".into(), "Status".into()],
+            rows: vec![
+                vec![CellValue::from("D10"), CellValue::from("1200ms"), CellValue::from("404")],
+                vec![CellValue::from("D2"), CellValue::from("450ms"), CellValue::from("200")],
+                vec![CellValue::from("D1"), CellValue::from("90ms"), CellValue::from("301")],
+            ],
+        };
+        let mut by_depth = TableViewSpec::default();
+        by_depth.set_sort(0, "Depth", false);
+        let depth_sorted = apply_table_view(&text_num_sheet, &by_depth);
+        assert_eq!(depth_sorted.matching_row_indices, vec![2, 1, 0]);
+
+        let mut by_ttfb = TableViewSpec::default();
+        by_ttfb.set_sort(1, "TTFB", false);
+        let ttfb_sorted = apply_table_view(&text_num_sheet, &by_ttfb);
+        assert_eq!(ttfb_sorted.matching_row_indices, vec![2, 1, 0]);
+
+        let mut by_status = TableViewSpec::default();
+        by_status.set_sort(2, "Status", false);
+        let status_sorted = apply_table_view(&text_num_sheet, &by_status);
+        assert_eq!(status_sorted.matching_row_indices, vec![1, 2, 0]);
+    }
+
+    #[test]
+    fn non_finite_floats_and_pcts_are_treated_as_blank() {
+        let sheet = ExportSheet {
+            name: "NonFinite".into(),
+            subtitle: None,
+            columns: vec!["Metric".into()],
+            rows: vec![
+                vec![CellValue::Float(2.5)],
+                vec![CellValue::Float(f64::NAN)],
+                vec![CellValue::Pct(f64::INFINITY)],
+                vec![CellValue::Float(f64::NEG_INFINITY)],
+                vec![CellValue::Float(1.0)],
+                vec![CellValue::Empty],
+            ],
+        };
+
+        let mut is_empty = TableViewSpec::default();
+        is_empty.set_empty_filter(0, "Metric", true);
+        let empty_res = apply_table_view(&sheet, &is_empty);
+        assert_eq!(empty_res.matching_row_indices, vec![1, 2, 3, 5]);
+
+        let mut not_empty = TableViewSpec::default();
+        not_empty.set_empty_filter(0, "Metric", false);
+        let non_empty_res = apply_table_view(&sheet, &not_empty);
+        assert_eq!(non_empty_res.matching_row_indices, vec![0, 4]);
+
+        // Blanks (including NaN and Inf) always sort after finite values in both directions.
+        let mut sort_desc = TableViewSpec::default();
+        sort_desc.set_sort(0, "Metric", true);
+        let desc_res = apply_table_view(&sheet, &sort_desc);
+        assert_eq!(&desc_res.matching_row_indices[..2], &[0, 4]);
+    }
+
+    #[test]
+    fn unicode_case_folding_and_strict_empty_one_of_semantics() {
+        let sheet = ExportSheet {
+            name: "Cities".into(),
+            subtitle: None,
+            columns: vec!["City".into()],
+            rows: vec![
+                vec![CellValue::from("München")],
+                vec![CellValue::from("münchen")],
+                vec![CellValue::from("münchen")],
+                vec![CellValue::from("Foo")],
+                vec![CellValue::from("foo")],
+                vec![CellValue::from("(empty)")],
+                vec![CellValue::Empty],
+                vec![CellValue::from("   ")],
+            ],
+        };
+
+        // distinct_column_values buckets case-insensitively (Unicode), preferring highest frequency
+        // then lexicographical tie-break.
+        let distinct = distinct_column_values(&sheet, 0, 20);
+        assert_eq!(
+            distinct,
+            vec![
+                ("münchen".to_string(), 3),
+                (String::new(), 2),
+                ("Foo".to_string(), 2),
+                ("(empty)".to_string(), 1),
+            ]
+        );
+
+        // Literal "(empty)" in OneOf matches ONLY the literal "(empty)" cell, never blank cells.
+        let mut literal_empty = TableViewSpec::default();
+        literal_empty.set_one_of_filter(0, "City", vec![EMPTY_CELL_LABEL.to_string()]);
+        let literal_res = apply_table_view(&sheet, &literal_empty);
+        assert_eq!(literal_res.matching_row_indices, vec![5]);
+
+        // Empty string "" in OneOf matches ONLY blank cells, never literal "(empty)".
+        let mut blank_only = TableViewSpec::default();
+        blank_only.toggle_value_filter(0, "City", "");
+        let blank_res = apply_table_view(&sheet, &blank_only);
+        assert_eq!(blank_res.matching_row_indices, vec![6, 7]);
+        assert_eq!(
+            blank_only.column_filters[0].op.value_summary(),
+            EMPTY_CELL_LABEL
+        );
+
+        // Unicode case-folding in OneOf, Contains, search, and toggle_value_filter.
+        let mut spec = TableViewSpec::default();
+        spec.toggle_value_filter(0, "City", "MÜNCHEN");
+        assert_eq!(apply_table_view(&sheet, &spec).matching_row_indices, vec![0, 1, 2]);
+        spec.toggle_value_filter(0, "City", "münchen");
+        assert!(spec.column_filters.is_empty());
+
+        let mut contains_spec = TableViewSpec::default();
+        contains_spec.set_contains_filter(0, "City", "ÜNCH");
+        assert_eq!(
+            apply_table_view(&sheet, &contains_spec).matching_row_indices,
+            vec![0, 1, 2]
+        );
+
+        let search_spec = TableViewSpec {
+            search: "MÜNCHEN".to_string(),
+            ..TableViewSpec::default()
+        };
+        assert_eq!(
+            apply_table_view(&sheet, &search_spec).matching_row_indices,
+            vec![0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn companion_filters_csv_path_preserves_stems_and_non_utf8_bytes() {
+        assert_eq!(
+            companion_filters_csv_path(Path::new("/tmp/audit.csv")),
+            PathBuf::from("/tmp/audit-filters.csv")
+        );
+        assert_eq!(
+            companion_filters_csv_path(Path::new("audit.csv")),
+            PathBuf::from("audit-filters.csv")
+        );
+        assert_eq!(
+            companion_filters_csv_path(Path::new("")),
+            PathBuf::from("export-filters.csv")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let raw = OsStr::from_bytes(b"/tmp/report-\xff.csv");
+            let companion = companion_filters_csv_path(Path::new(raw));
+            assert_eq!(
+                companion.as_os_str().as_bytes(),
+                b"/tmp/report-\xff-filters.csv"
+            );
+        }
     }
 
     fn extract_zip_entry(zip: &[u8], target_name: &str) -> Option<String> {

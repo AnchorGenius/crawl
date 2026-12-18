@@ -26,6 +26,7 @@ mod theme;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 
@@ -33,14 +34,14 @@ use crawl_app_api::{
     ActivityLevel, ActivityLog, AppEvent, AppHandle, BridgeSimulation, CalloutAction,
     ChartExportKind, CloudSyncConfig, Command, ContentAnalysis, CorridorLinkSample, CrawlConfig,
     CrawlHub, CrawlPhase, CrawlPreset, ExportFormat, ExportSheet, InkwakePalette, IssueSeverity,
-    LinkStatusInfo, OpenHint, PageComparisonDelta, PageHistoryReport, PageInspectorData,
-    PageQuery, PageRow, PageSection, PageSlice, PaneSlot, PathHop, ReportExportResult,
-    ReportOptions, ReportRequest, ReportTarget, RunRecord, RunSilhouette, SamplePageSummary,
-    SortColumn, SoundingReport, StatusFilter, StructuredDataAnalysis, TableViewSpec,
-    TemplateContentBlueprint, TemplatePageOutlier, TemplateSchemaBlueprint,
-    TemplateSectionConsensus, VerifyReport, WorkspaceRoute, WorkspaceState, apply_table_view,
-    classify_url_template, detect_chrome_binary, is_pdf_export_available, sheet_url_ledger,
-    short_host_label,
+    LEDGER_EXPORT_LIMIT, LinkStatusInfo, OpenHint, OutliersKind, PageComparisonDelta,
+    PageHistoryReport, PageInspectorData, PageQuery, PageRow, PageSection, PageSlice, PaneSlot,
+    PathHop, ReportExportResult, ReportOptions, ReportRequest, ReportTarget, RunRecord,
+    RunSilhouette, SamplePageSummary, SortColumn, SoundingReport, StatusFilter,
+    StructuredDataAnalysis, TableViewSpec, TemplateContentBlueprint, TemplatePageOutlier,
+    TemplateSchemaBlueprint, TemplateSectionConsensus, VerifyReport, WorkspaceRoute,
+    WorkspaceState, apply_table_view, classify_url_template, detect_chrome_binary,
+    is_pdf_export_available, sheet_url_ledger, short_host_label,
 };
 use rune::{App, AppSpec, Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row, spacer};
 
@@ -1116,7 +1117,7 @@ impl State {
             sort: self.sort,
             descending: self.descending,
             offset: 0,
-            limit: 25_000,
+            limit: LEDGER_EXPORT_LIMIT,
             template_id: self.ledger_template_scope.clone(),
             issue_code: self.ledger_issue_scope.clone(),
             ..PageQuery::default()
@@ -1243,6 +1244,7 @@ impl State {
         self.hub_signals_corridor_links.clear();
         self.ledger_template_scope = None;
         self.ledger_issue_scope = None;
+        self.reset_table_views();
         self.bridge_sim = None;
         self.last_verify = None;
         if let Some(run) = self.runs.iter().find(|r| r.id == run_id) {
@@ -2117,69 +2119,17 @@ impl State {
                 }
             }
             CrawlHub::Outliers => {
-                let mut q = PageQuery {
-                    limit: 250,
-                    ..PageQuery::default()
+                let kind = match self.hub_outliers_mode {
+                    OutliersHubMode::Slow => OutliersKind::Slow,
+                    OutliersHubMode::Deep => OutliersKind::Deep,
+                    OutliersHubMode::Broken => OutliersKind::Broken,
+                    OutliersHubMode::Redirects => OutliersKind::Redirects,
+                    OutliersHubMode::Thin => OutliersKind::Thin,
+                    OutliersHubMode::MissingAlt => OutliersKind::MissingAlt,
                 };
-                match self.hub_outliers_mode {
-                    OutliersHubMode::Slow => {
-                        q.sort = SortColumn::ResponseTime;
-                        q.descending = true;
-                        q.min_ttfb_ms = Some(400);
-                    }
-                    OutliersHubMode::Deep => {
-                        q.sort = SortColumn::Depth;
-                        q.descending = true;
-                    }
-                    OutliersHubMode::Broken => {
-                        q.filter = StatusFilter::ClientError4xx;
-                        q.sort = SortColumn::Status;
-                        q.descending = true;
-                    }
-                    OutliersHubMode::Redirects => {
-                        q.only_redirects = true;
-                        q.sort = SortColumn::Status;
-                        q.descending = false;
-                    }
-                    OutliersHubMode::Thin => {
-                        q.filter = StatusFilter::Ok2xx;
-                        q.max_word_count = Some(300);
-                        q.sort = SortColumn::WordCount;
-                        q.descending = false;
-                    }
-                    OutliersHubMode::MissingAlt => {
-                        q.only_missing_alt = true;
-                        q.sort = SortColumn::Issues;
-                        q.descending = true;
-                    }
-                }
-                if let Ok(slice) = self.app.query_rows(run_id, &q) {
-                    if self.hub_outliers_mode == OutliersHubMode::Slow && slice.rows.is_empty() {
-                        q.min_ttfb_ms = None;
-                        if let Ok(fallback) = self.app.query_rows(run_id, &q) {
-                            self.hub_outliers_total = fallback.total_matching;
-                            self.hub_outliers_rows = fallback.rows;
-                        }
-                    } else if self.hub_outliers_mode == OutliersHubMode::Broken {
-                        let mut rows = slice.rows;
-                        let mut total = slice.total_matching;
-                        let q5 = PageQuery {
-                            filter: StatusFilter::ServerError5xx,
-                            sort: SortColumn::Status,
-                            descending: true,
-                            limit: 100,
-                            ..PageQuery::default()
-                        };
-                        if let Ok(s5) = self.app.query_rows(run_id, &q5) {
-                            total += s5.total_matching;
-                            rows.extend(s5.rows);
-                        }
-                        self.hub_outliers_total = total;
-                        self.hub_outliers_rows = rows;
-                    } else {
-                        self.hub_outliers_total = slice.total_matching;
-                        self.hub_outliers_rows = slice.rows;
-                    }
+                if let Ok(slice) = self.app.query_outliers(run_id, kind, 250) {
+                    self.hub_outliers_total = slice.total_matching;
+                    self.hub_outliers_rows = slice.rows;
                 }
             }
             CrawlHub::Signals => {
@@ -2249,10 +2199,23 @@ impl State {
             .unwrap_or_else(|| EMPTY_VIEW.get_or_init(TableViewSpec::default))
     }
 
+    fn reset_table_views(&mut self) {
+        self.table_views.clear();
+        self.table_filter_modal = None;
+        self.table_view_version = self.table_view_version.wrapping_add(1);
+        self.ledger_filter_sig = (u64::MAX, u64::MAX);
+    }
+
     fn bump_table_view(&mut self, table_key: &str) {
         self.table_view_version = self.table_view_version.wrapping_add(1);
         if table_key == "url-ledger" {
             self.refresh_ledger_filtered_indices();
+        }
+        let spec_snapshot = self.table_view_spec(table_key).clone();
+        if let Some(modal) = self.table_filter_modal.as_mut()
+            && modal.table_key == table_key
+        {
+            modal.refresh_live_counts(&spec_snapshot);
         }
     }
 
@@ -2279,14 +2242,14 @@ impl State {
         &mut self,
         table_key: String,
         title: String,
-        sheet: ExportSheet,
+        sheet: impl Into<Arc<ExportSheet>>,
         initial_col: usize,
     ) {
         let spec = self.table_view_spec(&table_key).clone();
         self.table_filter_modal = Some(table_ui::ActiveTableFilterModal::open(
             table_key,
             title,
-            sheet,
+            sheet.into(),
             initial_col,
             &spec,
         ));
@@ -2305,6 +2268,7 @@ impl State {
             let max_col = modal.sheet.columns.len().saturating_sub(1);
             modal.active_col = col_idx.min(max_col);
             modal.sync_column_inputs(&spec);
+            modal.refresh_column_cache();
         }
     }
 
@@ -2425,7 +2389,7 @@ impl State {
         self.bump_table_view(&table_key);
     }
 
-    pub fn apply_modal_numeric_range(&mut self) {
+    pub fn apply_modal_numeric_range(&mut self) -> bool {
         let Some((table_key, col_idx, col_name, min_txt, max_txt)) =
             self.table_filter_modal.as_ref().map(|m| {
                 (
@@ -2437,23 +2401,112 @@ impl State {
                 )
             })
         else {
-            return;
+            return true;
         };
         let min = if min_txt.is_empty() {
             None
         } else {
-            min_txt.parse::<f64>().ok()
+            match min_txt.parse::<f64>() {
+                Ok(v) if v.is_finite() => Some(v),
+                _ => {
+                    if let Some(m) = self.table_filter_modal.as_mut() {
+                        m.range_error = Some(format!(
+                            "Invalid Min value '{min_txt}': enter a number (existing filter kept)."
+                        ));
+                    }
+                    return false;
+                }
+            }
         };
         let max = if max_txt.is_empty() {
             None
         } else {
-            max_txt.parse::<f64>().ok()
+            match max_txt.parse::<f64>() {
+                Ok(v) if v.is_finite() => Some(v),
+                _ => {
+                    if let Some(m) = self.table_filter_modal.as_mut() {
+                        m.range_error = Some(format!(
+                            "Invalid Max value '{max_txt}': enter a number (existing filter kept)."
+                        ));
+                    }
+                    return false;
+                }
+            }
         };
+        if let Some(m) = self.table_filter_modal.as_mut() {
+            m.range_error = None;
+        }
         self.table_views
             .entry(table_key.clone())
             .or_default()
             .set_numeric_range(col_idx, &col_name, min, max);
         self.bump_table_view(&table_key);
+        true
+    }
+
+    /// Commits any pending search, contains, or numeric range edits typed into the filter modal
+    /// before closing it so clicking "Done" or "Apply & Close" never silently drops typed inputs.
+    pub fn commit_and_close_table_filter_modal(&mut self) {
+        let Some((table_key, active_col, is_numeric, search_txt, contains_txt, min_txt, max_txt)) =
+            self.table_filter_modal.as_ref().map(|m| {
+                (
+                    m.table_key.clone(),
+                    m.active_col,
+                    m.cached_col_is_numeric,
+                    m.search_input.text.trim().to_owned(),
+                    m.contains_input.text.trim().to_owned(),
+                    m.min_input.text.trim().to_owned(),
+                    m.max_input.text.trim().to_owned(),
+                )
+            })
+        else {
+            return;
+        };
+
+        let current_spec = self.table_view_spec(&table_key).clone();
+        if search_txt != current_spec.search.trim() {
+            self.apply_modal_global_search();
+        }
+
+        let existing_col_op = current_spec.column_filter(active_col).map(|cf| cf.op.clone());
+        let existing_contains = match &existing_col_op {
+            Some(crawl_app_api::ColumnFilterOp::Contains(q)) => Some(q.trim().to_owned()),
+            _ => None,
+        };
+        if !contains_txt.is_empty() {
+            if existing_contains.as_deref() != Some(contains_txt.as_str()) {
+                self.apply_modal_contains_filter();
+            }
+        } else if existing_contains.is_some() {
+            self.apply_modal_contains_filter();
+        }
+
+        if is_numeric {
+            let (existing_min, existing_max) = match &existing_col_op {
+                Some(crawl_app_api::ColumnFilterOp::NumericRange { min, max }) => (*min, *max),
+                _ => (None, None),
+            };
+            let existing_range_present = existing_min.is_some() || existing_max.is_some();
+            let typed_range_present = !min_txt.is_empty() || !max_txt.is_empty();
+            if typed_range_present {
+                let parsed_min = min_txt.parse::<f64>().ok();
+                let parsed_max = max_txt.parse::<f64>().ok();
+                let same_as_existing = existing_range_present
+                    && ((min_txt.is_empty() && existing_min.is_none())
+                        || (parsed_min.is_some()
+                            && existing_min.is_some_and(|e| (e - parsed_min.unwrap()).abs() < 1e-6)))
+                    && ((max_txt.is_empty() && existing_max.is_none())
+                        || (parsed_max.is_some()
+                            && existing_max.is_some_and(|e| (e - parsed_max.unwrap()).abs() < 1e-6)));
+                if !same_as_existing && !self.apply_modal_numeric_range() {
+                    return;
+                }
+            } else if existing_range_present && contains_txt.is_empty() {
+                self.apply_modal_numeric_range();
+            }
+        }
+
+        self.table_filter_modal = None;
     }
 
     pub fn trigger_chart_export(&mut self, kind: ChartExportKind, format: ExportFormat) {
@@ -2749,6 +2802,7 @@ impl State {
                 self.template_schema_blueprints.clear();
                 self.reset_schema_ui_state();
                 self.outlink_filter = OutlinkFilter::All;
+                self.reset_table_views();
                 self.bridge_sim = None;
                 self.last_verify = None;
                 self.running = true;
@@ -3009,7 +3063,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 response_time_ms,
                 error,
             } => {
-                s.active_run_id = Some(run_id);
+                if s.active_run_id.is_none() || s.active_run_id == Some(run_id) {
+                    s.active_run_id = Some(run_id);
+                }
                 s.live_crawl.run_id = Some(run_id);
                 s.live_crawl.pages_crawled = pages_crawled;
                 s.live_crawl.pages_failed = pages_failed;
@@ -6298,5 +6354,84 @@ mod tests {
         assert!(rt.find("live-crawl-hero").is_none());
         assert!(rt.find("live-crawl-banner").is_none());
         assert!(rt.find("sounding-canvas-pane").is_some());
+    }
+
+    #[test]
+    fn filter_modal_commits_typed_inputs_preserves_range_on_invalid_text_and_resets_on_run_switch() {
+        let mut rt = Runtime::new(
+            State::seeded_sounding(false, false),
+            view,
+            (1360.0, 860.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+
+        let sheet = crawl_app_api::sheet_templates(&rt.state.sounding);
+        rt.update(|s, tx| {
+            s.open_table_filter_modal(
+                "hub-templates".into(),
+                "Templates Directory".into(),
+                sheet,
+                4, // Avg TTFB (ms) - numeric column
+            );
+            if let Some(m) = s.table_filter_modal.as_mut() {
+                m.search_input.replace_text("products");
+                m.min_input.replace_text("100");
+                m.max_input.replace_text("500");
+            }
+            // M3: Apply & Close commits pending search + numeric range without separate Apply clicks.
+            s.commit_and_close_table_filter_modal();
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.table_filter_modal.is_none());
+        let spec = rt.state.table_view_spec("hub-templates");
+        assert_eq!(spec.search, "products");
+        assert!(matches!(
+            spec.column_filter(4).map(|f| &f.op),
+            Some(crawl_app_api::ColumnFilterOp::NumericRange {
+                min: Some(lo),
+                max: Some(hi)
+            }) if (*lo - 100.0).abs() < 1e-6 && (*hi - 500.0).abs() < 1e-6
+        ));
+
+        // L7: Entering invalid non-numeric range text keeps modal open with error and preserves range.
+        let sheet2 = crawl_app_api::sheet_templates(&rt.state.sounding);
+        rt.update(|s, tx| {
+            s.open_table_filter_modal(
+                "hub-templates".into(),
+                "Templates Directory".into(),
+                sheet2,
+                4,
+            );
+            if let Some(m) = s.table_filter_modal.as_mut() {
+                m.min_input.replace_text("not-a-number");
+            }
+            s.commit_and_close_table_filter_modal();
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.table_filter_modal.is_some());
+        assert!(
+            rt.state
+                .table_filter_modal
+                .as_ref()
+                .and_then(|m| m.range_error.as_ref())
+                .is_some()
+        );
+        assert!(rt.state.table_view_spec("hub-templates").column_filter(4).is_some());
+
+        // L2: Switching runs clears table_views and closes any open filter modal.
+        let run_id = rt.state.active_run_id.expect("active run");
+        rt.update(|s, tx| {
+            s.select_run(run_id);
+            tx.instant();
+        });
+        assert!(rt.state.table_filter_modal.is_none());
+        assert!(rt.state.table_views.is_empty());
     }
 }

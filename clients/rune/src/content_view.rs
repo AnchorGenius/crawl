@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crawl_app_api::{
     ChartExportKind, ChunkFitness, ContentAnalysis, ContentLint, ContentLintSeverity,
     ContentSection, InkwakePalette, OpenHint, PageInspectorData, PaneSlot, SectionLink, TermSignal,
@@ -440,7 +442,7 @@ fn content_flow_minimap_card(
     p: InkwakePalette,
     vp: ViewportLayout,
 ) -> El {
-    let sheet = sheet_page_content_sections(Some(ca));
+    let sheet = Arc::new(sheet_page_content_sections(Some(ca)));
     let spec = s.table_view_spec("page-content-sections");
     let filtered = apply_table_view(&sheet, spec);
     let key_prefix = pane_key_prefix("exp-page-content", "exp-page-content-sec", pane);
@@ -770,7 +772,7 @@ fn content_linked_targets_card(
     let int_count = flat_links.iter().filter(|l| l.is_internal).count();
     let ext_count = total_links.saturating_sub(int_count);
 
-    let sheet = sheet_page_editorial_links(Some(ca));
+    let sheet = Arc::new(sheet_page_editorial_links(Some(ca)));
     let spec = s.table_view_spec("page-editorial-links");
     let filtered = apply_table_view(&sheet, spec);
     let key_prefix = pane_key_prefix(
@@ -1232,7 +1234,7 @@ fn content_lints_card(
     p: InkwakePalette,
     vp: ViewportLayout,
 ) -> El {
-    let sheet = sheet_page_content_lints(Some(ca));
+    let sheet = Arc::new(sheet_page_content_lints(Some(ca)));
     let spec = s.table_view_spec("page-content-lints");
     let filtered = apply_table_view(&sheet, spec);
     let key_prefix = pane_key_prefix(
@@ -1417,7 +1419,7 @@ fn content_terms_card(
         1
     };
 
-    let sheet = sheet_page_top_terms(Some(ca));
+    let sheet = Arc::new(sheet_page_top_terms(Some(ca)));
     let spec = s.table_view_spec("page-top-terms");
     let filtered = apply_table_view(&sheet, spec);
     let key_prefix = pane_key_prefix("exp-page-top-terms", "exp-page-top-terms-sec", pane);
@@ -1930,7 +1932,7 @@ fn content_outline_tree(
     p: InkwakePalette,
     vp: ViewportLayout,
 ) -> El {
-    let sheet = sheet_page_content_sections(Some(ca));
+    let sheet = Arc::new(sheet_page_content_sections(Some(ca)));
     let spec = s.table_view_spec("page-content-sections");
     let filtered = apply_table_view(&sheet, spec);
     let outline_key_prefix = pane_key_prefix(

@@ -47,8 +47,8 @@ pub use schema_types::{
 pub use schema_validate::{diff_structured_data, validate_structured_data};
 pub use sitemap::{ParsedSitemap, decode_sitemap_bytes, decode_xml_entities, parse_sitemap_xml};
 pub use types::{
-    CrawlConfig, CrawlPhase, CrawlPreset, CrawlProgressEvent, CrawledPage, ExtractedLink,
-    IssueSeverity, PageIssue, RedirectHop,
+    CrawlConfig, CrawlPhase, CrawlPreset, CrawlProgressEvent, CrawledPage,
+    DEFAULT_CRAWL_USER_AGENT, ExtractedLink, IssueSeverity, PageIssue, RedirectHop,
 };
 
 #[cfg(test)]
@@ -365,6 +365,13 @@ mod tests {
         assert!(!defaults.render_js);
         assert_eq!(defaults.matching_preset(), Some(CrawlPreset::Conservative));
         assert!(defaults.profile_summary().contains("Conservative"));
+        assert_eq!(defaults.user_agent, DEFAULT_CRAWL_USER_AGENT);
+        assert_eq!(DEFAULT_CRAWL_USER_AGENT, DEFAULT_PROBE_USER_AGENT);
+        assert!(
+            defaults
+                .user_agent
+                .contains(concat!("AnchorGeniusCrawl/", env!("CARGO_PKG_VERSION")))
+        );
 
         let start = spawn_fixture_site().await;
         let mut cfg = CrawlConfig::new(&start);

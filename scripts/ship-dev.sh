@@ -150,7 +150,7 @@ case "$TARGET_MODE" in
         {
           ag-crawl-dev = pkgs.stdenvNoCC.mkDerivation {
             pname = "ag-crawl-dev";
-            version = "0.2.0-dev";
+            version = "0.3.0-dev";
             src = self;
             dontUnpack = true;
 

@@ -12,7 +12,7 @@ use crawl_export::{
     StackedBarChartSpec, StackedBarSeries,
 };
 use crawl_store::{
-    CorridorLinkSample, CrawlStore, DEPTH_LABELS, LinkStatusInfo, PageHistoryReport,
+    CorridorLinkSample, CrawlStore, DEPTH_LABELS, LinkStatusInfo, OutliersKind, PageHistoryReport,
     PageInspectorData, PageQuery, PageRow, RootCause, SamplePageSummary, SortColumn,
     SoundingReport, StatusFilter, TemplateColumn, VerdictTone, format_unix_ms_short,
     human_issue_label,
@@ -24,6 +24,8 @@ use crate::workspace::{short_host_label, short_url_path};
 use crate::AppError;
 
 const MAX_EXPORT_ROWS: usize = 10_000;
+/// Maximum rows exported by `ChartExportKind::UrlLedger`, matching the UI Scoped URL Ledger cap.
+pub const LEDGER_EXPORT_LIMIT: usize = 25_000;
 const REPORT_URL_TABLE_LIMIT: usize = 500;
 const STACKED_TOP_TEMPLATES: usize = 6;
 
@@ -68,6 +70,10 @@ pub enum ChartExportKind {
     UrlLedger {
         template_scope: Option<String>,
         issue_scope: Option<String>,
+        #[serde(default)]
+        status_filter: StatusFilter,
+        #[serde(default)]
+        search: Option<String>,
     },
     TemplateContentBlueprint {
         template_id: String,
@@ -163,6 +169,8 @@ impl ChartExportKind {
             Self::UrlLedger {
                 template_scope,
                 issue_scope,
+                status_filter,
+                ..
             } => {
                 let mut parts = vec!["url-ledger".to_string()];
                 if let Some(tpl) = template_scope
@@ -178,6 +186,9 @@ impl ChartExportKind {
                     .filter(|s| !s.is_empty())
                 {
                     parts.push(slugify_segment(issue));
+                }
+                if let Some(slug) = status_filter_slug(*status_filter) {
+                    parts.push(slug.to_string());
                 }
                 parts.join("-")
             }
@@ -244,6 +255,8 @@ impl ChartExportKind {
             Self::UrlLedger {
                 template_scope,
                 issue_scope,
+                status_filter,
+                search,
             } => {
                 let mut scopes = Vec::new();
                 if let Some(tpl) = template_scope
@@ -259,6 +272,12 @@ impl ChartExportKind {
                     .filter(|s| !s.is_empty())
                 {
                     scopes.push(human_issue_label(issue));
+                }
+                if let Some(lbl) = status_filter_label(*status_filter) {
+                    scopes.push(lbl.to_string());
+                }
+                if let Some(q) = search.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    scopes.push(format!("\"{q}\""));
                 }
                 if scopes.is_empty() {
                     "URL Ledger".to_string()
@@ -290,6 +309,33 @@ impl ChartExportKind {
             Self::PageInlinks { .. } => "Incoming Links".to_string(),
             Self::PageOutlinks { .. } => "Outgoing Links".to_string(),
             Self::PageHistory { .. } => "Page Crawl History".to_string(),
+        }
+    }
+
+    /// Return the corresponding canonical `OutliersKind` for the 6 hub outlier export variants.
+    #[must_use]
+    pub fn outliers_kind(&self) -> Option<OutliersKind> {
+        match self {
+            Self::OutliersSlow => Some(OutliersKind::Slow),
+            Self::OutliersDeep => Some(OutliersKind::Deep),
+            Self::OutliersBroken => Some(OutliersKind::Broken),
+            Self::OutliersRedirects => Some(OutliersKind::Redirects),
+            Self::OutliersThin => Some(OutliersKind::Thin),
+            Self::OutliersMissingAlt => Some(OutliersKind::MissingAlt),
+            _ => None,
+        }
+    }
+}
+
+impl From<OutliersKind> for ChartExportKind {
+    fn from(kind: OutliersKind) -> Self {
+        match kind {
+            OutliersKind::Slow => Self::OutliersSlow,
+            OutliersKind::Deep => Self::OutliersDeep,
+            OutliersKind::Broken => Self::OutliersBroken,
+            OutliersKind::Redirects => Self::OutliersRedirects,
+            OutliersKind::Thin => Self::OutliersThin,
+            OutliersKind::MissingAlt => Self::OutliersMissingAlt,
         }
     }
 }
@@ -388,60 +434,33 @@ pub fn build_chart_sheet(
             Ok(sheet_root_causes(&sounding))
         }
         ChartExportKind::OutliersSlow => {
-            let slice = store.query_pages(
-                run_id,
-                &PageQuery {
-                    sort: SortColumn::ResponseTime,
-                    descending: true,
-                    limit: MAX_EXPORT_ROWS,
-                    ..Default::default()
-                },
-            )?;
+            let slice = store.query_outliers(run_id, OutliersKind::Slow, MAX_EXPORT_ROWS)?;
+            let subtitle = if !slice.rows.is_empty()
+                && slice.rows.iter().all(|r| r.response_time_ms >= 400)
+            {
+                format!(
+                    "{} slow pages (>=400ms TTFB, slowest first)",
+                    slice.rows.len()
+                )
+            } else {
+                format!("{} pages ordered slowest TTFB first", slice.rows.len())
+            };
             Ok(sheet_outliers_pages(
                 &kind.display_label(),
-                Some(format!("{} pages ordered slowest TTFB first", slice.rows.len())),
+                Some(subtitle),
                 &slice.rows,
             ))
         }
         ChartExportKind::OutliersDeep => {
-            let critical_by_id = load_critical_counts(store, run_id)?;
-            let mut buckets = store.list_pages_by_depth_buckets(run_id, None, MAX_EXPORT_ROWS)?;
-            let mut seen: HashSet<i64> = HashSet::new();
-            let mut rows = Vec::new();
-            for bucket in [5usize, 4, 3] {
-                let pages = std::mem::take(&mut buckets[bucket]);
-                for page in pages {
-                    if !seen.insert(page.page_id) {
-                        continue;
-                    }
-                    let critical = critical_by_id.get(&page.page_id).copied().unwrap_or(0);
-                    rows.push(outlier_table_row(
-                        page.status_code,
-                        page.url,
-                        page.depth,
-                        page.response_time_ms,
-                        page.word_count,
-                        page.issues_count,
-                        critical,
-                        page.title,
-                    ));
-                    if rows.len() >= MAX_EXPORT_ROWS {
-                        break;
-                    }
-                }
-                if rows.len() >= MAX_EXPORT_ROWS {
-                    break;
-                }
-            }
-            Ok(ExportSheet {
-                name: kind.display_label(),
-                subtitle: Some(format!(
-                    "{} deep (D3+) or unlinked (SHELF) pages",
-                    rows.len()
+            let slice = store.query_outliers(run_id, OutliersKind::Deep, MAX_EXPORT_ROWS)?;
+            Ok(sheet_outliers_pages(
+                &kind.display_label(),
+                Some(format!(
+                    "{} deep / unlinked pages (deepest first)",
+                    slice.rows.len()
                 )),
-                columns: outlier_columns(),
-                rows,
-            })
+                &slice.rows,
+            ))
         }
         ChartExportKind::OutliersIssues => {
             let slice = store.query_pages(
@@ -461,65 +480,26 @@ pub fn build_chart_sheet(
             ))
         }
         ChartExportKind::OutliersBroken => {
-            let s5 = store.query_pages(
-                run_id,
-                &PageQuery {
-                    filter: StatusFilter::ServerError5xx,
-                    sort: SortColumn::Status,
-                    descending: true,
-                    limit: MAX_EXPORT_ROWS,
-                    ..Default::default()
-                },
-            )?;
-            let s4 = store.query_pages(
-                run_id,
-                &PageQuery {
-                    filter: StatusFilter::ClientError4xx,
-                    sort: SortColumn::Status,
-                    descending: true,
-                    limit: MAX_EXPORT_ROWS,
-                    ..Default::default()
-                },
-            )?;
-            let mut rows = s5.rows;
-            rows.extend(s4.rows);
-            rows.sort_by(|a, b| b.status_code.cmp(&a.status_code).then_with(|| a.id.cmp(&b.id)));
-            rows.truncate(MAX_EXPORT_ROWS);
+            let slice = store.query_outliers(run_id, OutliersKind::Broken, MAX_EXPORT_ROWS)?;
             Ok(sheet_outliers_pages(
                 &kind.display_label(),
-                Some(format!("{} broken (4xx/5xx) pages", rows.len())),
-                &rows,
+                Some(format!("{} broken (4xx/5xx) pages", slice.rows.len())),
+                &slice.rows,
             ))
         }
         ChartExportKind::OutliersRedirects => {
-            let slice = store.query_pages(
-                run_id,
-                &PageQuery {
-                    only_redirects: true,
-                    sort: SortColumn::Status,
-                    descending: false,
-                    limit: MAX_EXPORT_ROWS,
-                    ..Default::default()
-                },
-            )?;
+            let slice = store.query_outliers(run_id, OutliersKind::Redirects, MAX_EXPORT_ROWS)?;
             Ok(sheet_outliers_pages(
                 &kind.display_label(),
-                Some(format!("{} redirected pages (3xx or multi-hop)", slice.rows.len())),
+                Some(format!(
+                    "{} redirected pages (3xx or multi-hop)",
+                    slice.rows.len()
+                )),
                 &slice.rows,
             ))
         }
         ChartExportKind::OutliersThin => {
-            let slice = store.query_pages(
-                run_id,
-                &PageQuery {
-                    filter: StatusFilter::Ok2xx,
-                    max_word_count: Some(300),
-                    sort: SortColumn::WordCount,
-                    descending: false,
-                    limit: MAX_EXPORT_ROWS,
-                    ..Default::default()
-                },
-            )?;
+            let slice = store.query_outliers(run_id, OutliersKind::Thin, MAX_EXPORT_ROWS)?;
             Ok(sheet_outliers_pages(
                 &kind.display_label(),
                 Some(format!(
@@ -530,16 +510,7 @@ pub fn build_chart_sheet(
             ))
         }
         ChartExportKind::OutliersMissingAlt => {
-            let slice = store.query_pages(
-                run_id,
-                &PageQuery {
-                    only_missing_alt: true,
-                    sort: SortColumn::Issues,
-                    descending: true,
-                    limit: MAX_EXPORT_ROWS,
-                    ..Default::default()
-                },
-            )?;
+            let slice = store.query_outliers(run_id, OutliersKind::MissingAlt, MAX_EXPORT_ROWS)?;
             Ok(sheet_outliers_pages(
                 &kind.display_label(),
                 Some(format!(
@@ -588,18 +559,23 @@ pub fn build_chart_sheet(
         ChartExportKind::UrlLedger {
             template_scope,
             issue_scope,
+            status_filter,
+            search,
         } => {
             let slice = store.query_pages(
                 run_id,
                 &PageQuery {
+                    search: search.clone().unwrap_or_default(),
+                    filter: *status_filter,
                     template_id: template_scope.clone(),
                     issue_code: issue_scope.clone(),
-                    limit: MAX_EXPORT_ROWS,
+                    limit: LEDGER_EXPORT_LIMIT,
                     ..Default::default()
                 },
             )?;
             let mut sheet =
                 sheet_url_ledger(template_scope.as_deref(), issue_scope.as_deref(), &slice.rows);
+            sheet.name = kind.display_label();
             sheet.subtitle = Some(format!(
                 "{} of {} matching URLs (Run #{run_id})",
                 sheet.rows.len(),
@@ -1621,52 +1597,28 @@ fn build_page_report(
 /// Build the Click Depth Architecture sheet (`D0..D4+`, `SHELF`, totals, averages, share).
 #[must_use]
 pub fn sheet_click_depth(sounding: &SoundingReport) -> ExportSheet {
-    let mut rows = Vec::with_capacity(sounding.templates.len() + 1);
-    let mut totals = [0usize; 6];
-    let mut total_pages = 0usize;
-    let mut weighted_depth_sum = 0.0f64;
-
-    for tpl in &sounding.templates {
-        let mut counts = [0usize; 6];
-        for (idx, cell) in tpl.depth_cells.iter().enumerate() {
-            counts[idx] = cell.total;
-            totals[idx] += cell.total;
-        }
-        total_pages += tpl.total_pages;
-        weighted_depth_sum += f64::from(tpl.avg_depth) * (tpl.total_pages as f64);
-
-        rows.push(vec![
-            CellValue::Text(tpl.label.clone()),
-            CellValue::Int(counts[0] as i64),
-            CellValue::Int(counts[1] as i64),
-            CellValue::Int(counts[2] as i64),
-            CellValue::Int(counts[3] as i64),
-            CellValue::Int(counts[4] as i64),
-            CellValue::Int(counts[5] as i64),
-            CellValue::Int(tpl.total_pages as i64),
-            CellValue::Float(f64::from(tpl.avg_depth)),
-            CellValue::Pct(f64::from(tpl.share_of_site) * 100.0),
-        ]);
-    }
-
-    let site_avg_depth = if total_pages > 0 {
-        weighted_depth_sum / total_pages as f64
-    } else {
-        0.0
-    };
-    let site_share = if total_pages > 0 { 100.0 } else { 0.0 };
-    rows.push(vec![
-        CellValue::Text("Site Total".to_string()),
-        CellValue::Int(totals[0] as i64),
-        CellValue::Int(totals[1] as i64),
-        CellValue::Int(totals[2] as i64),
-        CellValue::Int(totals[3] as i64),
-        CellValue::Int(totals[4] as i64),
-        CellValue::Int(totals[5] as i64),
-        CellValue::Int(total_pages as i64),
-        CellValue::Float(site_avg_depth),
-        CellValue::Pct(site_share),
-    ]);
+    let rows = sounding
+        .templates
+        .iter()
+        .map(|tpl| {
+            let mut counts = [0usize; 6];
+            for (idx, cell) in tpl.depth_cells.iter().enumerate() {
+                counts[idx] = cell.total;
+            }
+            vec![
+                CellValue::Text(tpl.label.clone()),
+                CellValue::Int(counts[0] as i64),
+                CellValue::Int(counts[1] as i64),
+                CellValue::Int(counts[2] as i64),
+                CellValue::Int(counts[3] as i64),
+                CellValue::Int(counts[4] as i64),
+                CellValue::Int(counts[5] as i64),
+                CellValue::Int(tpl.total_pages as i64),
+                CellValue::Float(f64::from(tpl.avg_depth)),
+                CellValue::Pct(f64::from(tpl.share_of_site) * 100.0),
+            ]
+        })
+        .collect();
 
     ExportSheet {
         name: "Click Depth Architecture".to_string(),
@@ -1697,6 +1649,7 @@ pub fn sheet_templates(sounding: &SoundingReport) -> ExportSheet {
         .templates
         .iter()
         .map(|tpl| {
+            let health_score = template_health_score(tpl).round().clamp(0.0, 100.0) as i64;
             vec![
                 CellValue::Text(tpl.label.clone()),
                 CellValue::Int(tpl.total_pages as i64),
@@ -1712,6 +1665,7 @@ pub fn sheet_templates(sounding: &SoundingReport) -> ExportSheet {
                 CellValue::Pct(f64::from(tpl.contract.canonical_ok_pct)),
                 CellValue::Pct(f64::from(tpl.contract.schema_ok_pct)),
                 CellValue::Pct(f64::from(tpl.contract.alt_text_ok_pct)),
+                CellValue::Int(health_score),
             ]
         })
         .collect();
@@ -1739,6 +1693,7 @@ pub fn sheet_templates(sounding: &SoundingReport) -> ExportSheet {
             "Canonical OK %".to_string(),
             "Schema OK %".to_string(),
             "Alt Text OK %".to_string(),
+            "Health Score".to_string(),
         ],
         rows,
     }
@@ -2037,6 +1992,8 @@ pub fn sheet_url_ledger(
     let name = ChartExportKind::UrlLedger {
         template_scope: template_scope.map(str::to_string),
         issue_scope: issue_scope.map(str::to_string),
+        status_filter: StatusFilter::All,
+        search: None,
     }
     .display_label();
     let data = rows
@@ -2589,17 +2546,29 @@ pub fn sheet_page_schema_entities(sd: Option<&StructuredDataAnalysis>) -> Export
                     } else {
                         ent.primary_type.clone()
                     };
+                    let prop_issues = ent
+                        .properties
+                        .iter()
+                        .filter(|pr| pr.status != crawl_engine::SchemaPropStatus::Ok)
+                        .count();
+                    let status_label = match ent.status {
+                        crawl_engine::SchemaEntityStatus::Invalid => "Invalid",
+                        crawl_engine::SchemaEntityStatus::Warnings => "Warnings",
+                        _ if prop_issues > 0 => "Warnings",
+                        _ => schema_entity_status_label(ent.status),
+                    };
                     vec![
                         CellValue::Text(ent.syntax.label().to_string()),
                         CellValue::Text(schema_type),
                         CellValue::Int(i64::from(ent.depth)),
                         opt_text(ent.parent_property.clone()),
-                        CellValue::Text(schema_entity_status_label(ent.status).to_string()),
+                        CellValue::Text(status_label.to_string()),
                         CellValue::Int(i64::from(ent.required_present)),
                         CellValue::Int(i64::from(ent.required_total)),
                         CellValue::Int(i64::from(ent.recommended_present)),
                         CellValue::Int(i64::from(ent.recommended_total)),
                         CellValue::Int(ent.properties.len() as i64),
+                        CellValue::Int(prop_issues as i64),
                     ]
                 })
                 .collect();
@@ -2635,6 +2604,7 @@ pub fn sheet_page_schema_entities(sd: Option<&StructuredDataAnalysis>) -> Export
             "Recommended Present".to_string(),
             "Recommended Total".to_string(),
             "Properties Count".to_string(),
+            "Property Issues".to_string(),
         ],
         rows,
     }
@@ -3221,22 +3191,26 @@ fn resolve_run_metadata(
     }
 }
 
-fn load_critical_counts(
-    store: &CrawlStore,
-    run_id: i64,
-) -> Result<HashMap<i64, usize>, AppError> {
-    let slice = store.query_pages(
-        run_id,
-        &PageQuery {
-            limit: MAX_EXPORT_ROWS,
-            ..Default::default()
-        },
-    )?;
-    Ok(slice
-        .rows
-        .into_iter()
-        .map(|r| (r.id, r.critical_count))
-        .collect())
+fn status_filter_slug(filter: StatusFilter) -> Option<&'static str> {
+    match filter {
+        StatusFilter::All => None,
+        StatusFilter::Ok2xx => Some("2xx"),
+        StatusFilter::Redirect3xx => Some("3xx"),
+        StatusFilter::ClientError4xx => Some("4xx"),
+        StatusFilter::ServerError5xx => Some("5xx"),
+        StatusFilter::WithIssues => Some("issues"),
+    }
+}
+
+fn status_filter_label(filter: StatusFilter) -> Option<&'static str> {
+    match filter {
+        StatusFilter::All => None,
+        StatusFilter::Ok2xx => Some("2xx OK"),
+        StatusFilter::Redirect3xx => Some("3xx Redirects"),
+        StatusFilter::ClientError4xx => Some("4xx Client Errors"),
+        StatusFilter::ServerError5xx => Some("5xx Server Errors"),
+        StatusFilter::WithIssues => Some("With Issues"),
+    }
 }
 
 fn outlier_columns() -> Vec<String> {
@@ -3579,6 +3553,7 @@ mod tests {
         let app = AppHandle::open_in_memory().expect("open in memory");
         let sounding_run = app.seed_sounding_demo_run(true).expect("seed sounding");
 
+        let sounding = app.sounding_report(sounding_run, None).expect("sounding");
         let click_depth = app
             .build_chart_sheet(sounding_run, &ChartExportKind::ClickDepth)
             .expect("click depth sheet");
@@ -3597,17 +3572,25 @@ mod tests {
                 "Share %"
             ]
         );
-        assert!(click_depth.rows.len() >= 2);
-        assert_eq!(
-            click_depth.rows.last().and_then(|r| r.first()),
-            Some(&CellValue::Text("Site Total".to_string()))
+        assert_eq!(click_depth.rows.len(), sounding.templates.len());
+        assert!(
+            !click_depth
+                .rows
+                .iter()
+                .any(|r| r.first() == Some(&CellValue::Text("Site Total".to_string()))),
+            "sheet_click_depth must not include synthetic Site Total row"
         );
 
         let templates = app
             .build_chart_sheet(sounding_run, &ChartExportKind::Templates)
             .expect("templates sheet");
-        assert_eq!(templates.columns.len(), 14);
-        assert!(!templates.rows.is_empty());
+        assert_eq!(templates.columns.len(), 15);
+        assert_eq!(templates.columns[14], "Health Score");
+        assert_eq!(templates.rows.len(), sounding.templates.len());
+        for (row, tpl) in templates.rows.iter().zip(&sounding.templates) {
+            let expected = template_health_score(tpl).round().clamp(0.0, 100.0) as i64;
+            assert_eq!(row[14], CellValue::Int(expected));
+        }
 
         let root_causes = app
             .build_chart_sheet(sounding_run, &ChartExportKind::RootCauses)
@@ -3698,7 +3681,8 @@ mod tests {
                 "Required Total",
                 "Recommended Present",
                 "Recommended Total",
-                "Properties Count"
+                "Properties Count",
+                "Property Issues"
             ]
         );
         assert!(!schema_entities.rows.is_empty());
@@ -3771,6 +3755,8 @@ mod tests {
                 &ChartExportKind::UrlLedger {
                     template_scope: Some("/software/*".to_string()),
                     issue_scope: None,
+                    status_filter: StatusFilter::All,
+                    search: None,
                 },
             )
             .expect("url ledger");
@@ -4569,6 +4555,8 @@ mod tests {
         let kind = ChartExportKind::UrlLedger {
             template_scope: None,
             issue_scope: None,
+            status_filter: StatusFilter::All,
+            search: None,
         };
         let full_sheet = app.build_chart_sheet(run_id, &kind).expect("full sheet");
         assert!(full_sheet.rows.len() >= 10);
@@ -4645,5 +4633,234 @@ mod tests {
         assert_eq!(unf_res.companion_filter_path, None);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn url_ledger_export_supports_status_filter_search_serde_compat_and_25k_limit() {
+        use crawl_export::TableViewSpec;
+
+        assert_eq!(LEDGER_EXPORT_LIMIT, 25_000);
+
+        // Serde backwards compatibility: legacy payloads without status_filter/search deserialize cleanly.
+        let legacy_json = r#"{"UrlLedger":{"template_scope":"/products/*","issue_scope":null}}"#;
+        let parsed: ChartExportKind =
+            serde_json::from_str(legacy_json).expect("deserialize legacy UrlLedger");
+        assert_eq!(
+            parsed,
+            ChartExportKind::UrlLedger {
+                template_scope: Some("/products/*".to_string()),
+                issue_scope: None,
+                status_filter: StatusFilter::All,
+                search: None,
+            }
+        );
+
+        let app = AppHandle::open_in_memory().expect("open in memory");
+        let run_id = app.seed_sounding_demo_run(false).expect("seed sounding");
+
+        let urls_of = |sheet: &ExportSheet| -> Vec<String> {
+            sheet
+                .rows
+                .iter()
+                .map(|r| match &r[1] {
+                    CellValue::Text(u) => u.clone(),
+                    other => panic!("expected URL text, got {other:?}"),
+                })
+                .collect()
+        };
+
+        // Ok2xx excludes 200-with-redirect-hops (/promo/winter-clearance, /promo/spring-outlet) and 404.
+        let ok_kind = ChartExportKind::UrlLedger {
+            template_scope: None,
+            issue_scope: None,
+            status_filter: StatusFilter::Ok2xx,
+            search: None,
+        };
+        assert_eq!(ok_kind.suggested_slug(), "url-ledger-2xx");
+        let ok_sheet = app.build_chart_sheet(run_id, &ok_kind).expect("ok2xx sheet");
+        let ok_urls = urls_of(&ok_sheet);
+        assert!(!ok_urls.is_empty());
+        assert!(
+            !ok_urls.iter().any(|u| u.contains("/promo/")),
+            "Ok2xx must exclude redirected 200s: {ok_urls:?}"
+        );
+        assert!(
+            !ok_urls.iter().any(|u| u.contains("legacy-marathon-checklist")),
+            "Ok2xx must exclude 404 pages: {ok_urls:?}"
+        );
+
+        // Redirect3xx matches SQL query_rows 1:1 (includes redirected 200-with-hops).
+        let redir_kind = ChartExportKind::UrlLedger {
+            template_scope: None,
+            issue_scope: None,
+            status_filter: StatusFilter::Redirect3xx,
+            search: None,
+        };
+        assert_eq!(redir_kind.suggested_slug(), "url-ledger-3xx");
+        let redir_sheet = app
+            .build_chart_sheet(run_id, &redir_kind)
+            .expect("redirect3xx sheet");
+        let redir_sql = app
+            .query_rows(
+                run_id,
+                &PageQuery {
+                    filter: StatusFilter::Redirect3xx,
+                    limit: LEDGER_EXPORT_LIMIT,
+                    ..Default::default()
+                },
+            )
+            .expect("sql redir");
+        assert_eq!(
+            urls_of(&redir_sheet),
+            redir_sql.rows.into_iter().map(|r| r.url).collect::<Vec<_>>()
+        );
+        assert_eq!(redir_sheet.rows.len(), 2);
+
+        // SQL toolbar search matches title/h1/url AND composes with TableViewSpec search/filters.
+        let search_kind = ChartExportKind::UrlLedger {
+            template_scope: None,
+            issue_scope: None,
+            status_filter: StatusFilter::Ok2xx,
+            search: Some("Runner".to_string()),
+        };
+        let search_sheet = app
+            .build_chart_sheet(run_id, &search_kind)
+            .expect("search sheet");
+        let search_sql = app
+            .query_rows(
+                run_id,
+                &PageQuery {
+                    filter: StatusFilter::Ok2xx,
+                    search: "Runner".to_string(),
+                    limit: LEDGER_EXPORT_LIMIT,
+                    ..Default::default()
+                },
+            )
+            .expect("sql search");
+        assert_eq!(
+            urls_of(&search_sheet),
+            search_sql.rows.into_iter().map(|r| r.url).collect::<Vec<_>>()
+        );
+        assert!(search_sheet.rows.len() >= 2);
+
+        // Combine SQL search ("Runner") + TableViewSpec filter (spec.search = "waterproof") on export.
+        let dir = temp_export_dir("ledger-sql-plus-view");
+        let out_csv = dir.join("runner-waterproof.csv");
+        let view = TableViewSpec {
+            search: "waterproof".to_string(),
+            ..Default::default()
+        };
+        let res = app
+            .export_chart_filtered(run_id, &search_kind, &view, ExportFormat::Csv, &out_csv)
+            .expect("export filtered");
+        assert_eq!(res.total_rows, search_sheet.rows.len());
+        assert_eq!(res.rows_exported, 1);
+        let csv_body = fs::read_to_string(&out_csv).expect("read csv");
+        assert!(csv_body.contains("/products/trail-runner-v4"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn query_outliers_and_chart_exports_have_exact_one_to_one_parity() {
+        let app = AppHandle::open_in_memory().expect("open in memory");
+        let sounding_run = app.seed_sounding_demo_run(false).expect("seed sounding");
+        let catalog_run = app
+            .seed_healthy_skewed_demo_run()
+            .expect("seed healthy catalog");
+
+        let all_kinds = [
+            OutliersKind::Slow,
+            OutliersKind::Deep,
+            OutliersKind::Broken,
+            OutliersKind::Redirects,
+            OutliersKind::Thin,
+            OutliersKind::MissingAlt,
+        ];
+
+        for run_id in [sounding_run, catalog_run] {
+            for kind in all_kinds {
+                let chart_kind = ChartExportKind::from(kind);
+                assert_eq!(chart_kind.outliers_kind(), Some(kind));
+
+                let ui_slice = app
+                    .query_outliers(run_id, kind, MAX_EXPORT_ROWS)
+                    .expect("query_outliers");
+                let sheet = app
+                    .build_chart_sheet(run_id, &chart_kind)
+                    .expect("build_chart_sheet");
+
+                assert_eq!(
+                    sheet.rows.len(),
+                    ui_slice.rows.len(),
+                    "row count mismatch for {kind:?} on run {run_id}"
+                );
+                for (row, page) in sheet.rows.iter().zip(&ui_slice.rows) {
+                    assert_eq!(row[0], CellValue::Int(i64::from(page.status_code)));
+                    assert_eq!(row[1], CellValue::Text(page.url.clone()));
+                    assert_eq!(row[2], CellValue::Int(i64::from(page.depth)));
+                    assert_eq!(row[3], CellValue::Int(page.response_time_ms as i64));
+                    assert_eq!(row[4], CellValue::Int(i64::from(page.word_count)));
+                    assert_eq!(row[5], CellValue::Int(page.issues_count as i64));
+                    assert_eq!(row[6], CellValue::Int(page.critical_count as i64));
+                }
+            }
+        }
+
+        // OutliersIssues also reports real non-zero critical_count in column 6.
+        let issues_sheet = app
+            .build_chart_sheet(sounding_run, &ChartExportKind::OutliersIssues)
+            .expect("outliers issues");
+        assert!(!issues_sheet.rows.is_empty());
+        assert_eq!(issues_sheet.columns[6], "Critical");
+        let has_nonzero_crit = issues_sheet
+            .rows
+            .iter()
+            .any(|r| matches!(r[6], CellValue::Int(n) if n > 0));
+        assert!(
+            has_nonzero_crit,
+            "OutliersIssues must populate real critical_count values"
+        );
+    }
+
+    #[test]
+    fn templates_health_score_and_click_depth_filter_sort_cleanly() {
+        use crawl_export::{TableViewSpec, apply_table_view};
+
+        let app = AppHandle::open_in_memory().expect("open in memory");
+        let run_id = app.seed_sounding_demo_run(false).expect("seed sounding");
+        let sounding = app.sounding_report(run_id, None).expect("sounding");
+
+        // 1. sheet_templates includes Health Score at col 14 and sorts numerically ascending/descending.
+        let tpl_sheet = sheet_templates(&sounding);
+        assert_eq!(tpl_sheet.columns.get(14).map(String::as_str), Some("Health Score"));
+        let mut sort_asc = TableViewSpec::default();
+        sort_asc.set_sort(14, "Health Score", false);
+        let sorted_tpls = apply_table_view(&tpl_sheet, &sort_asc);
+        let scores: Vec<i64> = sorted_tpls
+            .sheet
+            .rows
+            .iter()
+            .map(|r| match r[14] {
+                CellValue::Int(v) => v,
+                ref other => panic!("expected Int health score, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(scores.len(), sounding.templates.len());
+        assert!(scores.windows(2).all(|w| w[0] <= w[1]));
+
+        // 2. sheet_click_depth excludes synthetic Site Total row when sorted/filtered.
+        let depth_sheet = sheet_click_depth(&sounding);
+        assert_eq!(depth_sheet.rows.len(), sounding.templates.len());
+        let mut depth_sort = TableViewSpec::default();
+        depth_sort.set_sort(7, "Total", true);
+        let sorted_depth = apply_table_view(&depth_sheet, &depth_sort);
+        assert_eq!(sorted_depth.matching_rows, sounding.templates.len());
+        assert!(
+            !sorted_depth
+                .sheet
+                .rows
+                .iter()
+                .any(|r| r[0] == CellValue::Text("Site Total".to_string()))
+        );
     }
 }

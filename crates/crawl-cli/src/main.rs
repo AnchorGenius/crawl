@@ -120,6 +120,8 @@ impl ChartArg {
             Self::UrlLedger => ChartExportKind::UrlLedger {
                 template_scope,
                 issue_scope: None,
+                status_filter: StatusFilter::All,
+                search: None,
             },
         })
     }

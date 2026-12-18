@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crawl_app_api::{
@@ -1362,7 +1363,7 @@ fn detail_attention_card(
     let all_expanded =
         callout_count > 0 && (0..callout_count).all(|i| s.expanded_callouts.contains(&i));
 
-    let sheet = sheet_page_callouts(digest);
+    let sheet = Arc::new(sheet_page_callouts(digest));
     let spec = s.table_view_spec("page-callouts");
     let filtered = apply_table_view(&sheet, spec);
     let key_prefix = pane_key_prefix("exp-page-callouts", "exp-page-callouts-sec", pane);
@@ -3448,7 +3449,7 @@ fn detail_full_history_view(
     let snaps = &history.snapshots;
     let (stab_bg, stab_fg) = stability_colors(&history.stability_label, p);
 
-    let sheet = sheet_page_history(Some(history));
+    let sheet = Arc::new(sheet_page_history(Some(history)));
     let spec = s.table_view_spec("page-history");
     let filtered = apply_table_view(&sheet, spec);
     let key_prefix = pane_key_prefix("exp-page-history", "exp-page-history-sec", pane);
@@ -4105,7 +4106,7 @@ fn detail_full_inlinks_view(
         .count();
     let nav_count = detail.inlinks.len().saturating_sub(content_count);
 
-    let sheet = sheet_page_inlinks(Some(detail));
+    let sheet = Arc::new(sheet_page_inlinks(Some(detail)));
     let spec = s.table_view_spec("page-inlinks");
     let filtered = apply_table_view(&sheet, spec);
     let key_prefix = pane_key_prefix("exp-page-inlinks", "exp-page-inlinks-sec", pane);
@@ -4408,7 +4409,7 @@ fn detail_full_outlinks_view(
         .count();
 
     let active_filter = s.outlink_filter;
-    let sheet = sheet_page_outlinks(Some(detail));
+    let sheet = Arc::new(sheet_page_outlinks(Some(detail)));
     let base_spec = s.table_view_spec("page-outlinks");
     let table_filtered = apply_table_view(&sheet, base_spec);
     let key_prefix = pane_key_prefix("exp-page-outlinks", "exp-page-outlinks-sec", pane);

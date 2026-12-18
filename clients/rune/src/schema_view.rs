@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crawl_app_api::{
     ChartExportKind, ColumnFilter, ColumnFilterOp, InkwakePalette, JsonLdBlock, PageInspectorData,
     PaneSlot, RichResultEligibility, SchemaEntity, SchemaEntityStatus, SchemaFinding,
@@ -613,7 +615,7 @@ fn rich_results_card(
     let total = sd.rich_results.len();
     let eligible = sd.eligible_rich_count();
 
-    let sheet = sheet_page_rich_results(Some(sd));
+    let sheet = Arc::new(sheet_page_rich_results(Some(sd)));
     let spec = s.table_view_spec("page-rich-results");
     let filtered = apply_table_view(&sheet, spec);
     let key_prefix = pane_key_prefix(
@@ -1339,7 +1341,7 @@ fn findings_card(
         .filter(|f| f.severity == SchemaSeverity::Info)
         .count();
 
-    let sheet = sheet_page_schema_findings(Some(sd));
+    let sheet = Arc::new(sheet_page_schema_findings(Some(sd)));
     let spec = s.table_view_spec("page-schema-findings");
     let filtered = apply_table_view(&sheet, spec);
     let key_prefix = pane_key_prefix(
@@ -1621,7 +1623,7 @@ fn entity_graph_card(
         .filter(|e| e.syntax == SchemaSyntax::Rdfa)
         .count();
 
-    let sheet = sheet_page_schema_entities(Some(sd));
+    let sheet = Arc::new(sheet_page_schema_entities(Some(sd)));
     let base_spec = s.table_view_spec("page-schema-entities");
     let table_filtered = apply_table_view(&sheet, base_spec);
     let key_prefix = pane_key_prefix("exp-page-schema", "exp-page-schema-sec", pane);
@@ -2430,7 +2432,7 @@ fn discovery_card(
     let missing_x_default = !disc.hreflang_links.is_empty() && !disc.has_x_default;
     let divider = with_alpha(p.line_soft, 0.38);
 
-    let sheet = sheet_page_discovery(Some(sd));
+    let sheet = Arc::new(sheet_page_discovery(Some(sd)));
     let spec = s.table_view_spec("page-discovery");
     let filtered = apply_table_view(&sheet, spec);
     let key_prefix = pane_key_prefix("exp-page-discovery", "exp-page-discovery-sec", pane);

@@ -337,26 +337,50 @@ fn push_spaces(out: &mut String, count: usize) {
 }
 
 #[derive(Serialize)]
-struct JsonExportSheet<'a> {
-    name: &'a str,
-    subtitle: Option<&'a str>,
-    columns: &'a [String],
-    rows: Vec<Vec<Value>>,
+pub(crate) struct JsonExportSheet<'a> {
+    pub(crate) name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) subtitle: Option<&'a str>,
+    pub(crate) columns: &'a [String],
+    pub(crate) row_count: usize,
+    pub(crate) total_rows: usize,
+    pub(crate) rows: Vec<Vec<Value>>,
 }
 
-/// Export an `ExportSheet` as pretty-printed structured JSON `{ name, subtitle, columns, rows }`.
-pub fn export_sheet_json(sheet: &ExportSheet) -> Result<String, ExportError> {
-    let rows = sheet
+pub(crate) fn sheet_rows_to_json(sheet: &ExportSheet) -> Vec<Vec<Value>> {
+    let col_count = sheet.columns.len();
+    sheet
         .rows
         .iter()
-        .map(|row| row.iter().map(cell_to_json_value).collect())
-        .collect();
-    let payload = JsonExportSheet {
+        .map(|row| {
+            let len = row.len().max(col_count);
+            (0..len)
+                .map(|idx| cell_to_json_value(row.get(idx).unwrap_or(&CellValue::Empty)))
+                .collect()
+        })
+        .collect()
+}
+
+pub(crate) fn sheet_to_json_payload<'a>(
+    sheet: &'a ExportSheet,
+    total_rows: usize,
+) -> JsonExportSheet<'a> {
+    let rows = sheet_rows_to_json(sheet);
+    let row_count = rows.len();
+    JsonExportSheet {
         name: &sheet.name,
         subtitle: sheet.subtitle.as_deref(),
         columns: &sheet.columns,
+        row_count,
+        total_rows,
         rows,
-    };
+    }
+}
+
+/// Export an `ExportSheet` as pretty-printed structured JSON
+/// `{ name, subtitle, columns, row_count, total_rows, rows }`.
+pub fn export_sheet_json(sheet: &ExportSheet) -> Result<String, ExportError> {
+    let payload = sheet_to_json_payload(sheet, sheet.rows.len());
     Ok(serde_json::to_string_pretty(&payload)?)
 }
 

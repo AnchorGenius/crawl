@@ -10,8 +10,11 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use url::{Host, Url};
 
-pub const DEFAULT_PROBE_USER_AGENT: &str =
-    "AnchorGeniusCrawl/0.1 (+https://anchorgenius.com/crawl)";
+pub const DEFAULT_PROBE_USER_AGENT: &str = concat!(
+    "AnchorGeniusCrawl/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://anchorgenius.com/crawl)"
+);
 const PROBE_CONNECT_TIMEOUT_SECS: u64 = 4;
 const PROBE_TIMEOUT_SECS: u64 = 6;
 const PROBE_URL_MAX_TOTAL_SECS: u64 = 12;

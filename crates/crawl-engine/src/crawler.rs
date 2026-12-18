@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use async_trait::async_trait;
 use thiserror::Error;
 use tokio::sync::{Mutex, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
@@ -261,8 +262,28 @@ impl CrawlEngine {
         config: CrawlConfig,
         weirs: LiveWeirs,
         tx: mpsc::Sender<CrawlProgressEvent>,
+        cancel_rx: watch::Receiver<bool>,
+        sitemap_budget: Duration,
+    ) -> Result<(), CrawlError> {
+        self.run_with_weirs_budget_and_robots(
+            config,
+            weirs,
+            tx,
+            cancel_rx,
+            sitemap_budget,
+            &HttpRobotsFetcher,
+        )
+        .await
+    }
+
+    async fn run_with_weirs_budget_and_robots(
+        &self,
+        config: CrawlConfig,
+        weirs: LiveWeirs,
+        tx: mpsc::Sender<CrawlProgressEvent>,
         mut cancel_rx: watch::Receiver<bool>,
         sitemap_budget: Duration,
+        robots_fetcher: &dyn RobotsFetcher,
     ) -> Result<(), CrawlError> {
         let start_norm = normalize_start_url(&config.start_url)?;
         let mut scope_base_url =
@@ -274,7 +295,11 @@ impl CrawlEngine {
             })
             .await;
 
-        let (mut robots, mut robots_found) = if config.respect_robots {
+        let RobotsFetchResult {
+            policy: mut robots,
+            found: robots_found,
+            final_url: mut robots_final_url,
+        } = if config.respect_robots {
             let host = scope_base_url
                 .host_str()
                 .unwrap_or("target host")
@@ -297,13 +322,17 @@ impl CrawlEngine {
                         .await;
                     return Ok(());
                 }
-                res = fetch_robots(&scope_base_url, &config.user_agent, config.timeout_ms) => res,
+                res = robots_fetcher.fetch(&scope_base_url, &config.user_agent, config.timeout_ms) => res,
             }
         } else {
-            (RobotsPolicy::default(), false)
+            RobotsFetchResult {
+                policy: RobotsPolicy::default(),
+                found: false,
+                final_url: None,
+            }
         };
 
-        let effective_rps = match robots.crawl_delay_secs {
+        let mut effective_rps = match robots.crawl_delay_secs {
             Some(delay) if delay > 0.0 => config.requests_per_second.min(1.0 / delay),
             _ => config.requests_per_second,
         };
@@ -324,7 +353,7 @@ impl CrawlEngine {
                 detail: crawl_start_detail,
             })
             .await;
-        let pacer = Arc::new(HostPacer::new(effective_rps));
+        let mut pacer = Arc::new(HostPacer::new(effective_rps));
         let max_workers = config.concurrency.clamp(1, 32);
         let sem = Arc::new(Semaphore::new(max_workers));
 
@@ -498,19 +527,34 @@ impl CrawlEngine {
                         scope_base_url = canonical_origin;
                         canonical_host_note =
                             Some(format!("Redirected to canonical host {new_host}."));
-                        if config.respect_robots && !robots_found {
-                            let (canonical_robots, found) = tokio::select! {
+                        let already_fetched_canonical_origin = robots_final_url
+                            .as_ref()
+                            .is_some_and(|u| u.origin() == scope_base_url.origin());
+                        if config.respect_robots && !already_fetched_canonical_origin {
+                            let canonical = tokio::select! {
                                 biased;
                                 _ = wait_for_cancel(&mut cancel_rx) => {
                                     cancelled = true;
                                     in_flight.abort_all();
                                     break;
                                 }
-                                r = fetch_robots(&scope_base_url, &config.user_agent, config.timeout_ms) => r,
+                                r = robots_fetcher.fetch(&scope_base_url, &config.user_agent, config.timeout_ms) => r,
                             };
-                            if found {
-                                robots = canonical_robots;
-                                robots_found = true;
+                            if canonical.found {
+                                robots = canonical.policy;
+                                robots_final_url = canonical.final_url;
+                                if let Some(delay) = robots.crawl_delay_secs
+                                    && delay > 0.0
+                                {
+                                    let canonical_rps = config.requests_per_second.min(1.0 / delay);
+                                    if canonical_rps < effective_rps {
+                                        effective_rps = canonical_rps;
+                                        pacer = Arc::new(HostPacer::new(effective_rps));
+                                        canonical_host_note = Some(format!(
+                                            "Redirected to canonical host {new_host}. Robots.txt requests Crawl-delay {delay:.1}s (pacing at {effective_rps:.2} req/s)."
+                                        ));
+                                    }
+                                }
                             }
                         }
                     }
@@ -673,7 +717,7 @@ impl CrawlEngine {
                     if let std::collections::hash_map::Entry::Vacant(slot) =
                         robots_by_origin.entry(origin)
                     {
-                        let (policy, _) = tokio::select! {
+                        let fetched = tokio::select! {
                             biased;
                             _ = wait_for_cancel(&mut cancel_rx) => {
                                 let _ = tx
@@ -687,6 +731,7 @@ impl CrawlEngine {
                             }
                             res = fetch_robots(&u, &config.user_agent, config.timeout_ms) => res,
                         };
+                        let policy = fetched.policy;
                         if let Some(delay) = policy.crawl_delay_secs
                             && delay > 0.0
                         {
@@ -1118,22 +1163,58 @@ fn build_crawled_page(
     }
 }
 
-async fn fetch_robots(base_url: &Url, user_agent: &str, timeout_ms: u64) -> (RobotsPolicy, bool) {
+struct RobotsFetchResult {
+    policy: RobotsPolicy,
+    found: bool,
+    final_url: Option<Url>,
+}
+
+#[async_trait]
+trait RobotsFetcher: Send + Sync {
+    async fn fetch(&self, base_url: &Url, user_agent: &str, timeout_ms: u64) -> RobotsFetchResult;
+}
+
+struct HttpRobotsFetcher;
+
+#[async_trait]
+impl RobotsFetcher for HttpRobotsFetcher {
+    async fn fetch(&self, base_url: &Url, user_agent: &str, timeout_ms: u64) -> RobotsFetchResult {
+        fetch_robots(base_url, user_agent, timeout_ms).await
+    }
+}
+
+async fn fetch_robots(base_url: &Url, user_agent: &str, timeout_ms: u64) -> RobotsFetchResult {
     let Ok(robots_url) = base_url.join("/robots.txt") else {
-        return (RobotsPolicy::default(), false);
+        return RobotsFetchResult {
+            policy: RobotsPolicy::default(),
+            found: false,
+            final_url: None,
+        };
     };
     let Ok(http) = HttpRenderer::new(user_agent, timeout_ms.min(5_000)) else {
-        return (RobotsPolicy::default(), false);
+        return RobotsFetchResult {
+            policy: RobotsPolicy::default(),
+            found: false,
+            final_url: None,
+        };
     };
-    match http.fetch_text(&robots_url).await {
-        Ok(Some(text)) => (RobotsPolicy::parse(&text, user_agent), true),
-        _ => (RobotsPolicy::default(), false),
+    match http.fetch_text_with_final_url(&robots_url).await {
+        Ok(Some((text, final_url))) => RobotsFetchResult {
+            policy: RobotsPolicy::parse(&text, user_agent),
+            found: true,
+            final_url: Some(final_url),
+        },
+        _ => RobotsFetchResult {
+            policy: RobotsPolicy::default(),
+            found: false,
+            final_url: None,
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
     use crate::types::RedirectHop;
@@ -1434,5 +1515,203 @@ mod tests {
             urls.iter().any(|u| u == "https://slow-sm.test/fast-orphan"),
             "fast child sitemap URLs must still be crawled even when sibling tarpits: {urls:?}"
         );
+    }
+
+    struct CanonicalRobotsMockRenderer;
+
+    #[async_trait]
+    impl PageRenderer for CanonicalRobotsMockRenderer {
+        async fn fetch(&self, url: &Url) -> Result<FetchOutcome, RenderError> {
+            let raw = url.as_str();
+            match raw {
+                "https://canon.test/" => Ok(FetchOutcome {
+                    requested_url: raw.to_owned(),
+                    final_url: Url::parse("https://www.canon.test/").expect("url"),
+                    status_code: 200,
+                    content_type: Some("text/html; charset=utf-8".into()),
+                    redirect_chain: vec![RedirectHop {
+                        url: raw.to_owned(),
+                        status_code: 301,
+                    }],
+                    body: b"<html><head><title>Home</title></head><body>\
+                            <a href=\"/public-1\">P1</a>\
+                            <a href=\"/public-2\">P2</a>\
+                            <a href=\"/public-3\">P3</a>\
+                            <a href=\"/secret/private\">Secret</a>\
+                            </body></html>"
+                        .to_vec(),
+                    response_time_ms: 5,
+                }),
+                "https://www.canon.test/public-1"
+                | "https://www.canon.test/public-2"
+                | "https://www.canon.test/public-3"
+                | "https://www.canon.test/secret/private" => Ok(FetchOutcome {
+                    requested_url: raw.to_owned(),
+                    final_url: url.clone(),
+                    status_code: 200,
+                    content_type: Some("text/html; charset=utf-8".into()),
+                    redirect_chain: Vec::new(),
+                    body: b"<html><head><title>Page</title></head><body>OK</body></html>".to_vec(),
+                    response_time_ms: 5,
+                }),
+                _ => Ok(FetchOutcome {
+                    requested_url: raw.to_owned(),
+                    final_url: url.clone(),
+                    status_code: 404,
+                    content_type: Some("text/html".into()),
+                    redirect_chain: Vec::new(),
+                    body: Vec::new(),
+                    response_time_ms: 5,
+                }),
+            }
+        }
+    }
+
+    struct MockRobotsFetcher {
+        apex_redirects_to_www: bool,
+        fetch_count: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl RobotsFetcher for MockRobotsFetcher {
+        async fn fetch(&self, base_url: &Url, user_agent: &str, _timeout_ms: u64) -> RobotsFetchResult {
+            self.fetch_count.fetch_add(1, Ordering::Relaxed);
+            match base_url.host_str() {
+                Some("canon.test") if self.apex_redirects_to_www => {
+                    let body = "User-agent: *\nDisallow: /secret\n";
+                    RobotsFetchResult {
+                        policy: RobotsPolicy::parse(body, user_agent),
+                        found: true,
+                        final_url: Some(
+                            Url::parse("https://www.canon.test/robots.txt").expect("url"),
+                        ),
+                    }
+                }
+                Some("canon.test") => {
+                    let body = "User-agent: *\nAllow: /\n";
+                    RobotsFetchResult {
+                        policy: RobotsPolicy::parse(body, user_agent),
+                        found: true,
+                        final_url: Some(
+                            Url::parse("https://canon.test/robots.txt").expect("url"),
+                        ),
+                    }
+                }
+                Some("www.canon.test") => {
+                    let body = "User-agent: *\nDisallow: /secret\nCrawl-delay: 0.2\n";
+                    RobotsFetchResult {
+                        policy: RobotsPolicy::parse(body, user_agent),
+                        found: true,
+                        final_url: Some(
+                            Url::parse("https://www.canon.test/robots.txt").expect("url"),
+                        ),
+                    }
+                }
+                _ => RobotsFetchResult {
+                    policy: RobotsPolicy::default(),
+                    found: false,
+                    final_url: None,
+                },
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn apex_200_robots_refetches_canonical_www_robots_for_disallow_and_crawl_delay() {
+        let engine = CrawlEngine::with_renderer(Arc::new(CanonicalRobotsMockRenderer));
+        let robots_fetcher = MockRobotsFetcher {
+            apex_redirects_to_www: false,
+            fetch_count: AtomicUsize::new(0),
+        };
+        let mut cfg = CrawlConfig::new("https://canon.test/");
+        cfg.respect_robots = true;
+        cfg.discover_sitemaps = false;
+        cfg.requests_per_second = 100.0;
+        cfg.concurrency = 4;
+        cfg.max_pages = 10;
+
+        let (tx, mut rx) = mpsc::channel(32);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let started = Instant::now();
+        engine
+            .run_with_weirs_budget_and_robots(
+                cfg,
+                LiveWeirs::default(),
+                tx,
+                cancel_rx,
+                SITEMAP_DISCOVERY_BUDGET,
+                &robots_fetcher,
+            )
+            .await
+            .expect("run");
+        let elapsed = started.elapsed();
+
+        let mut urls = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let CrawlProgressEvent::PageCrawled(p) = ev {
+                urls.push(p.url);
+            }
+        }
+
+        assert_eq!(
+            robots_fetcher.fetch_count.load(Ordering::Relaxed),
+            2,
+            "canonical www robots.txt must be fetched even when apex returned 200"
+        );
+        assert!(
+            urls.iter().all(|u| !u.contains("/secret")),
+            "canonical www Disallow must block /secret: {urls:?}"
+        );
+        assert!(urls.iter().any(|u| u == "https://www.canon.test/public-1"));
+        assert!(urls.iter().any(|u| u == "https://www.canon.test/public-2"));
+        assert!(urls.iter().any(|u| u == "https://www.canon.test/public-3"));
+        assert!(
+            elapsed >= Duration::from_millis(350),
+            "canonical www Crawl-delay 0.2s across 3 D1 fetches must pace requests (elapsed={elapsed:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn apex_robots_redirecting_to_canonical_www_is_not_refetched() {
+        let engine = CrawlEngine::with_renderer(Arc::new(CanonicalRobotsMockRenderer));
+        let robots_fetcher = MockRobotsFetcher {
+            apex_redirects_to_www: true,
+            fetch_count: AtomicUsize::new(0),
+        };
+        let mut cfg = CrawlConfig::new("https://canon.test/");
+        cfg.respect_robots = true;
+        cfg.discover_sitemaps = false;
+        cfg.requests_per_second = 100.0;
+        cfg.concurrency = 4;
+        cfg.max_pages = 10;
+
+        let (tx, mut rx) = mpsc::channel(32);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        engine
+            .run_with_weirs_budget_and_robots(
+                cfg,
+                LiveWeirs::default(),
+                tx,
+                cancel_rx,
+                SITEMAP_DISCOVERY_BUDGET,
+                &robots_fetcher,
+            )
+            .await
+            .expect("run");
+
+        let mut urls = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let CrawlProgressEvent::PageCrawled(p) = ev {
+                urls.push(p.url);
+            }
+        }
+
+        assert_eq!(
+            robots_fetcher.fetch_count.load(Ordering::Relaxed),
+            1,
+            "robots.txt already redirected to canonical www origin must not be fetched twice"
+        );
+        assert!(urls.iter().all(|u| !u.contains("/secret")));
+        assert!(urls.iter().any(|u| u == "https://www.canon.test/public-1"));
     }
 }

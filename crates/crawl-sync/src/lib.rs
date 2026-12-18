@@ -13,6 +13,11 @@ pub const LOCAL_CRAWLER_SOURCE: &str = "local_crawler";
 
 const DEFAULT_OPEN_CRAWL_SUFFIX: &str = "/archive/crawls";
 const DEFAULT_MAX_BATCH_PAGES: usize = 50;
+const DEFAULT_SYNC_USER_AGENT: &str = concat!(
+    "AnchorGeniusCrawl/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://anchorgenius.com/crawl)"
+);
 
 #[derive(Debug, Error)]
 pub enum SyncError {
@@ -196,9 +201,9 @@ impl HttpSyncClient {
         }
 
         let ua = if crawler_version.is_empty() {
-            "AnchorGeniusCrawl/0.1".to_owned()
+            DEFAULT_SYNC_USER_AGENT.to_owned()
         } else {
-            format!("AnchorGeniusCrawl/{crawler_version}")
+            format!("AnchorGeniusCrawl/{crawler_version} (+https://anchorgenius.com/crawl)")
         };
 
         let client = Client::builder()
@@ -752,5 +757,9 @@ mod tests {
 
         let none_lease = parse_claim_slice_response(200, br#"{"data":null}"#).expect("null data");
         assert!(none_lease.is_none());
+        assert!(
+            DEFAULT_SYNC_USER_AGENT
+                .contains(concat!("AnchorGeniusCrawl/", env!("CARGO_PKG_VERSION")))
+        );
     }
 }

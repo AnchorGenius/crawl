@@ -1,6 +1,8 @@
 //! Reusable Inkwake visual sort, per-column cell-value filter modal, active filter chips,
 //! and filter-aware export toolbar shared across every table and list in AnchorGenius Crawl.
 
+use std::sync::Arc;
+
 use crawl_app_api::{
     ChartExportKind, ColumnFilterOp, EMPTY_CELL_LABEL, ExportSheet, InkwakePalette, TableViewSpec,
     apply_table_view, distinct_column_values, is_column_numeric,
@@ -20,20 +22,27 @@ use crate::theme::{
 pub struct ActiveTableFilterModal {
     pub table_key: String,
     pub title: String,
-    pub sheet: ExportSheet,
+    pub sheet: Arc<ExportSheet>,
     pub active_col: usize,
     pub search_input: TextEdit,
     pub contains_input: TextEdit,
     pub min_input: TextEdit,
     pub max_input: TextEdit,
     pub value_search_input: TextEdit,
+    pub range_error: Option<String>,
+    /// Cached per-column distinct values and numeric classification (recomputed only on col switch).
+    pub cached_distinct_values: Vec<(String, usize)>,
+    pub cached_col_is_numeric: bool,
+    /// Cached live matching/total row counts (recomputed only when table_view_spec changes).
+    pub cached_matching_rows: usize,
+    pub cached_total_rows: usize,
 }
 
 impl ActiveTableFilterModal {
     pub fn open(
         table_key: String,
         title: String,
-        sheet: ExportSheet,
+        sheet: Arc<ExportSheet>,
         initial_col: usize,
         spec: &TableViewSpec,
     ) -> Self {
@@ -51,9 +60,27 @@ impl ActiveTableFilterModal {
             min_input: TextEdit::default(),
             max_input: TextEdit::default(),
             value_search_input: TextEdit::default(),
+            range_error: None,
+            cached_distinct_values: Vec::new(),
+            cached_col_is_numeric: false,
+            cached_matching_rows: 0,
+            cached_total_rows: 0,
         };
         modal.sync_column_inputs(spec);
+        modal.refresh_column_cache();
+        modal.refresh_live_counts(spec);
         modal
+    }
+
+    pub fn refresh_column_cache(&mut self) {
+        self.cached_col_is_numeric = is_column_numeric(&self.sheet, self.active_col);
+        self.cached_distinct_values = distinct_column_values(&self.sheet, self.active_col, 200);
+    }
+
+    pub fn refresh_live_counts(&mut self, spec: &TableViewSpec) {
+        let res = apply_table_view(&self.sheet, spec);
+        self.cached_matching_rows = res.matching_rows;
+        self.cached_total_rows = res.total_rows;
     }
 
     pub fn sync_column_inputs(&mut self, spec: &TableViewSpec) {
@@ -61,6 +88,7 @@ impl ActiveTableFilterModal {
         self.min_input.replace_text("");
         self.max_input.replace_text("");
         self.value_search_input.replace_text("");
+        self.range_error = None;
 
         if let Some(cf) = spec.column_filter(self.active_col) {
             match &cf.op {
@@ -130,7 +158,7 @@ pub fn table_controls_bar(
     key_prefix: &'static str,
     table_key: &'static str,
     title: impl Into<String>,
-    sheet: ExportSheet,
+    sheet: impl Into<Arc<ExportSheet>>,
     kind: ChartExportKind,
     context_filters: Vec<(String, String)>,
     s: &State,
@@ -142,7 +170,7 @@ pub fn table_controls_bar(
         key_prefix,
         table_key,
         title.into(),
-        sheet,
+        sheet.into(),
         spec,
         p,
     );
@@ -165,10 +193,11 @@ pub fn table_filter_trigger_btn(
     key_prefix: &'static str,
     table_key: &'static str,
     title: String,
-    sheet: ExportSheet,
+    sheet: impl Into<Arc<ExportSheet>>,
     spec: &TableViewSpec,
     p: InkwakePalette,
 ) -> El {
+    let sheet_arc: Arc<ExportSheet> = sheet.into();
     let active_filters = spec.active_filter_count();
     let has_sort = spec.sort.is_some();
     let active = active_filters > 0 || has_sort;
@@ -221,7 +250,7 @@ pub fn table_filter_trigger_btn(
             st.open_table_filter_modal(
                 table_key.to_owned(),
                 title.clone(),
-                sheet.clone(),
+                Arc::clone(&sheet_arc),
                 initial_col,
             );
         })
@@ -237,15 +266,16 @@ pub fn col_header_cell(
     key_prefix: &'static str,
     table_key: &'static str,
     modal_title: impl Into<String>,
-    sheet: ExportSheet,
+    sheet: impl Into<Arc<ExportSheet>>,
     col_idx: usize,
     label: &'static str,
     numeric_default_desc: bool,
     s: &State,
     p: InkwakePalette,
 ) -> El {
+    let sheet_arc: Arc<ExportSheet> = sheet.into();
     let spec = s.table_view_spec(table_key);
-    let col_name = sheet
+    let col_name = sheet_arc
         .columns
         .get(col_idx)
         .cloned()
@@ -329,7 +359,7 @@ pub fn col_header_cell(
             st.open_table_filter_modal(
                 table_key.to_owned(),
                 title_owned.clone(),
-                sheet.clone(),
+                Arc::clone(&sheet_arc),
                 col_idx,
             );
         })
@@ -350,11 +380,43 @@ pub fn active_filters_strip(
     key_prefix: &'static str,
     table_key: &'static str,
     title: impl Into<String>,
-    sheet: ExportSheet,
+    sheet: impl Into<Arc<ExportSheet>>,
     total_rows: usize,
     shown_rows: usize,
     s: &State,
     p: InkwakePalette,
+) -> Option<El> {
+    let title_owned = title.into();
+    let sheet_arc: Arc<ExportSheet> = sheet.into();
+    active_filters_strip_lazy(
+        key_prefix,
+        table_key,
+        total_rows,
+        shown_rows,
+        s,
+        p,
+        move |st: &mut State| {
+            st.open_table_filter_modal(
+                table_key.to_owned(),
+                title_owned.clone(),
+                Arc::clone(&sheet_arc),
+                0,
+            );
+        },
+    )
+}
+
+/// Variant of [`active_filters_strip`] whose `+ Filter` button invokes a lazy callback so
+/// large virtualized tables (like the 10k-row URL Ledger) build zero `ExportSheet` data per frame.
+#[allow(clippy::too_many_arguments)]
+pub fn active_filters_strip_lazy(
+    key_prefix: &'static str,
+    table_key: &'static str,
+    total_rows: usize,
+    shown_rows: usize,
+    s: &State,
+    p: InkwakePalette,
+    on_edit: impl Fn(&mut State) + 'static,
 ) -> Option<El> {
     let spec = s.table_view_spec(table_key);
     if !spec.has_user_controls() {
@@ -362,7 +424,6 @@ pub fn active_filters_strip(
     }
 
     let dark = is_dark_palette(p);
-    let title_owned = title.into();
     let mut strip = row()
         .key(format!("{key_prefix}-active-filters"))
         .w_full()
@@ -419,7 +480,6 @@ pub fn active_filters_strip(
         ));
     }
 
-    let sheet_for_add = sheet;
     strip = strip
         .child(spacer())
         .child(
@@ -435,14 +495,7 @@ pub fn active_filters_strip(
                 .fill(rgba(p.panel))
                 .border(1.0, with_alpha(p.line_soft, 0.45))
                 .hover_fill(rgba(p.sea_soft))
-                .on_press(move |st: &mut State| {
-                    st.open_table_filter_modal(
-                        table_key.to_owned(),
-                        title_owned.clone(),
-                        sheet_for_add.clone(),
-                        0,
-                    );
-                })
+                .on_press(on_edit)
                 .child(text("+ Filter").font(TY_MONO_SM).color(rgba(p.sea))),
         )
         .child(
@@ -501,10 +554,9 @@ pub fn column_filter_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
     let modal_w = (vp.width - 32.0).clamp(320.0, 720.0);
 
     let spec = s.table_view_spec(&modal.table_key);
-    let live_result = apply_table_view(&modal.sheet, spec);
     let active_col = modal.active_col;
     let active_col_name = modal.active_col_name();
-    let col_is_numeric = is_column_numeric(&modal.sheet, active_col);
+    let col_is_numeric = modal.cached_col_is_numeric;
     let active_col_filter = spec.column_filter(active_col);
 
     // Header
@@ -545,8 +597,8 @@ pub fn column_filter_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
                         .child(
                             text(format!(
                                 "Showing {} of {} rows · {} columns",
-                                live_result.matching_rows,
-                                live_result.total_rows,
+                                modal.cached_matching_rows,
+                                modal.cached_total_rows,
                                 modal.sheet.columns.len()
                             ))
                             .font(TY_MONO_SM)
@@ -569,6 +621,7 @@ pub fn column_filter_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
                                 m.contains_input.replace_text("");
                                 m.min_input.replace_text("");
                                 m.max_input.replace_text("");
+                                m.range_error = None;
                             }
                         }),
                 )
@@ -576,7 +629,7 @@ pub fn column_filter_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
                     action_button("tfilter-close", "Done", true, p)
                         .h(26.0)
                         .px(11.0)
-                        .on_press(|st: &mut State| st.table_filter_modal = None),
+                        .on_press(|st: &mut State| st.commit_and_close_table_filter_modal()),
                 ),
         );
 
@@ -886,7 +939,9 @@ pub fn column_filter_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
                             .expect("filter modal open")
                             .min_input
                     })
-                    .on_submit(|st: &mut State, _| st.apply_modal_numeric_range()),
+                    .on_submit(|st: &mut State, _| {
+                        let _ = st.apply_modal_numeric_range();
+                    }),
             )
             .child(text("to").font(TY_MONO_SM).color(rgba(p.muted)))
             .child(
@@ -912,20 +967,32 @@ pub fn column_filter_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
                             .expect("filter modal open")
                             .max_input
                     })
-                    .on_submit(|st: &mut State, _| st.apply_modal_numeric_range()),
+                    .on_submit(|st: &mut State, _| {
+                        let _ = st.apply_modal_numeric_range();
+                    }),
             )
             .child(
                 action_button("tfilter-apply-range", "Apply Range", false, p)
                     .h(28.0)
                     .px(9.0)
-                    .on_press(|st: &mut State| st.apply_modal_numeric_range()),
+                    .on_press(|st: &mut State| {
+                        let _ = st.apply_modal_numeric_range();
+                    }),
             );
         col_panel = col_panel.child(range_row);
+        if let Some(ref err) = modal.range_error {
+            col_panel = col_panel.child(
+                text(err.clone())
+                    .key("tfilter-range-error")
+                    .font(TY_MONO_SM)
+                    .color(rgba(p.coral)),
+            );
+        }
     }
 
-    // Distinct Cell Values Picker
-    let all_values = distinct_column_values(&modal.sheet, active_col, 200);
-    let val_needle = modal.value_search_input.text.trim().to_ascii_lowercase();
+    // Distinct Cell Values Picker (served from cached_distinct_values, zero per-frame scan)
+    let all_values = &modal.cached_distinct_values;
+    let val_needle = modal.value_search_input.text.trim().to_lowercase();
     let visible_values: Vec<(String, usize)> = all_values
         .iter()
         .filter(|(val, _)| {
@@ -937,7 +1004,7 @@ pub fn column_filter_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
             } else {
                 val.as_str()
             };
-            display.to_ascii_lowercase().contains(&val_needle)
+            display.to_lowercase().contains(&val_needle)
         })
         .cloned()
         .collect();
@@ -1002,9 +1069,10 @@ pub fn column_filter_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
             } else {
                 raw_val.clone()
             };
+            let raw_lower = raw_val.to_lowercase();
             let is_checked = selected_one_of
                 .iter()
-                .any(|sel| sel.eq_ignore_ascii_case(&raw_val));
+                .any(|sel| sel.to_lowercase() == raw_lower);
             let tk_val = modal.table_key.clone();
             let cn_val = active_col_name.clone();
             let toggle_val = raw_val;
@@ -1106,7 +1174,7 @@ pub fn column_filter_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
             action_button("tfilter-done-footer", "Apply & Close", true, p)
                 .h(28.0)
                 .px(12.0)
-                .on_press(|st: &mut State| st.table_filter_modal = None),
+                .on_press(|st: &mut State| st.commit_and_close_table_filter_modal()),
         );
 
     let card = col()

@@ -2,6 +2,13 @@
 
 All notable changes to AnchorGenius Crawl are documented in this file.
 
+## [0.3.0] - 2026-12-18
+
+- **Logo A2 Brand Rollout:** Replaced the legacy sailboat emblem with the approved AnchorGenius Logo A2 (Cap & Eyes Stamp on `#F7F4EC` Paper tile, `#0B1F3A` ink) across the Rune desktop app bar, Launchpad, macOS `AppIcon.icns` bundle, Linux/Nix hicolor SVG and 512px PNG icons, Windows HiDPI multi-size `.ico` (16/24/32/48/64/128/256px) embedded via `build.rs`, and single-file HTML/PDF report watermarks.
+- **Visual Per-Column Table Sort, Cell-Value Filtering & Export Provenance:** Added clickable column sorting, a reusable Sort & Filter modal with per-column distinct cell-value checkboxes, Unicode case-insensitive search, numeric min/max range filters with validation, removable active filter chips, and filter-aware exports across all 32 desktop tables and lists. Every filtered export writes a dedicated `Filters Applied` provenance record (2nd worksheet in `.xlsx`, companion `-filters.csv` alongside pure RFC 4180 `.csv`, `# Filters Applied` section in `.txt`, consistent JSON `rows` + `filters_applied` / `filters_sheet`, and `Filters Applied` section in HTML/PDF reports).
+- **Live Crawl Loading Stage & Progress Indicators:** Added a dedicated live crawl processing view with a 4-stage pipeline stepper (`Rules & Entry`, `Crawling Pages`, `Sitemaps`, `Link Checks`), live streaming URL feed with HTTP status and TTFB, elapsed/pace telemetry, automatic origin wait notice, opt-in `"Inspect Preliminary Data"` toggle, and a slim persistent Live Crawl Progress Banner when inspecting partial results.
+- **Crawler & Desktop Hang Fixes:** Promoted canonical apex <-> `www.` hosts on depth 0 (with canonical `robots.txt` refetch and `Crawl-delay` enforcement), followed redirects on `robots.txt`, capped gzip sitemap inflation at 50 MiB, bounded HTTP/sitemap/HEAD probe timeouts with streaming 4 MiB body limits, replaced quadratic `list_unprobed_outlinks` SQL with linear `O(n)` filtering, moved async store writes onto `spawn_blocking`, switched client event delivery to lag-resilient `subscribe_mpsc`, and aligned UI/export query parity across Scoped URL Ledger (`25,000` row cap) and all 6 Outliers datasets.
+
 ## [0.2.0] - 2026-12-18
 
 - **Five Level-1 Drill-Down Hubs:** Added Architecture, Templates, Issues, Outliers, and Signals & Links hubs with clickable Site Summary card titles, a slim crawl section switcher, template sorting, severity/depth/outlier filters, and corridor link tables.

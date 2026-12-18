@@ -11,13 +11,22 @@ pub enum ParsedSitemap {
     Index(Vec<String>),
 }
 
+/// Maximum uncompressed sitemap size per the sitemaps.org specification (50 MiB).
+const MAX_SITEMAP_UNCOMPRESSED_BYTES: u64 = 50 * 1024 * 1024;
+
 /// Decompress gzipped sitemap bytes if the gzip magic header is present, otherwise decode UTF-8.
+///
+/// Caps gzip inflation at 50 MiB (the sitemaps.org specification limit) to defend against gzip bombs.
 pub fn decode_sitemap_bytes(bytes: &[u8]) -> String {
+    decode_sitemap_bytes_with_limit(bytes, MAX_SITEMAP_UNCOMPRESSED_BYTES)
+}
+
+fn decode_sitemap_bytes_with_limit(bytes: &[u8], max_uncompressed_bytes: u64) -> String {
     if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-        let mut decoder = GzDecoder::new(bytes);
-        let mut out = String::new();
-        if decoder.read_to_string(&mut out).is_ok() {
-            return out;
+        let mut decoder = GzDecoder::new(bytes).take(max_uncompressed_bytes);
+        let mut decompressed = Vec::new();
+        if decoder.read_to_end(&mut decompressed).is_ok() {
+            return String::from_utf8_lossy(&decompressed).into_owned();
         }
     }
     String::from_utf8_lossy(bytes).into_owned()
@@ -321,5 +330,25 @@ mod tests {
             parse_sitemap_xml(&decoded),
             ParsedSitemap::UrlSet(vec!["https://example.com/gz-page".into()])
         );
+    }
+
+    #[test]
+    fn caps_gzip_decompression_at_sitemap_limit() {
+        // Compress 52 MiB of highly compressible bytes (exceeding the 50 MiB sitemaps.org cap).
+        let chunk = vec![b'a'; 64 * 1024];
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        let total_chunks = (52 * 1024 * 1024) / chunk.len();
+        for _ in 0..total_chunks {
+            enc.write_all(&chunk).expect("write chunk");
+        }
+        let bomb_gz = enc.finish().expect("finish bomb");
+        assert!(bomb_gz.len() < 512 * 1024, "test payload should compress tightly");
+
+        // Verify helper cap on small limit and full 50 MiB cap on public decode_sitemap_bytes.
+        let small_capped = decode_sitemap_bytes_with_limit(&bomb_gz, 1024);
+        assert_eq!(small_capped.len(), 1024);
+
+        let full_capped = decode_sitemap_bytes(&bomb_gz);
+        assert_eq!(full_capped.len(), MAX_SITEMAP_UNCOMPRESSED_BYTES as usize);
     }
 }

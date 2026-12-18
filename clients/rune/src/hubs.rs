@@ -1,10 +1,12 @@
+use std::sync::Arc;
+
 use crawl_app_api::{
     ChartExportKind, ColumnFilter, ColumnFilterOp, CrawlHub, DEPTH_LABELS, InkwakePalette,
-    IssueSeverity, OpenHint, PageRow, PaneSlot, Rgba8, RootCause, SamplePageSummary, TableViewSpec,
-    TemplateColumn, TemplateContract, WorkspaceRoute, apply_table_view, human_issue_label,
-    sheet_click_depth, sheet_content_depth, sheet_corridor_links, sheet_depth_bucket_pages,
-    sheet_latency_histogram, sheet_link_corridors, sheet_outliers_pages, sheet_root_causes,
-    sheet_templates, short_url_path, template_health_score,
+    IssueSeverity, OpenHint, PageRow, PaneSlot, Rgba8, RootCause, SamplePageSummary, StatusFilter,
+    TableViewSpec, TemplateColumn, TemplateContract, WorkspaceRoute, apply_table_view,
+    human_issue_label, sheet_click_depth, sheet_content_depth, sheet_corridor_links,
+    sheet_depth_bucket_pages, sheet_latency_histogram, sheet_link_corridors, sheet_outliers_pages,
+    sheet_root_causes, sheet_templates, short_url_path, template_health_score,
 };
 use rune::tok::TextStyle;
 use rune::{Color, Cursor, El, col, el, row, spacer, text};
@@ -463,7 +465,7 @@ fn render_architecture_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pan
         .unwrap_or(1)
         .max(1) as f32;
 
-    let matrix_sheet = sheet_click_depth(report);
+    let matrix_sheet = Arc::new(sheet_click_depth(report));
     let matrix_spec = s.table_view_spec("hub-arch-matrix");
     let matrix_filtered = apply_table_view(&matrix_sheet, matrix_spec);
     let tpl_indices: Vec<usize> = matrix_filtered
@@ -879,11 +881,11 @@ fn render_architecture_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pan
     }
 
     // Filtered Depth URLs Explorer Card
-    let arch_urls_sheet = sheet_depth_bucket_pages(
+    let arch_urls_sheet = Arc::new(sheet_depth_bucket_pages(
         s.hub_arch_depth,
         s.hub_arch_template.as_deref(),
         &s.hub_arch_pages,
-    );
+    ));
     let arch_urls_spec = s.table_view_spec("hub-arch-urls");
     let arch_urls_filtered = apply_table_view(&arch_urls_sheet, arch_urls_spec);
 
@@ -1454,7 +1456,7 @@ fn render_templates_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: 
             .child(row().w_full().gap(8.0).child(kpi_schema).child(kpi_crit))
     };
 
-    let tpl_sheet = sheet_templates(&s.sounding);
+    let tpl_sheet = Arc::new(sheet_templates(&s.sounding));
     let tpl_spec = s.table_view_spec("hub-templates");
     let tpl_filtered = apply_table_view(&tpl_sheet, tpl_spec);
 
@@ -1697,7 +1699,7 @@ fn render_templates_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: 
             "tpl-sort-health",
             "HEALTH",
             TemplateSortCol::Health,
-            None,
+            Some((14, "Health Score")),
             64.0,
         ));
 
@@ -1968,7 +1970,7 @@ fn render_issues_hub(
         })
     };
 
-    let causes_sheet = sheet_root_causes(&s.sounding);
+    let causes_sheet = Arc::new(sheet_root_causes(&s.sounding));
     let causes_base_spec = s.table_view_spec("hub-issues-causes");
     let mut causes_merged_spec = causes_base_spec.clone();
     if let Some(sev) = s.hub_issues_severity {
@@ -2694,6 +2696,8 @@ fn issue_cause_xray_detail(
                                 ChartExportKind::UrlLedger {
                                     template_scope: export_tpl_scope,
                                     issue_scope: export_issue_scope,
+                                    status_filter: StatusFilter::All,
+                                    search: None,
                                 },
                                 cause_url_view,
                                 p,
@@ -2946,11 +2950,11 @@ fn render_outliers_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: P
     };
 
     let outliers_title = format!("Outliers · {mode_label}");
-    let outliers_sheet = sheet_outliers_pages(
+    let outliers_sheet = Arc::new(sheet_outliers_pages(
         &export_kind.display_label(),
         Some(format!("{} of {} matching URLs", s.hub_outliers_rows.len(), total)),
         &s.hub_outliers_rows,
-    );
+    ));
     let outliers_spec = s.table_view_spec("hub-outliers");
     let outliers_filtered = apply_table_view(&outliers_sheet, outliers_spec);
     let shown = outliers_filtered.matching_rows;
@@ -3478,7 +3482,7 @@ fn render_signals_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: Pa
     let lat_denom = lat_total.max(1) as f32;
     let bucket_colors = [p.good, p.sea, p.sea, p.warn, p.coral];
 
-    let lat_sheet = sheet_latency_histogram(report);
+    let lat_sheet = Arc::new(sheet_latency_histogram(report));
     let lat_spec = s.table_view_spec("hub-signals-latency");
     let lat_filtered = apply_table_view(&lat_sheet, lat_spec);
 
@@ -3711,7 +3715,7 @@ fn render_signals_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: Pa
     let wb = &report.word_breakdown;
     let w_total = wb.thin_under_300 + wb.standard_300_1000 + wb.long_over_1000;
     let w_denom = w_total.max(1) as f32;
-    let words_sheet = sheet_content_depth(report);
+    let words_sheet = Arc::new(sheet_content_depth(report));
     let words_spec = s.table_view_spec("hub-signals-content");
     let words_filtered = apply_table_view(&words_sheet, words_spec);
 
@@ -3943,7 +3947,7 @@ fn render_signals_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: Pa
         .child(tpl_words_list);
 
     // Bottom 2-Column Link Corridors Explorer
-    let corridors_sheet = sheet_link_corridors(report);
+    let corridors_sheet = Arc::new(sheet_link_corridors(report));
     let corridors_spec = s.table_view_spec("hub-signals-corridors");
     let corridors_filtered = apply_table_view(&corridors_sheet, corridors_spec);
 
@@ -4131,7 +4135,11 @@ fn render_signals_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: Pa
     let (cor_from, cor_to) = active_corridor
         .clone()
         .unwrap_or_else(|| (String::new(), String::new()));
-    let links_sheet = sheet_corridor_links(&cor_from, &cor_to, &s.hub_signals_corridor_links);
+    let links_sheet = Arc::new(sheet_corridor_links(
+        &cor_from,
+        &cor_to,
+        &s.hub_signals_corridor_links,
+    ));
     let links_spec = s.table_view_spec("hub-signals-links");
     let links_filtered = apply_table_view(&links_sheet, links_spec);
     let links_ctx = if !cor_from.is_empty() && !cor_to.is_empty() {
