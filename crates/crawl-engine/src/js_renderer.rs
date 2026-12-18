@@ -116,6 +116,20 @@ struct RenderTempDir {
     path: PathBuf,
 }
 
+fn new_private_dir_builder() -> fs::DirBuilder {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder
+    }
+    #[cfg(not(unix))]
+    {
+        fs::DirBuilder::new()
+    }
+}
+
 impl RenderTempDir {
     fn create() -> std::io::Result<Self> {
         let base = env::temp_dir();
@@ -127,12 +141,7 @@ impl RenderTempDir {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let dir = base.join(format!("ag-crawl-js-{pid}-{nanos}-{seq}"));
-            let mut builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
+            let builder = new_private_dir_builder();
             match builder.create(&dir) {
                 Ok(()) => return Ok(Self { path: dir }),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,

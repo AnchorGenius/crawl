@@ -300,14 +300,22 @@ fn read_stderr_summary(path: &Path) -> String {
     String::from_utf8_lossy(&buf).trim().to_string()
 }
 
-fn create_private_subdir(path: &Path) -> Result<(), ExportError> {
-    let mut builder = fs::DirBuilder::new();
+fn new_private_dir_builder() -> fs::DirBuilder {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
         builder.mode(0o700);
+        builder
     }
-    builder.create(path)?;
+    #[cfg(not(unix))]
+    {
+        fs::DirBuilder::new()
+    }
+}
+
+fn create_private_subdir(path: &Path) -> Result<(), ExportError> {
+    new_private_dir_builder().create(path)?;
     Ok(())
 }
 
@@ -377,12 +385,7 @@ impl RenderTempDir {
                 .unwrap_or(0);
             let candidate = base.join(format!("ag-crawl-pdf-{pid}-{seq}-{nanos}"));
 
-            let mut builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
+            let builder = new_private_dir_builder();
             match builder.create(&candidate) {
                 Ok(()) => return Ok(Self { path: candidate }),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -409,8 +412,10 @@ impl Drop for RenderTempDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::{ReportScope, ReportTone};
 
+    #[cfg(unix)]
     fn sample_doc() -> ReportDocument {
         ReportDocument {
             title: "PDF Smoke Test".to_string(),
