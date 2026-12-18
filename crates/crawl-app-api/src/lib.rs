@@ -57,7 +57,7 @@ pub use digest::{
 };
 pub use report_builder::{
     ChartExportKind, ReportExportResult, ReportRequest, ReportTarget, build_chart_sheet,
-    build_report_document,
+    build_report_document, template_health_score,
 };
 pub use theme::{InkwakePalette, Rgba8};
 pub use workspace::{
@@ -335,11 +335,33 @@ impl AppHandle {
                 render_js,
             } => self.start_verify_urls(cause_id, issue_code, urls, render_js),
             Command::ExportCsv { run_id, path } => {
-                let rows = self.export_csv(run_id, &path)?;
-                let _ = self
-                    .inner
-                    .events
-                    .send(AppEvent::CsvExported { run_id, rows, path });
+                let app = self.clone();
+                self.inner.runtime.spawn(async move {
+                    let export_app = app.clone();
+                    let export_path = path.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        export_app.export_csv(run_id, &export_path)
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(rows)) => {
+                            let _ = app
+                                .inner
+                                .events
+                                .send(AppEvent::CsvExported { run_id, rows, path });
+                        }
+                        Ok(Err(err)) => {
+                            let _ = app.inner.events.send(AppEvent::Error {
+                                message: format!("CSV export failed: {err}"),
+                            });
+                        }
+                        Err(join_err) => {
+                            let _ = app.inner.events.send(AppEvent::Error {
+                                message: format!("CSV export task failed: {join_err}"),
+                            });
+                        }
+                    }
+                });
                 Ok(())
             }
             Command::SyncRunToCloud { run_id, config } => self.start_cloud_sync(run_id, config),
@@ -1153,6 +1175,17 @@ impl AppHandle {
     ) -> Result<Vec<SamplePageSummary>, AppError> {
         let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
         Ok(store.list_pages_for_depth_bucket(run_id, depth_bucket, template_id, limit)?)
+    }
+
+    /// Single-pass BFS click-depth bucketing across all 6 tiers (`0..=4` and `5 = SHELF`).
+    pub fn list_pages_by_depth_buckets(
+        &self,
+        run_id: i64,
+        template_id: Option<&str>,
+        per_bucket_limit: usize,
+    ) -> Result<[Vec<SamplePageSummary>; 6], AppError> {
+        let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+        Ok(store.list_pages_by_depth_buckets(run_id, template_id, per_bucket_limit)?)
     }
 
     /// Exact internal link corridor drill-down between `from_template` and `to_template`.
@@ -3946,5 +3979,71 @@ mod tests {
             .list_all_pages_for_export(shop_run, 10_000)
             .expect("export");
         assert_eq!(exported.len(), 20);
+
+        // Single-pass list_pages_by_depth_buckets on AppHandle matches pages_for_depth_bucket across all 6 tiers.
+        let all_buckets = cat_app
+            .list_pages_by_depth_buckets(cat_run, None, 500)
+            .expect("app single-pass buckets");
+        for (bucket, actual) in all_buckets.iter().enumerate() {
+            let expected = cat_app
+                .pages_for_depth_bucket(cat_run, Some(bucket), None, 500)
+                .expect("app single bucket");
+            assert_eq!(actual, &expected, "app handle bucket {bucket} mismatch");
+        }
+    }
+
+    #[test]
+    fn dispatch_export_csv_runs_async_off_ui_thread_and_emits_events() {
+        let app = AppHandle::open_in_memory().expect("open in memory");
+        let run_id = app.seed_sounding_demo_run(false).expect("seed");
+        let mut rx = app.subscribe();
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ag-crawl-async-csv-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let out_path = dir.join("export.csv");
+
+        app.dispatch(Command::ExportCsv {
+            run_id,
+            path: out_path.clone(),
+        })
+        .expect("dispatch ok");
+
+        match rx.blocking_recv().expect("receive event") {
+            AppEvent::CsvExported {
+                run_id: ev_run,
+                rows,
+                path,
+            } => {
+                assert_eq!(ev_run, run_id);
+                assert_eq!(rows, 20);
+                assert_eq!(path, out_path);
+            }
+            other => panic!("expected CsvExported, got {other:?}"),
+        }
+        let csv = fs::read_to_string(&out_path).expect("read csv");
+        assert!(csv.starts_with("url,final_url,status_code,depth,"));
+
+        // Invalid path emits AppEvent::Error asynchronously without blocking or failing dispatch.
+        let bad_path = dir.join("missing-parent-dir").join("out.csv");
+        app.dispatch(Command::ExportCsv {
+            run_id,
+            path: bad_path,
+        })
+        .expect("dispatch bad path returns Ok immediately");
+        match rx.blocking_recv().expect("receive error event") {
+            AppEvent::Error { message } => {
+                assert!(message.contains("CSV export failed"), "msg: {message}");
+            }
+            other => panic!("expected AppEvent::Error, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

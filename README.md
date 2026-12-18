@@ -19,9 +19,10 @@ Read the complete user documentation on [anchorgenius.com/docs/crawl](https://an
 ### Core Rust workspace
 
 - `crates/crawl-engine`: async HTTP/2 crawler, global request pacer honoring `Crawl-delay`, `robots.txt` and gzipped/namespaced XML sitemap discovery (deferred seeding to preserve click depth), manual redirect chain tracer (up to 10 hops), 11 page issue detectors, gzipped raw HTML snapshots with SHA-256, headless Chrome/Chromium JS rendering (`PageRenderer`), deterministic DOM content and section analysis (boilerplate stripping, signal ratio, 11 content lints, AI Passage Readiness, Flesch readability, term alignment, missing-alt image evidence, section diffs), structured data validation (JSON-LD, Microdata, RDFa, 14 Schema.org Rich Result families, 5 1:1 HTML parity checks, OpenGraph/Twitter Cards, `hreflang` and feed discovery), redirect-aware `HEAD`/`GET` link probing, crawl presets (`Conservative`, `Balanced`, `Fast`, `Unlimited`), and Live Weirs.
-- `crates/crawl-store`: local SQLite WAL store (`crawl_runs`, `pages`, `links`, `url_overlays`, `link_probes`), Sounding Desk analytical engine (BFS depth strata, URL templates, root-cause folding, link corridors, What-If Bridge simulator, latency histogram), longitudinal single-URL page history with field/section/schema diffs, template content and schema blueprints, 3-tier link status resolution, run-to-run diffs, and 12-column CSV export.
+- `crates/crawl-store`: local SQLite WAL store (`crawl_runs`, `pages`, `links`, `url_overlays`, `link_probes`), Sounding Desk analytical engine (single-pass BFS depth strata, URL templates, root-cause folding, link corridors, What-If Bridge simulator, latency histogram), longitudinal single-URL page history with field/section/schema diffs, template content and schema blueprints, 3-tier link status resolution, run-to-run diffs, and formula-safe CSV export.
+- `crates/crawl-export`: pure-Rust export and shareable report framework supporting formula-safe RFC 4180 CSV, aligned plain-text/Markdown tables, JSON, multi-sheet OOXML `.xlsx` workbooks, self-contained interactive HTML reports (interactive SVG charts, series toggles, counts-vs-% switching, cross-filtering, inline CSV/SVG downloads, light/dark toggle, strict CSP, and small AnchorGenius watermark), and isolated headless Chromium PDF reports.
 - `crates/crawl-sync`: AnchorGenius Cloud raw HTML upload client (zero fetch credits), 28-day Search Console reverse-sync overlay client, and org crawl-slice worker protocol (`HttpSyncClient`).
-- `crates/crawl-app-api`: UI-framework-agnostic client boundary (`AppHandle`, `Command`, `AppEvent`, `PageDigest`, `WorkspaceState`, `ActivityLog`, Inkwake light/dark palettes, default XDG SQLite path).
+- `crates/crawl-app-api`: UI-framework-agnostic client boundary (`AppHandle`, `Command`, `AppEvent`, `PageDigest`, `WorkspaceState`, `ActivityLog`, per-chart and full-report export builders, canonical `template_health_score`, Inkwake light/dark palettes, default XDG SQLite path).
 - `crates/crawl-cli`: headless CLI binary `ag-crawl` (`run`, `runs`, `inspect`, `export`, `diff`, `sync`, `worker`).
 
 ### Native desktop client (`clients/rune`)
@@ -29,14 +30,16 @@ Read the complete user documentation on [anchorgenius.com/docs/crawl](https://an
 Isolated in its own Cargo workspace so Rune's `[patch.crates-io]` overrides never leak into core crates, CLI, or headless workers:
 
 - **Crawls Hub & Speed Presets:** site silhouette cards with run deltas, Safe/Balanced/Fast/Unlimited presets, Live Weir mid-crawl exclusions, robots/sitemap/Chrome JS toggles.
-- **Sounding Desk & 5 Optical Lenses:** Site Health gauge, Structure depth strata, Hydration raw-vs-JS curtain wipe, Flow Sankey river + live What-If Bridge depth simulator, plus Demand (GSC clicks) and Bridges (competing pages & semantic links) when connected to AnchorGenius Cloud.
+- **Sounding Desk, 5 Drill-Down Hubs & 5 Optical Lenses:** Site Health gauge, clickable Site Summary cards opening dedicated Level-1 hubs (Architecture, Templates, Issues, Outliers, Signals & Links), Structure depth strata, Hydration raw-vs-JS curtain wipe, Flow Sankey river + live What-If Bridge depth simulator, plus Demand (GSC clicks) and Bridges (competing pages & semantic links) when connected to AnchorGenius Cloud.
+- **Universal Exports & Shareable Reports:** inline `CSV | XLSX | TXT` export capsules on every chart, plus the Export Shareable Report modal generating offline interactive HTML, PDF, Excel `.xlsx`, plain-text, CSV, and JSON reports for full sites, templates, or individual pages.
 - **Template Cutaway & Blueprints:** inbound link corridors, anomaly buckets, Template Content Blueprint (consensus H2/H3 skeleton + missing-section outliers), and Template Schema & Rich Coverage.
 - **Six-tab Page Detail Inspector:** Digest & Audit (expandable Needs Attention drawers, missing-alt image evidence, 8 follow-up actions), Content Structure (Document Flow minimap, lints, highlighted heading tree), Schema & Rich Data (Rich Result cards, social preview, 1:1 HTML parity, Entity Graph, raw JSON-LD blocks, hreflang/feeds), Incoming Links, Outgoing Links (6 filters + live on-demand `HEAD` probing), and History (4 sparklines + field/section/schema diffs).
-- **Split View, Ledger & Chrome:** side-by-side page and run comparison with signed deltas, 10k+ row virtualized Scoped Ledger, native CSV picker, Activity Log drawer, Inkwake Light and Midnight Ocean Dark themes, and `Alt+Left`/`Alt+Right` navigation.
+- **W1 Genius Display System:** subtle framed four-ink sea-glass (`#DDE9F2`) and moonlit (`#316284`) print plates with dynamic on-watch / off-watch poses and dry watch hints across welcome, Cloud Connect, Site Summary, Export modal, and empty states (toggleable in Settings).
+- **Split View, Ledger & Chrome:** side-by-side page and run comparison with signed deltas, 10k+ row virtualized Scoped Ledger, native file pickers, Activity Log drawer, Inkwake Light and Midnight Ocean Dark themes, and `Alt+Left`/`Alt+Right` navigation.
 
 ## Replaceable client rule
 
-Every UI client under `clients/` depends only on `crates/crawl-app-api`. Clients never import `crawl-engine`, `crawl-store`, `crawl-sync`, SQLite, or HTTP libraries directly.
+Every UI client under `clients/` depends only on `crates/crawl-app-api`. Clients never import `crawl-engine`, `crawl-store`, `crawl-sync`, `crawl-export`, SQLite, or HTTP libraries directly.
 
 ## Quick start (inside `nix develop` or Cargo)
 
@@ -49,10 +52,15 @@ cargo build --release --workspace --locked
 cargo run -p crawl-cli -- run https://example.com --max-pages 500 --concurrency 4 --rps 5 --db ./crawl.db
 cargo run -p crawl-cli -- run https://example.com --render-js --db ./crawl.db
 
-# Query, export CSV, and compare local runs
+# Query, export charts/reports, and compare local runs
 cargo run -p crawl-cli -- runs --db ./crawl.db
 cargo run -p crawl-cli -- inspect --filter issues --limit 40 --db ./crawl.db
 cargo run -p crawl-cli -- export --out ./crawl.csv --db ./crawl.db
+cargo run -p crawl-cli -- export --report site --format html --out ./site-report.html --db ./crawl.db
+cargo run -p crawl-cli -- export --report site --format pdf --out ./site-report.pdf --db ./crawl.db
+cargo run -p crawl-cli -- export --report template --template "/products/*" --format xlsx --out ./products.xlsx --db ./crawl.db
+cargo run -p crawl-cli -- export --chart click-depth --format xlsx --out ./click-depth.xlsx --db ./crawl.db
+cargo run -p crawl-cli -- export --chart outliers-broken --format csv --out ./broken.csv --db ./crawl.db
 cargo run -p crawl-cli -- diff 1 2 --db ./crawl.db
 
 # Sync to AnchorGenius Cloud (0 fetch credits; token needs archive:write and archive:read)
@@ -68,14 +76,14 @@ cargo run --manifest-path clients/rune/Cargo.toml
 cargo run --manifest-path clients/rune/Cargo.toml -- --scene seeded --snap ./preview.png
 ```
 
-Note: `ag-crawl` does not read `AG_TOKEN` automatically; pass `--token` explicitly. For `--render-js`, set `ANCHORGENIUS_CHROME_BIN` if Chrome/Chromium is not on `PATH` (required on Windows today).
+Note: `ag-crawl` does not read `AG_TOKEN` automatically; pass `--token` explicitly. For `--render-js` and PDF report export, set `ANCHORGENIUS_CHROME_BIN` if Chrome/Chromium is not on `PATH` (required on Windows today).
 
 ## Packaging, dev ship, and container worker
 
 - **Nix:** `flake.nix` exposes `packages.<system>.ag-crawl-rune` (default), `packages.<system>.ag-crawl`, and `devShells.<system>.default`.
 - **Linux dev host sync:** `./scripts/ship-dev.sh <ssh-host> [--no-build] [--with-db] [--launch]` updates NixOS hosts via `nix profile` and supports non-NixOS Linux hosts via remote native `cargo build` and `~/.local` install.
 - **Container worker:** `Dockerfile` builds a slim Debian image shipping `/usr/local/bin/ag-crawl` as non-root user `crawler` (uid 10001). Mount a uid-10001-writable volume at `/data` (or pass `--db /tmp/crawl.db`). Chromium is not bundled in the container image.
-- **Desktop release bundles:** `.github/workflows/release.yml` and templates under `packaging/` prepare macOS Apple Silicon DMG, Homebrew Cask, Linux x86_64 tarball, and Windows Winget manifests for tagged releases (`v*`). Homebrew and Winget manifests remain placeholder templates until the first release tag is cut.
+- **Desktop release bundles:** `.github/workflows/release.yml` and templates under `packaging/` prepare macOS Apple Silicon DMG, Intel + Apple Silicon CLI tarballs, Homebrew Cask, Linux x86_64 tarball, and Windows Winget manifests for tagged releases (`v*`). Homebrew and Winget manifests remain placeholder templates until the first release tag is cut.
 
 ## Connect to AnchorGenius Cloud
 

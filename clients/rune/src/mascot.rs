@@ -157,6 +157,7 @@ pub enum GeniusPlateKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GeniusState {
     Watching,
+    Crawling,
     Open,
     Clear,
     Idle,
@@ -167,6 +168,7 @@ impl GeniusState {
     pub const fn slug(self) -> &'static str {
         match self {
             Self::Watching => "watching",
+            Self::Crawling => "crawling",
             Self::Open => "open",
             Self::Clear => "clear",
             Self::Idle => "idle",
@@ -245,6 +247,11 @@ pub const GENIUS_SLOTS: &[GeniusSlotSpec] = &[
                 state: GeniusState::Watching,
                 pose: GeniusPose::Calm,
                 hint: "Syncing Search Console record.",
+            },
+            GeniusSlotBinding {
+                state: GeniusState::Crawling,
+                pose: GeniusPose::Calm,
+                hint: "Crawling pages on watch.",
             },
             GeniusSlotBinding {
                 state: GeniusState::Open,
@@ -354,8 +361,11 @@ pub const fn watch_status_state(
     syncing: bool,
     total_pages: usize,
 ) -> GeniusState {
-    if running || syncing {
+    if syncing {
         return GeniusState::Watching;
+    }
+    if running {
+        return GeniusState::Crawling;
     }
     if total_pages == 0 {
         return GeniusState::Idle;

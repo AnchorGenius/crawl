@@ -11,6 +11,7 @@ use crate::tabular::format_cell_display;
 use crate::{CellValue, ExportError, ExportSheet, ExportWorkbook};
 
 const MAX_SHEET_NAME_CHARS: usize = 31;
+const MAX_EXCEL_CELL_CHARS: usize = 32_767;
 const MIN_COL_WIDTH: f64 = 10.0;
 const MAX_COL_WIDTH: f64 = 56.0;
 
@@ -101,6 +102,12 @@ fn sanitize_and_dedupe_sheet_name(
     if base.is_empty() {
         return Err(ExportError::InvalidSheetName(raw.to_string()));
     }
+
+    let base = if base.eq_ignore_ascii_case("history") {
+        "History Data".to_string()
+    } else {
+        base
+    };
 
     let base_lower = base.to_lowercase();
     if seen_lower.insert(base_lower) {
@@ -310,7 +317,7 @@ fn build_worksheet_xml(sheet: &ExportSheet) -> String {
         let _ = writeln!(xml, r#"    <row r="{row_num}" ht="24" customHeight="1">"#);
         for (col_idx, header) in sheet.columns.iter().enumerate() {
             let cell_ref = format!("{}{row_num}", col_index_to_letters(col_idx));
-            let escaped = xml_escape(header);
+            let escaped = xml_escape_truncated(header, MAX_EXCEL_CELL_CHARS);
             let _ = writeln!(
                 xml,
                 r#"      <c r="{cell_ref}" s="1" t="inlineStr"><is><t xml:space="preserve">{escaped}</t></is></c>"#
@@ -326,7 +333,7 @@ fn build_worksheet_xml(sheet: &ExportSheet) -> String {
             let cell_ref = format!("{}{row_num}", col_index_to_letters(col_idx));
             match cell {
                 CellValue::Text(s) => {
-                    let escaped = xml_escape(s);
+                    let escaped = xml_escape_truncated(s, MAX_EXCEL_CELL_CHARS);
                     let _ = writeln!(
                         xml,
                         r#"      <c r="{cell_ref}" s="0" t="inlineStr"><is><t xml:space="preserve">{escaped}</t></is></c>"#
@@ -411,8 +418,18 @@ fn col_index_to_letters(mut idx: usize) -> String {
 
 /// Escape XML entities and strip characters forbidden by XML 1.0.
 fn xml_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+    xml_escape_truncated(input, usize::MAX)
+}
+
+/// Escape XML entities, strip XML 1.0 illegal characters, and char-safely cap the
+/// emitted character count at `max_chars` (e.g. Excel's 32,767-character cell limit).
+fn xml_escape_truncated(input: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(input.len().min(max_chars.saturating_mul(2)));
+    let mut emitted = 0usize;
     for ch in input.chars() {
+        if emitted >= max_chars {
+            break;
+        }
         let code = ch as u32;
         if (code < 0x20 && !matches!(ch, '\t' | '\n' | '\r'))
             || code == 0xFFFE
@@ -428,6 +445,7 @@ fn xml_escape(input: &str) -> String {
             '\'' => out.push_str("&apos;"),
             _ => out.push(ch),
         }
+        emitted += 1;
     }
     out
 }
@@ -603,5 +621,91 @@ impl ZipWriter {
         self.buf.extend_from_slice(&0u16.to_le_bytes()); // comment len
 
         Ok(self.buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ReportDocument, ReportScope, ReportSection, ReportTableSpec, ReportTone, report_to_workbook,
+    };
+
+    #[test]
+    fn sanitize_sheet_name_remaps_reserved_history_case_insensitively() {
+        let mut seen = HashSet::new();
+        assert_eq!(
+            sanitize_and_dedupe_sheet_name("History", &mut seen).expect("History remap"),
+            "History Data"
+        );
+        assert_eq!(
+            sanitize_and_dedupe_sheet_name("history", &mut seen).expect("lowercase history remap"),
+            "History Data (2)"
+        );
+        assert_eq!(
+            sanitize_and_dedupe_sheet_name("  'HISTORY'  ", &mut seen)
+                .expect("quoted uppercase history remap"),
+            "History Data (3)"
+        );
+    }
+
+    #[test]
+    fn worksheet_xml_truncates_multibyte_text_at_excel_32767_char_limit() {
+        let long_multibyte: String = "é".repeat(MAX_EXCEL_CELL_CHARS + 500);
+        let sheet = ExportSheet {
+            name: "Long Text".to_string(),
+            subtitle: None,
+            columns: vec!["Body".to_string()],
+            rows: vec![vec![CellValue::Text(long_multibyte)]],
+        };
+
+        let xml = build_worksheet_xml(&sheet);
+        let start_marker = r#"<c r="A2" s="0" t="inlineStr"><is><t xml:space="preserve">"#;
+        let start = xml.find(start_marker).expect("A2 cell present") + start_marker.len();
+        let end = xml[start..].find("</t>").expect("closing </t>") + start;
+        let cell_text = &xml[start..end];
+        assert_eq!(cell_text.chars().count(), MAX_EXCEL_CELL_CHARS);
+        assert!(cell_text.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn report_to_workbook_with_empty_titles_exports_valid_xlsx() {
+        let doc = ReportDocument {
+            title: String::new(),
+            subtitle: String::new(),
+            scope: ReportScope::Site,
+            site_host: String::new(),
+            run_label: String::new(),
+            health_score: None,
+            verdict_tone: ReportTone::Neutral,
+            verdict_headline: String::new(),
+            verdict_detail: String::new(),
+            sections: vec![
+                ReportSection::DataTable(ReportTableSpec {
+                    id: String::new(),
+                    title: "   ".to_string(),
+                    subtitle: String::new(),
+                    columns: vec!["Col".to_string()],
+                    rows: vec![vec![CellValue::Text("ok".to_string())]],
+                    searchable: false,
+                    initial_limit: 0,
+                }),
+                ReportSection::DataTable(ReportTableSpec {
+                    id: String::new(),
+                    title: "History".to_string(),
+                    subtitle: String::new(),
+                    columns: vec!["Col".to_string()],
+                    rows: vec![vec![CellValue::Int(1)]],
+                    searchable: false,
+                    initial_limit: 0,
+                }),
+            ],
+        };
+
+        let wb = report_to_workbook(&doc);
+        assert!(!wb.title.trim().is_empty());
+        assert!(wb.sheets.iter().all(|s| !s.name.trim().is_empty()));
+        let bytes = export_workbook_xlsx(&wb).expect("xlsx export must succeed");
+        assert!(bytes.starts_with(b"PK\x03\x04"));
     }
 }

@@ -89,7 +89,7 @@ pub struct AnomalyBucket {
     pub sample_page_ids: Vec<i64>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SamplePageSummary {
     pub page_id: i64,
     pub url: String,
@@ -418,16 +418,16 @@ fn page_depth_bucket(p: &ScanPage) -> usize {
     }
 }
 
-struct TemplateAssignment {
-    flat_root: bool,
-    page_template: Vec<String>,
-    final_groups: Vec<(String, bool, String, Vec<usize>)>,
-    other_label: Option<String>,
-    other_raw_templates: HashSet<String>,
+pub(crate) struct TemplateAssignment {
+    pub(crate) flat_root: bool,
+    pub(crate) page_template: Vec<String>,
+    pub(crate) final_groups: Vec<(String, bool, String, Vec<usize>)>,
+    pub(crate) other_label: Option<String>,
+    pub(crate) other_raw_templates: HashSet<String>,
 }
 
 impl TemplateAssignment {
-    fn page_matches_template(&self, page_idx: usize, url: &str, template_id: &str) -> bool {
+    pub(crate) fn page_matches_template(&self, page_idx: usize, url: &str, template_id: &str) -> bool {
         if template_id == "Sitewide" {
             return true;
         }
@@ -441,7 +441,7 @@ impl TemplateAssignment {
         url_matches_template(url, template_id, self.flat_root)
     }
 
-    fn uncrawled_url_matches_template(&self, url: &str, template_id: &str) -> bool {
+    pub(crate) fn url_matches_template(&self, url: &str, template_id: &str) -> bool {
         if template_id == "Sitewide" {
             return true;
         }
@@ -452,9 +452,26 @@ impl TemplateAssignment {
         self.other_label.as_deref() == Some(template_id)
             && self.other_raw_templates.contains(&raw_tpl)
     }
+
+    fn uncrawled_url_matches_template(&self, url: &str, template_id: &str) -> bool {
+        self.url_matches_template(url, template_id)
+    }
 }
 
-fn assign_templates_for_urls<'a>(urls: impl Iterator<Item = &'a str>) -> TemplateAssignment {
+pub(crate) fn load_template_assignment(
+    conn: &Connection,
+    run_id: i64,
+) -> Result<TemplateAssignment, StoreError> {
+    let mut stmt = conn.prepare("SELECT url FROM pages WHERE run_id = ?1 ORDER BY id ASC")?;
+    let urls = stmt
+        .query_map(params![run_id], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(assign_templates_for_urls(urls.iter().map(String::as_str)))
+}
+
+pub(crate) fn assign_templates_for_urls<'a>(
+    urls: impl Iterator<Item = &'a str>,
+) -> TemplateAssignment {
     let url_list: Vec<&'a str> = urls.collect();
     let single_count = url_list
         .iter()
@@ -2106,20 +2123,16 @@ pub fn simulate_link_bridge(
     to_template: &str,
 ) -> Result<BridgeSimulation, StoreError> {
     let pages = load_scan_pages(conn, run_id)?;
-    let single_count = pages
-        .iter()
-        .filter(|p| classify_url_template(&p.url).0 == "__ROOT_SINGLE__")
-        .count();
-    let flat_root = single_count > 12;
+    let assignment = assign_templates_for_urls(pages.iter().map(|p| p.url.as_str()));
 
     let mut from_min_depth = u32::MAX;
     let mut target_depths: Vec<u32> = Vec::new();
 
-    for p in &pages {
-        if url_matches_template(&p.url, from_template, flat_root) {
+    for (idx, p) in pages.iter().enumerate() {
+        if assignment.page_matches_template(idx, &p.url, from_template) {
             from_min_depth = from_min_depth.min(p.depth);
         }
-        if url_matches_template(&p.url, to_template, flat_root) {
+        if assignment.page_matches_template(idx, &p.url, to_template) {
             target_depths.push(p.depth);
         }
     }
@@ -2154,6 +2167,81 @@ pub fn simulate_link_bridge(
         old_avg_depth: old_sum as f32 / count,
         new_avg_depth: new_sum as f32 / count,
     })
+}
+
+fn compare_scan_page_priority(a: &ScanPage, b: &ScanPage) -> std::cmp::Ordering {
+    b.issues
+        .len()
+        .cmp(&a.issues.len())
+        .then_with(|| b.response_time_ms.cmp(&a.response_time_ms))
+        .then_with(|| a.url.cmp(&b.url))
+}
+
+fn sample_page_summary_from_scan(p: &ScanPage, role_tag: &str) -> SamplePageSummary {
+    SamplePageSummary {
+        page_id: p.id,
+        url: p.url.clone(),
+        status_code: p.status_code,
+        depth: p.depth,
+        title: p.title.clone(),
+        h1: p.h1.clone(),
+        canonical_url: p.canonical_url.clone(),
+        word_count: p.word_count,
+        response_time_ms: p.response_time_ms,
+        redirect_hops: p.redirect_hops,
+        issues_count: p.issues.len(),
+        gsc_clicks_28d: p.overlay.as_ref().and_then(|o| o.gsc_clicks_28d),
+        role_tag: role_tag.to_owned(),
+    }
+}
+
+/// List pages grouped across all 6 BFS click-depth buckets (`0..=3` = D0..D3, `4` = D4+,
+/// `5` = SHELF for unlinked or 4xx/5xx pages) in a single DB scan and BFS pass.
+///
+/// Uses the exact same `apply_true_bfs_depths`, template assignment, and priority ordering as
+/// `list_pages_for_depth_bucket` and `build_sounding_report`.
+pub fn list_pages_by_depth_buckets(
+    conn: &Connection,
+    run_id: i64,
+    template_id: Option<&str>,
+    per_bucket_limit: usize,
+) -> Result<[Vec<SamplePageSummary>; 6], StoreError> {
+    let mut out: [Vec<SamplePageSummary>; 6] = std::array::from_fn(|_| Vec::new());
+    if per_bucket_limit == 0 {
+        return Ok(out);
+    }
+    let mut pages = load_scan_pages(conn, run_id)?;
+    if pages.is_empty() {
+        return Ok(out);
+    }
+    apply_true_bfs_depths(conn, run_id, &mut pages)?;
+
+    let assignment = assign_templates_for_urls(pages.iter().map(|p| p.url.as_str()));
+    let tpl_filter = template_id
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && *t != "Sitewide");
+
+    let mut bucket_indices: [Vec<usize>; 6] = std::array::from_fn(|_| Vec::new());
+    for (idx, p) in pages.iter().enumerate() {
+        if let Some(tpl) = tpl_filter
+            && !assignment.page_matches_template(idx, &p.url, tpl)
+        {
+            continue;
+        }
+        let bucket = page_depth_bucket(p).min(5);
+        bucket_indices[bucket].push(idx);
+    }
+
+    for (bucket, indices) in bucket_indices.iter_mut().enumerate() {
+        indices.sort_by(|&a, &b| compare_scan_page_priority(&pages[a], &pages[b]));
+        indices.truncate(per_bucket_limit);
+        out[bucket] = indices
+            .iter()
+            .map(|&idx| sample_page_summary_from_scan(&pages[idx], &assignment.page_template[idx]))
+            .collect();
+    }
+
+    Ok(out)
 }
 
 /// List pages belonging to an exact BFS click-depth bucket (`0..=3` = D0..D3, `4` = D4+,
@@ -2199,36 +2287,12 @@ pub fn list_pages_for_depth_bucket(
         })
         .collect();
 
-    matched.sort_by(|&a, &b| {
-        pages[b]
-            .issues
-            .len()
-            .cmp(&pages[a].issues.len())
-            .then_with(|| pages[b].response_time_ms.cmp(&pages[a].response_time_ms))
-            .then_with(|| pages[a].url.cmp(&pages[b].url))
-    });
+    matched.sort_by(|&a, &b| compare_scan_page_priority(&pages[a], &pages[b]));
     matched.truncate(limit);
 
     Ok(matched
         .into_iter()
-        .map(|idx| {
-            let p = &pages[idx];
-            SamplePageSummary {
-                page_id: p.id,
-                url: p.url.clone(),
-                status_code: p.status_code,
-                depth: p.depth,
-                title: p.title.clone(),
-                h1: p.h1.clone(),
-                canonical_url: p.canonical_url.clone(),
-                word_count: p.word_count,
-                response_time_ms: p.response_time_ms,
-                redirect_hops: p.redirect_hops,
-                issues_count: p.issues.len(),
-                gsc_clicks_28d: p.overlay.as_ref().and_then(|o| o.gsc_clicks_28d),
-                role_tag: assignment.page_template[idx].clone(),
-            }
-        })
+        .map(|idx| sample_page_summary_from_scan(&pages[idx], &assignment.page_template[idx]))
         .collect())
 }
 

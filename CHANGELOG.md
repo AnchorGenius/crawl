@@ -2,8 +2,12 @@
 
 All notable changes to AnchorGenius Crawl are documented in this file.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-18
 
+- **Five Level-1 Drill-Down Hubs:** Added Architecture, Templates, Issues, Outliers, and Signals & Links hubs with clickable Site Summary card titles, a slim crawl section switcher, template sorting, severity/depth/outlier filters, and corridor link tables.
+- **Shareable Report & Chart Export Framework (`crates/crawl-export`):** Added pure-Rust zero-new-dependency export builders for CSV (with spreadsheet formula-injection protection), aligned plain-text/Markdown tables, JSON, multi-sheet OOXML `.xlsx` workbooks, composable single-file interactive HTML reports (SVG charts, series toggles, counts-vs-% switching, cross-filtering, inline CSV/SVG downloads, light/dark toggle, strict CSP, and small AnchorGenius watermark), and isolated sandboxed headless Chromium PDF export.
+- **Universal Per-Chart Exports & CLI `export` Upgrade:** Added inline `CSV | XLSX | TXT` capsules across Site Summary, Hubs, Template Cutaway, and Page Detail charts, a native Export Shareable Report modal in `clients/rune`, and `--report`, `--chart`, `--format`, `--template`, `--page`, `--no-watermark`, and `--dark` options in `ag-crawl export`.
+- **Canonical W1 Genius Display System:** Added the 6-pose W1 (Bridge Peacoat & Submariner Knit) concrete-hex SVG pack (`desk`, `calm`, `waist`, `alert`, `happy`, `sleep`; light and dark), declarative `GENIUS_SLOTS` registry mirroring `manifest.json`, and framed sea-glass (`#DDE9F2`) / moonlit (`#316284`) four-ink print plates with dynamic watch hints across welcome, Cloud Connect, summary scoreboard, export modal, and empty states.
 - **Sounding Desk desktop workspace:** Added the Crawls Hub with Site Silhouettes, three-level structural navigation (`Crawls > Host > Template > Page`), up to 10 deduplicated workspace tabs, Smart Tabs vs In-Place settings, `Alt+Left`/`Alt+Right` history, Master-Detail and side-by-side Split View with signed `PageComparisonDelta`, 5 Optical Lenses (`Structure`, `Hydration`, `Flow` + live `What-If Bridge` simulator, `Demand`, `Bridges`), Activity Log drawer, Settings modal, 4-tier responsive layout, and always-visible themed scrollbars.
 - **Crawl presets & Live Weirs:** Added `Conservative` (safe default: 250 pages, depth 5, 2 workers, 1.5 req/s), `Balanced`, `Fast`, and `Unlimited` presets plus live mid-crawl Weir exclusion patterns for faceted query traps.
 - **Six-tab Page Detail & Needs Attention drawers:** Added health score gauge, Signal-vs-Silence contract strip, expandable Needs Attention drawers (`WHAT THIS MEANS`, `EVIDENCE`, `HOW TO FIX`), concrete missing-alt image evidence (Body vs Chrome location, src, dimensions), 8 typed follow-up actions, SERP snippet preview, collapsible technical metadata, shortest crawl path from `D0`, and single-URL live re-fetch.
@@ -11,7 +15,7 @@ All notable changes to AnchorGenius Crawl are documented in this file.
 - **Schema & Rich Data Inspector & Template Schema Blueprint:** Added offline extraction for JSON-LD (with line/col syntax diagnostics), Microdata, RDFa, OpenGraph, Twitter Cards, `hreflang` (BCP-47 + `x-default`), and RSS/Atom/JSON feeds; validation across 14 Schema.org Rich Result families; 5 1:1 HTML parity checks; filterable Entity Graph; schema diffs; and template coverage blueprints.
 - **HTTP Link Statuses & Live HEAD Probing:** Added 3-tier link status resolution (`CrawledRun`, `HeadProbe`, `PreviousRun`), `link_probes` SQLite table, bounded post-crawl outlink probing, 6 outlink filters, and on-demand `Check Unchecked` live `HEAD` probing (with `GET` fallback) in Outgoing Links.
 - **Longitudinal Page History:** Added multi-crawl per-URL history with 4 GPU sparklines (TTFB, words, inlinks/depth, issues), run-by-run field/section/schema diff timeline, and one-click split run comparison.
-- **Storage, packaging & tooling:** Added XDG default desktop DB path (`$XDG_DATA_HOME/anchorgenius-crawl/crawl.db`), native non-blocking CSV save dialog (`rfd`), non-NixOS Linux support in `scripts/ship-dev.sh`, and hosted user docs at `https://anchorgenius.com/docs/crawl`.
+- **Storage, packaging, CI & tooling:** Added XDG default desktop DB path (`$XDG_DATA_HOME/anchorgenius-crawl/crawl.db`), native non-blocking save dialogs (`rfd`), non-NixOS Linux support in `scripts/ship-dev.sh`, Windows CI coverage for `clients/rune`, `macos-15-intel` release runner, and hosted user docs at `https://anchorgenius.com/docs/crawl`.
 
 ## [0.1.0] - 2026-12-13
 

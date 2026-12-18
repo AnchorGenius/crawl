@@ -1,7 +1,7 @@
 use crawl_app_api::{
     ChartExportKind, CrawlHub, DEPTH_LABELS, InkwakePalette, IssueSeverity, OpenHint, PageRow,
     PaneSlot, Rgba8, RootCause, SamplePageSummary, TemplateColumn, TemplateContract,
-    WorkspaceRoute, human_issue_label, short_url_path,
+    WorkspaceRoute, human_issue_label, short_url_path, template_health_score,
 };
 use rune::tok::TextStyle;
 use rune::{Color, Cursor, El, col, el, row, spacer, text};
@@ -2413,10 +2413,10 @@ fn render_outliers_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: P
     let export_kind = match mode {
         OutliersHubMode::Slow => ChartExportKind::OutliersSlow,
         OutliersHubMode::Deep => ChartExportKind::OutliersDeep,
-        OutliersHubMode::Broken
-        | OutliersHubMode::Redirects
-        | OutliersHubMode::Thin
-        | OutliersHubMode::MissingAlt => ChartExportKind::OutliersIssues,
+        OutliersHubMode::Broken => ChartExportKind::OutliersBroken,
+        OutliersHubMode::Redirects => ChartExportKind::OutliersRedirects,
+        OutliersHubMode::Thin => ChartExportKind::OutliersThin,
+        OutliersHubMode::MissingAlt => ChartExportKind::OutliersMissingAlt,
     };
 
     let mode_tab = |key: &'static str,
@@ -3708,23 +3708,6 @@ fn severity_style(sev: IssueSeverity, p: InkwakePalette) -> (Rgba8, Rgba8, &'sta
         IssueSeverity::Warning => (p.warn, p.warn_soft, "WARNING"),
         IssueSeverity::Info => (p.sea, p.sea_soft, "INFO"),
     }
-}
-
-fn template_health_score(tpl: &TemplateColumn) -> f32 {
-    let c = &tpl.contract;
-    let contract_avg = (c.title_ok_pct
-        + c.h1_ok_pct
-        + c.canonical_ok_pct
-        + c.indexable_ok_pct
-        + c.meta_desc_ok_pct
-        + c.alt_text_ok_pct
-        + c.fast_ok_pct)
-        / 7.0;
-    let total = tpl.total_pages.max(1) as f32;
-    let crit_pen = (tpl.critical_pages as f32 / total) * 35.0;
-    let warn_pen = (tpl.warning_pages as f32 / total) * 12.0;
-    let trap_pen = if tpl.is_param_trap { 15.0 } else { 0.0 };
-    (contract_avg - crit_pen - warn_pen - trap_pen).clamp(0.0, 100.0)
 }
 
 fn health_tone_colors(score: f32, p: InkwakePalette) -> (Rgba8, Rgba8) {

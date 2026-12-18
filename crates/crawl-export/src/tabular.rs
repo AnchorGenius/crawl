@@ -56,42 +56,84 @@ pub fn export_sheet_csv(sheet: &ExportSheet) -> String {
     let mut out = String::new();
 
     if !sheet.columns.is_empty() {
-        write_csv_row(&mut out, sheet.columns.iter().map(String::as_str));
+        for (idx, header) in sheet.columns.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            write_csv_text_field(&mut out, header);
+        }
+        out.push('\n');
     }
 
     let col_count = sheet.columns.len();
     for row in &sheet.rows {
         let len = row.len().max(col_count);
-        let mut fields = Vec::with_capacity(len);
         for idx in 0..len {
-            match row.get(idx) {
-                Some(cell) => fields.push(format_cell_display(cell)),
-                None => fields.push(String::new()),
+            if idx > 0 {
+                out.push(',');
             }
+            let cell = row.get(idx).unwrap_or(&CellValue::Empty);
+            write_csv_cell(&mut out, cell);
         }
-        write_csv_row(&mut out, fields.iter().map(String::as_str));
+        out.push('\n');
     }
 
     out
 }
 
-fn write_csv_row<'a, I>(out: &mut String, fields: I)
-where
-    I: IntoIterator<Item = &'a str>,
-{
-    for (idx, field) in fields.into_iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        write_csv_field(out, field);
-    }
-    out.push('\n');
+fn is_csv_formula_trigger(ch: char) -> bool {
+    matches!(ch, '=' | '+' | '-' | '@' | '\t' | '\r')
 }
 
-fn write_csv_field(out: &mut String, field: &str) {
-    let needs_quotes = field
-        .bytes()
-        .any(|b| matches!(b, b',' | b'"' | b'\n' | b'\r'));
+fn needs_csv_formula_neutralization(text: &str) -> bool {
+    let Some(first) = text.chars().next() else {
+        return false;
+    };
+    if is_csv_formula_trigger(first) {
+        return true;
+    }
+    text.trim_start_matches(|ch: char| ch.is_whitespace() && ch != '\t' && ch != '\r')
+        .chars()
+        .next()
+        .is_some_and(is_csv_formula_trigger)
+}
+
+fn write_csv_cell(out: &mut String, cell: &CellValue) {
+    match cell {
+        CellValue::Text(s) => write_csv_text_field(out, s),
+        CellValue::Int(_)
+        | CellValue::Float(_)
+        | CellValue::Pct(_)
+        | CellValue::Bool(_)
+        | CellValue::Empty => {
+            let formatted = format_cell_display(cell);
+            write_csv_field(out, &formatted, false);
+        }
+    }
+}
+
+fn write_csv_text_field(out: &mut String, field: &str) {
+    if needs_csv_formula_neutralization(field) {
+        out.push('"');
+        out.push('\'');
+        for ch in field.chars() {
+            if ch == '"' {
+                out.push_str("\"\"");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('"');
+        return;
+    }
+    write_csv_field(out, field, false);
+}
+
+fn write_csv_field(out: &mut String, field: &str, force_quote: bool) {
+    let needs_quotes = force_quote
+        || field
+            .bytes()
+            .any(|b| matches!(b, b',' | b'"' | b'\n' | b'\r'));
     if !needs_quotes {
         out.push_str(field);
         return;
@@ -257,11 +299,16 @@ fn sanitize_txt_cell(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut prev_space = false;
     for ch in raw.chars() {
-        if ch == '\n' || ch == '\r' || ch == '\t' {
+        if matches!(ch, '\n' | '\r' | '\t') {
             if !prev_space {
                 out.push(' ');
                 prev_space = true;
             }
+        } else if (ch as u32) < 0x20 {
+            continue;
+        } else if ch == '|' {
+            out.push_str("\\|");
+            prev_space = false;
         } else {
             out.push(ch);
             prev_space = false;
@@ -337,10 +384,15 @@ pub fn report_to_workbook(doc: &ReportDocument) -> ExportWorkbook {
         sheets.push(section_to_sheet(section, idx + 1));
     }
 
-    ExportWorkbook {
-        title: doc.title.clone(),
-        sheets,
-    }
+    let title = if !doc.title.trim().is_empty() {
+        doc.title.trim().to_string()
+    } else if !doc.site_host.trim().is_empty() {
+        doc.site_host.trim().to_string()
+    } else {
+        "Crawl Report".to_string()
+    };
+
+    ExportWorkbook { title, sheets }
 }
 
 fn build_overview_sheet(doc: &ReportDocument) -> ExportSheet {
@@ -562,10 +614,13 @@ fn non_empty_opt(raw: &str) -> Option<String> {
 
 fn non_empty_name(raw: &str, index: usize, fallback_prefix: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        format!("{fallback_prefix} {index}")
-    } else {
+    let has_usable_chars = trimmed
+        .chars()
+        .any(|ch| !ch.is_control() && !ch.is_whitespace() && ch != '\'');
+    if has_usable_chars {
         trimmed.to_string()
+    } else {
+        format!("{fallback_prefix} {index}")
     }
 }
 
@@ -621,4 +676,112 @@ pub fn report_to_txt(doc: &ReportDocument) -> String {
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ReportScope, ReportTableSpec, ReportTone};
+
+    #[test]
+    fn sanitize_txt_cell_escapes_pipes_and_strips_control_chars() {
+        assert_eq!(sanitize_txt_cell("Alpha | Beta | Gamma"), "Alpha \\| Beta \\| Gamma");
+        assert_eq!(
+            sanitize_txt_cell("clean\x00\x01\x07\x1b[31mred\x1f"),
+            "clean[31mred"
+        );
+        assert_eq!(
+            sanitize_txt_cell("  line1\r\n\tline2 | next\x08  "),
+            "line1 line2 \\| next"
+        );
+    }
+
+    #[test]
+    fn csv_neutralizes_formula_injection_on_strings_and_headers_only() {
+        let sheet = ExportSheet {
+            name: "Formula Guard".to_string(),
+            subtitle: None,
+            columns: vec![
+                "=HEADER".to_string(),
+                "Payload".to_string(),
+                "Int".to_string(),
+                "Float".to_string(),
+                "Pct".to_string(),
+            ],
+            rows: vec![
+                vec![
+                    CellValue::Text("=SUM(A1)".to_string()),
+                    CellValue::Text("+1+1".to_string()),
+                    CellValue::Int(-5),
+                    CellValue::Float(-1.5),
+                    CellValue::Pct(-2.5),
+                ],
+                vec![
+                    CellValue::Text("-2+3".to_string()),
+                    CellValue::Text("@SUM".to_string()),
+                    CellValue::Int(0),
+                    CellValue::Float(0.0),
+                    CellValue::Pct(0.0),
+                ],
+                vec![
+                    CellValue::Text(" =cmd".to_string()),
+                    CellValue::Text("\t=1".to_string()),
+                    CellValue::Text("\r=2".to_string()),
+                    CellValue::Text("=CMD(\"calc\")".to_string()),
+                    CellValue::Text("safe".to_string()),
+                ],
+            ],
+        };
+
+        let csv = export_sheet_csv(&sheet);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines[0], "\"'=HEADER\",Payload,Int,Float,Pct");
+        assert_eq!(lines[1], "\"'=SUM(A1)\",\"'+1+1\",-5,-1.50,-2.5%");
+        assert_eq!(lines[2], "\"'-2+3\",\"'@SUM\",0,0.00,0.0%");
+        assert_eq!(
+            lines[3],
+            "\"' =cmd\",\"'\t=1\",\"'\r=2\",\"'=CMD(\"\"calc\"\")\",safe"
+        );
+    }
+
+    #[test]
+    fn report_to_workbook_provides_non_empty_fallbacks_when_titles_are_blank() {
+        let doc = ReportDocument {
+            title: "   ".to_string(),
+            subtitle: String::new(),
+            scope: ReportScope::Site,
+            site_host: String::new(),
+            run_label: String::new(),
+            health_score: None,
+            verdict_tone: ReportTone::Neutral,
+            verdict_headline: String::new(),
+            verdict_detail: String::new(),
+            sections: vec![
+                ReportSection::DataTable(ReportTableSpec {
+                    id: String::new(),
+                    title: String::new(),
+                    subtitle: String::new(),
+                    columns: vec!["URL".to_string()],
+                    rows: vec![],
+                    searchable: false,
+                    initial_limit: 0,
+                }),
+                ReportSection::DataTable(ReportTableSpec {
+                    id: String::new(),
+                    title: "'''\x00\x07".to_string(),
+                    subtitle: String::new(),
+                    columns: vec!["URL".to_string()],
+                    rows: vec![],
+                    searchable: false,
+                    initial_limit: 0,
+                }),
+            ],
+        };
+
+        let wb = report_to_workbook(&doc);
+        assert_eq!(wb.title, "Crawl Report");
+        assert_eq!(wb.sheets[0].name, "Overview");
+        assert_eq!(wb.sheets[1].name, "Data 1");
+        assert_eq!(wb.sheets[2].name, "Data 2");
+    }
 }

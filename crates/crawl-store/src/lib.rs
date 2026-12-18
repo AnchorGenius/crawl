@@ -859,7 +859,7 @@ impl CrawlStore {
              LEFT JOIN url_overlays o2 ON o1.id IS NULL AND o2.run_id = p.run_id AND o2.url = p.final_url";
 
         if let Some(tpl) = query.template_id.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-            let flat_root = self.is_flat_root_run(run_id)?;
+            let assignment = sounding::load_template_assignment(&self.conn, run_id)?;
             let rows_sql = format!(
                 "SELECT p.id, p.url, p.final_url, p.status_code, p.depth, p.title, p.h1, p.word_count,
                         p.internal_links_count, p.external_links_count, p.redirect_hops,
@@ -897,14 +897,10 @@ impl CrawlStore {
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
 
-            let filtered: Vec<PageRow> = if tpl.starts_with("Other (") {
-                all_rows
-            } else {
-                all_rows
-                    .into_iter()
-                    .filter(|row| sounding::url_matches_template(&row.url, tpl, flat_root))
-                    .collect()
-            };
+            let filtered: Vec<PageRow> = all_rows
+                .into_iter()
+                .filter(|row| assignment.url_matches_template(&row.url, tpl))
+                .collect();
             let total_matching = filtered.len();
             let rows = filtered.into_iter().skip(offset).take(limit).collect();
             return Ok(PageSlice {
@@ -1506,18 +1502,6 @@ impl CrawlStore {
         Ok(count)
     }
 
-    fn is_flat_root_run(&self, run_id: i64) -> Result<bool, StoreError> {
-        let mut stmt = self.conn.prepare("SELECT url FROM pages WHERE run_id = ?1")?;
-        let urls = stmt
-            .query_map(params![run_id], |r| r.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        let single_count = urls
-            .iter()
-            .filter(|u| sounding::classify_url_template(u).0 == "__ROOT_SINGLE__")
-            .count();
-        Ok(single_count > 12)
-    }
-
     /// List up to `limit` pages for `run_id` (capped at 25,000) for uncapped drill-downs and exports.
     pub fn list_all_pages_for_export(
         &self,
@@ -1544,6 +1528,16 @@ impl CrawlStore {
         compare_run_id: Option<i64>,
     ) -> Result<SoundingReport, StoreError> {
         sounding::build_sounding_report(&self.conn, run_id, compare_run_id)
+    }
+
+    /// Single-pass BFS click-depth bucketing across all 6 tiers (`0..=4` and `5 = SHELF`).
+    pub fn list_pages_by_depth_buckets(
+        &self,
+        run_id: i64,
+        template_id: Option<&str>,
+        per_bucket_limit: usize,
+    ) -> Result<[Vec<SamplePageSummary>; 6], StoreError> {
+        sounding::list_pages_by_depth_buckets(&self.conn, run_id, template_id, per_bucket_limit)
     }
 
     /// Exact BFS click-depth bucket drill-down matching `sounding_report` buckets 100% identically.
@@ -1741,8 +1735,29 @@ fn read_overlay_from_row(
     }))
 }
 
+fn needs_csv_formula_neutralization(s: &str) -> bool {
+    if matches!(
+        s.as_bytes().first(),
+        Some(b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r')
+    ) {
+        return true;
+    }
+    let trimmed = s.trim_start();
+    if matches!(
+        trimmed.as_bytes().first(),
+        Some(b'=' | b'+' | b'-' | b'@')
+    ) {
+        return true;
+    }
+    let leading_ws = &s[..s.len() - trimmed.len()];
+    leading_ws.bytes().any(|b| matches!(b, b'\t' | b'\r'))
+}
+
 fn csv_escape(s: &str) -> String {
-    if s.contains([',', '"', '\n', '\r']) {
+    if needs_csv_formula_neutralization(s) {
+        let escaped = s.replace('"', "\"\"");
+        format!("\"'{escaped}\"")
+    } else if s.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
         s.to_owned()
@@ -2910,5 +2925,307 @@ mod tests {
             .list_all_pages_for_export(run_id, 10_000)
             .expect("export all");
         assert_eq!(exported.len(), 4);
+    }
+
+    #[test]
+    fn export_csv_neutralizes_formula_injection_and_preserves_numeric_columns() {
+        assert_eq!(csv_escape("=SUM(A1:A2)"), "\"'=SUM(A1:A2)\"");
+        assert_eq!(csv_escape("+cmd|' /C calc'!A0"), "\"'+cmd|' /C calc'!A0\"");
+        assert_eq!(csv_escape("-2+3"), "\"'-2+3\"");
+        assert_eq!(csv_escape("@SUM(1+1)"), "\"'@SUM(1+1)\"");
+        assert_eq!(csv_escape("\t=1+1"), "\"'\t=1+1\"");
+        assert_eq!(csv_escape("\r=1+1"), "\"'\r=1+1\"");
+        assert_eq!(csv_escape("  =HYPERLINK(\"https://evil.test\",\"go\")"), "\"'  =HYPERLINK(\"\"https://evil.test\"\",\"\"go\"\")\"");
+        assert_eq!(csv_escape("   +1+1"), "\"'   +1+1\"");
+        assert_eq!(csv_escape("  \tplain"), "\"'  \tplain\"");
+        assert_eq!(csv_escape("Plain Title"), "Plain Title");
+        assert_eq!(csv_escape("Title, with \"quotes\""), "\"Title, with \"\"quotes\"\"\"");
+
+        let mut store = CrawlStore::open_in_memory().expect("mem");
+        let run_id = store.create_run("https://formula.test/").expect("run");
+
+        let mut p1 = sample_page(
+            "https://formula.test/eq",
+            200,
+            Some("=HYPERLINK(\"https://evil.test\",\"Click\")"),
+            vec![],
+        );
+        p1.h1 = Some("  +cmd|' /C calc'!A0".into());
+        p1.word_count = 512;
+        p1.response_time_ms = 95;
+        store.record_page(run_id, &p1).expect("p1");
+
+        let mut p2 = sample_page("https://formula.test/minus", 404, Some("-2+3"), vec![]);
+        p2.h1 = Some("@SUM(1+1)".into());
+        store.record_page(run_id, &p2).expect("p2");
+
+        let mut p3 = sample_page("https://formula.test/ws", 200, Some("\tTabTitle"), vec![]);
+        p3.h1 = Some("\rCrHeading".into());
+        store.record_page(run_id, &p3).expect("p3");
+
+        let mut buf = Vec::new();
+        let count = store.export_csv(run_id, &mut buf).expect("export csv");
+        assert_eq!(count, 3);
+        let csv = String::from_utf8(buf).expect("utf8");
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(
+            lines[0],
+            "url,final_url,status_code,depth,title,h1,word_count,internal_links,external_links,redirect_hops,issues,response_ms"
+        );
+        assert!(
+            lines[1].contains("\"'=HYPERLINK(\"\"https://evil.test\"\",\"\"Click\"\")\""),
+            "expected neutralized =HYPERLINK in line: {}",
+            lines[1]
+        );
+        assert!(
+            lines[1].contains("\"'  +cmd|' /C calc'!A0\""),
+            "expected neutralized leading-space +cmd in line: {}",
+            lines[1]
+        );
+        // Numeric columns must not be quoted or apostrophe-prefixed.
+        assert!(lines[1].contains(",200,1,"), "unexpected status/depth: {}", lines[1]);
+        assert!(lines[1].ends_with(",512,1,0,0,0,95"), "unexpected numeric tail: {}", lines[1]);
+        assert!(lines[2].contains("\"'-2+3\",\"'@SUM(1+1)\""), "line2: {}", lines[2]);
+        assert!(csv.contains("\"'\tTabTitle\""), "expected neutralized tab title");
+        assert!(csv.contains("\"'\rCrHeading\""), "expected neutralized cr h1");
+    }
+
+    #[test]
+    fn list_pages_by_depth_buckets_matches_single_bucket_queries_across_all_tiers() {
+        let mut store = CrawlStore::open_in_memory().expect("mem");
+        let run_id = store.create_run("https://buckets.test/").expect("run");
+
+        let lnk = |to: &str| ExtractedLink {
+            target_url: format!("https://buckets.test{to}"),
+            anchor_text: "Link".into(),
+            rel: String::new(),
+            is_internal: true,
+            in_boilerplate_landmark: false,
+        };
+
+        let mut home = sample_page("https://buckets.test/", 200, Some("Home"), vec![]);
+        home.depth = 0;
+        home.response_time_ms = 40;
+        home.links = vec![lnk("/guides/a"), lnk("/guides/b"), lnk("/products/p1")];
+        store.record_page(run_id, &home).expect("home");
+
+        let mut g_a = sample_page("https://buckets.test/guides/a", 200, Some("A"), vec![]);
+        g_a.depth = 1;
+        g_a.response_time_ms = 110;
+        g_a.links = vec![lnk("/products/p2")];
+        store.record_page(run_id, &g_a).expect("g_a");
+
+        let mut g_b = sample_page(
+            "https://buckets.test/guides/b",
+            200,
+            Some("B"),
+            vec![PageIssue {
+                code: "missing_meta_description".into(),
+                severity: IssueSeverity::Warning,
+                message: "Missing meta".into(),
+            }],
+        );
+        g_b.depth = 1;
+        g_b.response_time_ms = 230;
+        g_b.links = vec![lnk("/products/broken")];
+        store.record_page(run_id, &g_b).expect("g_b");
+
+        let mut p1 = sample_page("https://buckets.test/products/p1", 200, Some("P1"), vec![]);
+        p1.depth = 1;
+        p1.response_time_ms = 320;
+        p1.links = vec![lnk("/")];
+        store.record_page(run_id, &p1).expect("p1");
+
+        let mut p2 = sample_page("https://buckets.test/products/p2", 200, Some("P2"), vec![]);
+        p2.depth = 1;
+        p2.response_time_ms = 180;
+        p2.links = vec![lnk("/products/p3")];
+        store.record_page(run_id, &p2).expect("p2");
+
+        let mut p3 = sample_page("https://buckets.test/products/p3", 200, Some("P3"), vec![]);
+        p3.depth = 1;
+        p3.response_time_ms = 210;
+        p3.links = vec![lnk("/products/p4")];
+        store.record_page(run_id, &p3).expect("p3");
+
+        let mut p4 = sample_page("https://buckets.test/products/p4", 200, Some("P4"), vec![]);
+        p4.depth = 1;
+        p4.response_time_ms = 450;
+        p4.links = vec![lnk("/")];
+        store.record_page(run_id, &p4).expect("p4");
+
+        let mut broken = sample_page(
+            "https://buckets.test/products/broken",
+            404,
+            None,
+            vec![PageIssue {
+                code: "http_4xx".into(),
+                severity: IssueSeverity::Critical,
+                message: "404".into(),
+            }],
+        );
+        broken.depth = 1;
+        broken.links.clear();
+        store.record_page(run_id, &broken).expect("broken");
+
+        let mut orphan = sample_page(
+            "https://buckets.test/products/orphan",
+            200,
+            Some("Orphan"),
+            vec![],
+        );
+        orphan.depth = 1;
+        orphan.links.clear();
+        store.record_page(run_id, &orphan).expect("orphan");
+
+        // Zero limit returns 6 empty buckets.
+        let empty = store
+            .list_pages_by_depth_buckets(run_id, None, 0)
+            .expect("zero limit");
+        assert!(empty.iter().all(Vec::is_empty));
+
+        // Sitewide + per-template + tight per_bucket_limit must match individual calls identically.
+        for tpl in [None, Some("Sitewide"), Some("/products/*"), Some("/guides/*"), Some("CORE (/)")] {
+            for limit in [1usize, 2, 100] {
+                let all_buckets = store
+                    .list_pages_by_depth_buckets(run_id, tpl, limit)
+                    .expect("single-pass buckets");
+                for (bucket, actual) in all_buckets.iter().enumerate() {
+                    let expected = store
+                        .list_pages_for_depth_bucket(run_id, Some(bucket), tpl, limit)
+                        .expect("single bucket");
+                    assert_eq!(
+                        actual, &expected,
+                        "mismatch for template={tpl:?} bucket={bucket} limit={limit}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn query_pages_and_blueprints_scope_other_template_bucket_accurately() {
+        let mut store = CrawlStore::open_in_memory().expect("mem");
+        let run_id = store.create_run("https://many.test/").expect("run");
+
+        let html_for = |heading: &str| {
+            let doc = format!(
+                "<!doctype html><html><head><title>{heading}</title></head>\
+                 <body><main><h1>{heading}</h1><h2>Shared Section</h2><p>Body copy for {heading}.</p></main></body></html>"
+            );
+            crawl_engine::parser::compress_snapshot(doc.as_bytes())
+        };
+
+        // Home (CORE (/)) plus 8 distinct /prefix/* templates:
+        // top 6 stay primary (CORE (/), /t1/* .. /t5/*), leaving /t6/*, /t7/*, /t8/* folded into "Other (3 paths)".
+        let mut home = sample_page("https://many.test/", 200, Some("Home"), vec![]);
+        home.depth = 0;
+        let (gz, sha) = html_for("Home");
+        home.raw_html_gzip = Some(gz);
+        home.raw_html_sha256 = Some(sha);
+        store.record_page(run_id, &home).expect("home");
+
+        for (prefix, count) in [
+            ("t1", 5usize),
+            ("t2", 5),
+            ("t3", 4),
+            ("t4", 4),
+            ("t5", 3),
+            ("t6", 1),
+            ("t7", 1),
+            ("t8", 1),
+        ] {
+            for idx in 1..=count {
+                let url = format!("https://many.test/{prefix}/page-{idx}");
+                let is_404 = prefix == "t7" || (prefix == "t1" && idx == 1);
+                let status = if is_404 { 404 } else { 200 };
+                let issues = if is_404 {
+                    vec![PageIssue {
+                        code: "http_4xx".into(),
+                        severity: IssueSeverity::Critical,
+                        message: "404".into(),
+                    }]
+                } else {
+                    vec![]
+                };
+                let mut page = sample_page(&url, status, Some(&format!("{prefix}-{idx}")), issues);
+                page.depth = if matches!(prefix, "t6" | "t7" | "t8") { 3 } else { 1 };
+                let (gz, sha) = html_for(&format!("{prefix}-{idx}"));
+                page.raw_html_gzip = Some(gz);
+                page.raw_html_sha256 = Some(sha);
+                store.record_page(run_id, &page).expect("record page");
+            }
+        }
+
+        let report = store.sounding_report(run_id, None).expect("sounding");
+        let other_tpl = report
+            .templates
+            .iter()
+            .find(|t| t.id == "Other (3 paths)")
+            .expect("expected Other (3 paths) template column");
+        assert_eq!(other_tpl.total_pages, 3);
+
+        // query_pages scoped to "Other (3 paths)" must return ONLY the 3 folded pages, never all 25 rows.
+        let other_slice = store
+            .query_pages(
+                run_id,
+                &PageQuery {
+                    template_id: Some("Other (3 paths)".into()),
+                    limit: 100,
+                    ..Default::default()
+                },
+            )
+            .expect("other query");
+        assert_eq!(other_slice.total_matching, 3);
+        let mut other_urls: Vec<&str> = other_slice.rows.iter().map(|r| r.url.as_str()).collect();
+        other_urls.sort_unstable();
+        assert_eq!(
+            other_urls,
+            vec![
+                "https://many.test/t6/page-1",
+                "https://many.test/t7/page-1",
+                "https://many.test/t8/page-1",
+            ]
+        );
+
+        // Combining "Other (3 paths)" with a SQL status filter still resolves template membership
+        // against the full run, returning only /t7/page-1 (and NOT /t1/page-1).
+        let other_404 = store
+            .query_pages(
+                run_id,
+                &PageQuery {
+                    template_id: Some("Other (3 paths)".into()),
+                    filter: StatusFilter::ClientError4xx,
+                    limit: 100,
+                    ..Default::default()
+                },
+            )
+            .expect("other 404 query");
+        assert_eq!(other_404.total_matching, 1);
+        assert_eq!(other_404.rows[0].url, "https://many.test/t7/page-1");
+
+        // Content and schema blueprints scoped to "Other (3 paths)" analyze only the two 200 HTML pages (/t6, /t8).
+        let content_bp = store
+            .template_content_blueprint(run_id, "Other (3 paths)")
+            .expect("content bp");
+        assert_eq!(content_bp.analyzed_pages, 2);
+
+        let schema_bp = store
+            .template_schema_blueprint(run_id, "Other (3 paths)")
+            .expect("schema bp");
+        assert_eq!(schema_bp.pages_analyzed, 2);
+
+        // Bridge simulation to "Other (3 paths)" lifts all 3 depth-3 pages to depth 1.
+        let sim = store
+            .simulate_link_bridge(run_id, "CORE (/)", "Other (3 paths)")
+            .expect("bridge sim");
+        assert_eq!(sim.pages_lifted, 3);
+
+        // Single-pass depth buckets scoped to "Other (3 paths)" total 3 pages matching report.
+        let other_buckets = store
+            .list_pages_by_depth_buckets(run_id, Some("Other (3 paths)"), 50)
+            .expect("other buckets");
+        let bucket_total: usize = other_buckets.iter().map(Vec::len).sum();
+        assert_eq!(bucket_total, 3);
     }
 }

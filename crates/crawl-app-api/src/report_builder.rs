@@ -49,6 +49,10 @@ pub enum ChartExportKind {
     OutliersSlow,
     OutliersDeep,
     OutliersIssues,
+    OutliersBroken,
+    OutliersRedirects,
+    OutliersThin,
+    OutliersMissingAlt,
     LatencyHistogram,
     ContentDepth,
     LinkCorridors,
@@ -98,6 +102,10 @@ impl ChartExportKind {
             Self::OutliersSlow => "slow-pages".to_string(),
             Self::OutliersDeep => "deep-pages".to_string(),
             Self::OutliersIssues => "problem-pages".to_string(),
+            Self::OutliersBroken => "broken-pages".to_string(),
+            Self::OutliersRedirects => "redirect-pages".to_string(),
+            Self::OutliersThin => "thin-pages".to_string(),
+            Self::OutliersMissingAlt => "missing-alt-pages".to_string(),
             Self::LatencyHistogram => "ttfb-latency".to_string(),
             Self::ContentDepth => "content-depth".to_string(),
             Self::LinkCorridors => "link-corridors".to_string(),
@@ -169,6 +177,10 @@ impl ChartExportKind {
             Self::OutliersSlow => "Slowest Pages (TTFB)".to_string(),
             Self::OutliersDeep => "Deep & Unlinked Pages".to_string(),
             Self::OutliersIssues => "Pages With Issues".to_string(),
+            Self::OutliersBroken => "Broken Pages (4xx-5xx)".to_string(),
+            Self::OutliersRedirects => "Redirected Pages (3xx)".to_string(),
+            Self::OutliersThin => "Thin Content Pages (<=300w)".to_string(),
+            Self::OutliersMissingAlt => "Missing Alt Text Pages".to_string(),
             Self::LatencyHistogram => "TTFB Latency Distribution".to_string(),
             Self::ContentDepth => "Content Word Depth".to_string(),
             Self::LinkCorridors => "Internal Link Corridors".to_string(),
@@ -336,15 +348,11 @@ pub fn build_chart_sheet(
         }
         ChartExportKind::OutliersDeep => {
             let critical_by_id = load_critical_counts(store, run_id)?;
+            let mut buckets = store.list_pages_by_depth_buckets(run_id, None, MAX_EXPORT_ROWS)?;
             let mut seen: HashSet<i64> = HashSet::new();
             let mut rows = Vec::new();
             for bucket in [5usize, 4, 3] {
-                let pages = store.list_pages_for_depth_bucket(
-                    run_id,
-                    Some(bucket),
-                    None,
-                    MAX_EXPORT_ROWS,
-                )?;
+                let pages = std::mem::take(&mut buckets[bucket]);
                 for page in pages {
                     if !seen.insert(page.page_id) {
                         continue;
@@ -392,6 +400,95 @@ pub fn build_chart_sheet(
             Ok(outlier_rows_sheet(
                 kind.display_label(),
                 Some(format!("{} pages with active issues", slice.rows.len())),
+                &slice.rows,
+            ))
+        }
+        ChartExportKind::OutliersBroken => {
+            let s5 = store.query_pages(
+                run_id,
+                &PageQuery {
+                    filter: StatusFilter::ServerError5xx,
+                    sort: SortColumn::Status,
+                    descending: true,
+                    limit: MAX_EXPORT_ROWS,
+                    ..Default::default()
+                },
+            )?;
+            let s4 = store.query_pages(
+                run_id,
+                &PageQuery {
+                    filter: StatusFilter::ClientError4xx,
+                    sort: SortColumn::Status,
+                    descending: true,
+                    limit: MAX_EXPORT_ROWS,
+                    ..Default::default()
+                },
+            )?;
+            let mut rows = s5.rows;
+            rows.extend(s4.rows);
+            rows.sort_by(|a, b| b.status_code.cmp(&a.status_code).then_with(|| a.id.cmp(&b.id)));
+            rows.truncate(MAX_EXPORT_ROWS);
+            Ok(outlier_rows_sheet(
+                kind.display_label(),
+                Some(format!("{} broken (4xx/5xx) pages", rows.len())),
+                &rows,
+            ))
+        }
+        ChartExportKind::OutliersRedirects => {
+            let slice = store.query_pages(
+                run_id,
+                &PageQuery {
+                    only_redirects: true,
+                    sort: SortColumn::Status,
+                    descending: false,
+                    limit: MAX_EXPORT_ROWS,
+                    ..Default::default()
+                },
+            )?;
+            Ok(outlier_rows_sheet(
+                kind.display_label(),
+                Some(format!("{} redirected pages (3xx or multi-hop)", slice.rows.len())),
+                &slice.rows,
+            ))
+        }
+        ChartExportKind::OutliersThin => {
+            let slice = store.query_pages(
+                run_id,
+                &PageQuery {
+                    filter: StatusFilter::Ok2xx,
+                    max_word_count: Some(300),
+                    sort: SortColumn::WordCount,
+                    descending: false,
+                    limit: MAX_EXPORT_ROWS,
+                    ..Default::default()
+                },
+            )?;
+            Ok(outlier_rows_sheet(
+                kind.display_label(),
+                Some(format!(
+                    "{} thin 2xx pages (<=300 words, thinnest first)",
+                    slice.rows.len()
+                )),
+                &slice.rows,
+            ))
+        }
+        ChartExportKind::OutliersMissingAlt => {
+            let slice = store.query_pages(
+                run_id,
+                &PageQuery {
+                    only_missing_alt: true,
+                    sort: SortColumn::Issues,
+                    descending: true,
+                    limit: MAX_EXPORT_ROWS,
+                    ..Default::default()
+                },
+            )?;
+            Ok(outlier_rows_sheet(
+                kind.display_label(),
+                Some(format!(
+                    "{} pages with images missing alt text",
+                    slice.rows.len()
+                )),
                 &slice.rows,
             ))
         }
@@ -889,7 +986,7 @@ fn build_template_report(
         })?;
 
     let (site_host, run_label) = resolve_run_metadata(store, run_id, sounding.verdict.total_pages)?;
-    let score = compute_template_health_score(tpl);
+    let score = template_health_score(tpl).round().clamp(0.0, 100.0) as u8;
     let tone = if tpl.critical_pages > 0 || score < 65 {
         ReportTone::AtRisk
     } else if tpl.warning_pages > 0 || tpl.unlinked_pages > 0 || score < 88 {
@@ -2358,15 +2455,10 @@ fn collect_balanced_depth_rows(
     template_id: Option<&str>,
     max_rows: usize,
 ) -> Result<Vec<Vec<CellValue>>, AppError> {
-    let mut per_bucket: Vec<(usize, Vec<SamplePageSummary>)> = Vec::with_capacity(6);
-    let mut total_available = 0usize;
-
-    for bucket in 0..6 {
-        let pages =
-            store.list_pages_for_depth_bucket(run_id, Some(bucket), template_id, max_rows)?;
-        total_available += pages.len();
-        per_bucket.push((bucket, pages));
-    }
+    let buckets = store.list_pages_by_depth_buckets(run_id, template_id, max_rows)?;
+    let total_available: usize = buckets.iter().map(Vec::len).sum();
+    let per_bucket: Vec<(usize, Vec<SamplePageSummary>)> =
+        buckets.into_iter().enumerate().collect();
 
     let mut out = Vec::with_capacity(total_available.min(max_rows));
     if total_available <= max_rows {
@@ -2586,16 +2678,23 @@ fn compute_weighted_avg_depth(templates: &[TemplateColumn]) -> f64 {
     weighted / total_pages as f64
 }
 
-fn compute_template_health_score(tpl: &TemplateColumn) -> u8 {
+/// Canonical 0..=100 template health score shared across Templates Hub UI and exported reports.
+#[must_use]
+pub fn template_health_score(tpl: &TemplateColumn) -> f32 {
     let c = &tpl.contract;
-    let contract_avg =
-        (c.indexable_ok_pct + c.title_ok_pct + c.h1_ok_pct + c.canonical_ok_pct) / 4.0;
+    let contract_avg = (c.title_ok_pct
+        + c.h1_ok_pct
+        + c.canonical_ok_pct
+        + c.indexable_ok_pct
+        + c.meta_desc_ok_pct
+        + c.alt_text_ok_pct
+        + c.fast_ok_pct)
+        / 7.0;
     let total = tpl.total_pages.max(1) as f32;
-    let crit_penalty = (tpl.critical_pages as f32 / total) * 40.0;
-    let warn_penalty = (tpl.warning_pages as f32 / total) * 15.0;
-    let unlinked_penalty = (tpl.unlinked_pages as f32 / total) * 15.0;
-    let raw = (contract_avg - crit_penalty - warn_penalty - unlinked_penalty).round();
-    raw.clamp(5.0, 100.0) as u8
+    let crit_pen = (tpl.critical_pages as f32 / total) * 35.0;
+    let warn_pen = (tpl.warning_pages as f32 / total) * 12.0;
+    let trap_pen = if tpl.is_param_trap { 15.0 } else { 0.0 };
+    (contract_avg - crit_pen - warn_pen - trap_pen).clamp(0.0, 100.0)
 }
 
 fn contract_kv(label: &str, pct_val: f32) -> (String, String, ReportTone) {
@@ -3179,5 +3278,261 @@ mod tests {
         assert!(page_txt.contains("Outgoing Links"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dedicated_outlier_chart_variants_filter_and_sort_accurately() {
+        assert_eq!(ChartExportKind::OutliersBroken.suggested_slug(), "broken-pages");
+        assert_eq!(ChartExportKind::OutliersRedirects.suggested_slug(), "redirect-pages");
+        assert_eq!(ChartExportKind::OutliersThin.suggested_slug(), "thin-pages");
+        assert_eq!(ChartExportKind::OutliersMissingAlt.suggested_slug(), "missing-alt-pages");
+        for kind in [
+            ChartExportKind::OutliersBroken,
+            ChartExportKind::OutliersRedirects,
+            ChartExportKind::OutliersThin,
+            ChartExportKind::OutliersMissingAlt,
+        ] {
+            assert!(!kind.display_label().is_empty());
+            assert!(!kind.display_label().contains('\u{2014}'));
+        }
+
+        let mut store = CrawlStore::open_in_memory().expect("mem");
+        let run_id = store.create_run("https://outliers.test/").expect("run");
+
+        let make_page = |url: &str, status: u16, words: u32, missing_alt: u32, issues: Vec<crawl_engine::PageIssue>| {
+            crawl_engine::CrawledPage {
+                url: url.to_owned(),
+                final_url: url.to_owned(),
+                status_code: status,
+                content_type: Some("text/html".into()),
+                redirect_chain: Vec::new(),
+                depth: 1,
+                title: Some(format!("Title {url}")),
+                meta_description: Some("Desc".into()),
+                canonical_url: Some(url.to_owned()),
+                robots_meta: None,
+                h1: Some("Heading".into()),
+                heading_count: 2,
+                word_count: words,
+                internal_links_count: 2,
+                external_links_count: 0,
+                images_count: missing_alt.max(1),
+                images_missing_alt: missing_alt,
+                json_ld_types: Vec::new(),
+                links: Vec::new(),
+                issues,
+                response_time_ms: 150,
+                raw_html_gzip: None,
+                raw_html_sha256: None,
+                fetched_at_unix_ms: 1_765_000_000_000,
+            }
+        };
+
+        let issue = |code: &str, sev: IssueSeverity| crawl_engine::PageIssue {
+            code: code.to_owned(),
+            severity: sev,
+            message: code.to_owned(),
+        };
+
+        // 1. Healthy long page (should not appear in broken, redirects, thin, or missing alt).
+        store
+            .record_page(run_id, &make_page("https://outliers.test/healthy", 200, 950, 0, vec![]))
+            .expect("healthy");
+
+        // 2. Broken 404 (thin word count, must appear in Broken, NOT in Thin because Thin requires Ok2xx).
+        store
+            .record_page(
+                run_id,
+                &make_page(
+                    "https://outliers.test/missing-404",
+                    404,
+                    40,
+                    0,
+                    vec![issue("http_4xx", IssueSeverity::Critical)],
+                ),
+            )
+            .expect("404");
+
+        // 3. Broken 503 (must sort BEFORE 404 in OutliersBroken).
+        store
+            .record_page(
+                run_id,
+                &make_page(
+                    "https://outliers.test/crash-503",
+                    503,
+                    20,
+                    0,
+                    vec![issue("http_5xx", IssueSeverity::Critical)],
+                ),
+            )
+            .expect("503");
+
+        // 4. Redirected page (200 final with 1 hop).
+        let mut redir_hop = make_page(
+            "https://outliers.test/moved-hop",
+            200,
+            180,
+            0,
+            vec![issue("redirect", IssueSeverity::Info)],
+        );
+        redir_hop.final_url = "https://outliers.test/healthy".into();
+        redir_hop.redirect_chain = vec![crawl_engine::RedirectHop {
+            url: "https://outliers.test/moved-hop".into(),
+            status_code: 301,
+        }];
+        store.record_page(run_id, &redir_hop).expect("redir hop");
+
+        // 5. Direct 302 redirect status.
+        store
+            .record_page(run_id, &make_page("https://outliers.test/moved-302", 302, 50, 0, vec![]))
+            .expect("302");
+
+        // 6. Thin 2xx page (120 words) + 2 issues + missing alt.
+        store
+            .record_page(
+                run_id,
+                &make_page(
+                    "https://outliers.test/thin-120",
+                    200,
+                    120,
+                    3,
+                    vec![
+                        issue("thin_content", IssueSeverity::Warning),
+                        issue("images_missing_alt", IssueSeverity::Info),
+                    ],
+                ),
+            )
+            .expect("thin 120");
+
+        // 7. Thin 2xx page (260 words) + 1 issue + missing alt.
+        store
+            .record_page(
+                run_id,
+                &make_page(
+                    "https://outliers.test/thin-260",
+                    200,
+                    260,
+                    1,
+                    vec![issue("images_missing_alt", IssueSeverity::Info)],
+                ),
+            )
+            .expect("thin 260");
+
+        // 8. Long 2xx page with missing alt and 3 issues (sorts first in MissingAlt).
+        store
+            .record_page(
+                run_id,
+                &make_page(
+                    "https://outliers.test/alt-heavy",
+                    200,
+                    800,
+                    4,
+                    vec![
+                        issue("missing_meta_description", IssueSeverity::Warning),
+                        issue("long_title", IssueSeverity::Warning),
+                        issue("images_missing_alt", IssueSeverity::Info),
+                    ],
+                ),
+            )
+            .expect("alt heavy");
+
+        let urls_of = |sheet: &ExportSheet| -> Vec<String> {
+            sheet
+                .rows
+                .iter()
+                .map(|r| match &r[1] {
+                    CellValue::Text(u) => u.clone(),
+                    other => panic!("expected URL text, got {other:?}"),
+                })
+                .collect()
+        };
+
+        // OutliersBroken: 503 then 404 (status DESC).
+        let broken = build_chart_sheet(&store, run_id, &ChartExportKind::OutliersBroken)
+            .expect("broken sheet");
+        assert_eq!(
+            urls_of(&broken),
+            vec![
+                "https://outliers.test/crash-503".to_string(),
+                "https://outliers.test/missing-404".to_string(),
+            ]
+        );
+
+        // OutliersRedirects: only redirected pages, status ASC (200-with-hop then 302).
+        let redirects = build_chart_sheet(&store, run_id, &ChartExportKind::OutliersRedirects)
+            .expect("redirects sheet");
+        assert_eq!(
+            urls_of(&redirects),
+            vec![
+                "https://outliers.test/moved-hop".to_string(),
+                "https://outliers.test/moved-302".to_string(),
+            ]
+        );
+
+        // OutliersThin: only Ok2xx with word_count <= 300, sorted word_count ASC.
+        // Excludes 404, 503, 302, redirected 200-with-hop, and long pages.
+        let thin = build_chart_sheet(&store, run_id, &ChartExportKind::OutliersThin)
+            .expect("thin sheet");
+        assert_eq!(
+            urls_of(&thin),
+            vec![
+                "https://outliers.test/thin-120".to_string(),
+                "https://outliers.test/thin-260".to_string(),
+            ]
+        );
+
+        // OutliersMissingAlt: only pages with missing alt, sorted issues DESC.
+        let missing_alt = build_chart_sheet(&store, run_id, &ChartExportKind::OutliersMissingAlt)
+            .expect("missing alt sheet");
+        assert_eq!(
+            urls_of(&missing_alt),
+            vec![
+                "https://outliers.test/alt-heavy".to_string(),
+                "https://outliers.test/thin-120".to_string(),
+                "https://outliers.test/thin-260".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn canonical_template_health_score_matches_contract_formula_and_template_report() {
+        let app = AppHandle::open_in_memory().expect("open in memory");
+        let run_id = app.seed_sounding_demo_run(false).expect("seed sounding");
+        let sounding = app.sounding_report(run_id, None).expect("sounding");
+
+        for tpl in &sounding.templates {
+            let expected_f32 = {
+                let c = &tpl.contract;
+                let contract_avg = (c.title_ok_pct
+                    + c.h1_ok_pct
+                    + c.canonical_ok_pct
+                    + c.indexable_ok_pct
+                    + c.meta_desc_ok_pct
+                    + c.alt_text_ok_pct
+                    + c.fast_ok_pct)
+                    / 7.0;
+                let total = tpl.total_pages.max(1) as f32;
+                let crit_pen = (tpl.critical_pages as f32 / total) * 35.0;
+                let warn_pen = (tpl.warning_pages as f32 / total) * 12.0;
+                let trap_pen = if tpl.is_param_trap { 15.0 } else { 0.0 };
+                (contract_avg - crit_pen - warn_pen - trap_pen).clamp(0.0, 100.0)
+            };
+            let got_f32 = crate::template_health_score(tpl);
+            assert!(
+                (got_f32 - expected_f32).abs() < 1e-5,
+                "template {}: expected {expected_f32}, got {got_f32}",
+                tpl.id
+            );
+
+            let doc = app
+                .build_report_document(run_id, &ReportRequest::template(tpl.id.clone()))
+                .expect("template report");
+            assert_eq!(
+                doc.health_score,
+                Some(got_f32.round().clamp(0.0, 100.0) as u8),
+                "report health_score mismatch for template {}",
+                tpl.id
+            );
+        }
     }
 }

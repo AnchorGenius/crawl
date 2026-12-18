@@ -5,8 +5,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use crawl_app_api::{
-    AppError, AppHandle, CrawlConfig, ExportFormat, HttpSyncClient, PageQuery, ReportOptions,
-    ReportRequest, SortColumn, StatusFilter, SyncError,
+    AppError, AppHandle, ChartExportKind, CrawlConfig, ExportFormat, HttpSyncClient, PageQuery,
+    ReportOptions, ReportRequest, SortColumn, StatusFilter, SyncError,
 };
 
 #[derive(Parser)]
@@ -66,6 +66,65 @@ impl From<ExportFormatArg> for ExportFormat {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ChartArg {
+    /// Click depth architecture table (D0..D4+ and SHELF per template).
+    ClickDepth,
+    /// URL templates and technical SEO contract summary.
+    Templates,
+    /// Folded root causes ordered by priority.
+    RootCauses,
+    /// Slowest pages ordered by TTFB descending.
+    OutliersSlow,
+    /// Deep (D3+) and unlinked (SHELF) pages.
+    OutliersDeep,
+    /// Pages with active issues ordered by issue count descending.
+    OutliersIssues,
+    /// Broken 4xx and 5xx pages combined, ordered by status code descending.
+    OutliersBroken,
+    /// Redirected pages (3xx status or redirect hops > 0), ordered by status ascending.
+    OutliersRedirects,
+    /// Thin 2xx pages (<=300 words), ordered by word count ascending.
+    OutliersThin,
+    /// Pages with images missing alt text, ordered by issue count descending.
+    OutliersMissingAlt,
+    /// TTFB latency histogram buckets and p50/p95 summary.
+    LatencyHistogram,
+    /// Content word-count distribution buckets.
+    ContentDepth,
+    /// Inter-template internal link corridors.
+    LinkCorridors,
+    /// 13-column URL Ledger (Status,URL,Final URL,Depth,TTFB (ms),Words,In Links,Ext Links,Redirect Hops,Issues,Critical,Title,H1).
+    UrlLedger,
+}
+
+impl ChartArg {
+    fn into_kind(self, template_scope: Option<String>) -> Result<ChartExportKind> {
+        if template_scope.is_some() && self != Self::UrlLedger {
+            bail!("--template is only supported with --chart url-ledger or without --chart");
+        }
+        Ok(match self {
+            Self::ClickDepth => ChartExportKind::ClickDepth,
+            Self::Templates => ChartExportKind::Templates,
+            Self::RootCauses => ChartExportKind::RootCauses,
+            Self::OutliersSlow => ChartExportKind::OutliersSlow,
+            Self::OutliersDeep => ChartExportKind::OutliersDeep,
+            Self::OutliersIssues => ChartExportKind::OutliersIssues,
+            Self::OutliersBroken => ChartExportKind::OutliersBroken,
+            Self::OutliersRedirects => ChartExportKind::OutliersRedirects,
+            Self::OutliersThin => ChartExportKind::OutliersThin,
+            Self::OutliersMissingAlt => ChartExportKind::OutliersMissingAlt,
+            Self::LatencyHistogram => ChartExportKind::LatencyHistogram,
+            Self::ContentDepth => ChartExportKind::ContentDepth,
+            Self::LinkCorridors => ChartExportKind::LinkCorridors,
+            Self::UrlLedger => ChartExportKind::UrlLedger {
+                template_scope,
+                issue_scope: None,
+            },
+        })
+    }
+}
+
 fn infer_export_format(path: &Path) -> ExportFormat {
     match path
         .extension()
@@ -116,7 +175,14 @@ enum CliCommand {
         #[arg(long, default_value_t = 40)]
         limit: usize,
     },
-    /// Export a crawl run or shareable report (csv, xlsx, txt, json, html, pdf).
+    /// Export a crawl run, chart dataset, or shareable report (csv, xlsx, txt, json, html, pdf).
+    ///
+    /// CSV column schemas:
+    /// - Default unscoped CSV (`--out crawl.csv` or `--format csv` without `--chart`, `--template`,
+    ///   or `--page-url`) writes the legacy 12-column full-run CSV:
+    ///   url,final_url,status_code,depth,title,h1,word_count,internal_links,external_links,redirect_hops,issues,response_ms
+    /// - `--chart url-ledger` (and `--template <T>` CSV) writes the 13-column URL Ledger sheet:
+    ///   Status,URL,Final URL,Depth,TTFB (ms),Words,In Links,Ext Links,Redirect Hops,Issues,Critical,Title,H1
     Export {
         #[arg(long)]
         run: Option<i64>,
@@ -125,7 +191,10 @@ enum CliCommand {
         /// Export format (inferred from --out extension if omitted).
         #[arg(long, value_enum)]
         format: Option<ExportFormatArg>,
-        /// Optional template scope (e.g. "/software/*") for scoped reports.
+        /// Export a specific chart or outlier dataset instead of a full report or legacy CSV.
+        #[arg(long, value_enum)]
+        chart: Option<ChartArg>,
+        /// Optional template scope (e.g. "/software/*") for scoped reports or `--chart url-ledger`.
         #[arg(long)]
         template: Option<String>,
         /// Optional single page URL for a single-page audit report.
@@ -178,6 +247,72 @@ fn resolve_run_id(app: &AppHandle, explicit: Option<i64>) -> Result<i64> {
     runs.first()
         .map(|r| r.id)
         .context("no crawl runs found in database")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_export(
+    app: &AppHandle,
+    run: Option<i64>,
+    out: &Path,
+    format: Option<ExportFormatArg>,
+    chart: Option<ChartArg>,
+    template: Option<String>,
+    page_url: Option<String>,
+    no_watermark: bool,
+) -> Result<String> {
+    if template.is_some() && page_url.is_some() {
+        bail!("pass either --template or --page-url, not both");
+    }
+    if chart.is_some() && page_url.is_some() {
+        bail!("--chart cannot be combined with --page-url");
+    }
+    let run_id = resolve_run_id(app, run)?;
+    let resolved_format = format
+        .map(ExportFormat::from)
+        .unwrap_or_else(|| infer_export_format(out));
+
+    if let Some(chart_arg) = chart {
+        let kind = chart_arg.into_kind(template)?;
+        let res = app.export_chart(run_id, &kind, resolved_format, out)?;
+        return Ok(format!(
+            "Exported {} ({} rows, {} bytes) as {} to {}.",
+            kind.display_label(),
+            res.rows_exported,
+            res.bytes_written,
+            res.format.label(),
+            res.path.display()
+        ));
+    }
+
+    if resolved_format == ExportFormat::Csv && template.is_none() && page_url.is_none() {
+        let rows = app.export_csv(run_id, out)?;
+        return Ok(format!(
+            "Exported {rows} rows (legacy 12-column CSV) from run #{run_id} to {}.",
+            out.display()
+        ));
+    }
+
+    let req = if let Some(url) = page_url {
+        let page_id = app
+            .find_page_id_by_url(run_id, &url)?
+            .with_context(|| format!("page URL '{url}' not found in run #{run_id}"))?;
+        ReportRequest::page(page_id)
+    } else if let Some(tpl) = template {
+        ReportRequest::template(tpl)
+    } else {
+        ReportRequest::site()
+    };
+    let opts = ReportOptions {
+        include_watermark: !no_watermark,
+        ..ReportOptions::default()
+    };
+    let res = app.export_report(run_id, &req, resolved_format, &opts, out)?;
+    Ok(format!(
+        "Exported {} report ({} bytes) to {}.",
+        res.format.label(),
+        res.bytes_written,
+        res.path.display()
+    ))
 }
 
 fn main() -> Result<()> {
@@ -284,47 +419,22 @@ fn main() -> Result<()> {
             run,
             out,
             format,
+            chart,
             template,
             page_url,
             no_watermark,
         } => {
-            if template.is_some() && page_url.is_some() {
-                bail!("pass either --template or --page-url, not both");
-            }
-            let run_id = resolve_run_id(&app, run)?;
-            let resolved_format = format
-                .map(ExportFormat::from)
-                .unwrap_or_else(|| infer_export_format(&out));
-
-            if resolved_format == ExportFormat::Csv && template.is_none() && page_url.is_none() {
-                let rows = app.export_csv(run_id, &out)?;
-                println!(
-                    "Exported {rows} rows from run #{run_id} to {}.",
-                    out.display()
-                );
-            } else {
-                let req = if let Some(url) = page_url {
-                    let page_id = app
-                        .find_page_id_by_url(run_id, &url)?
-                        .with_context(|| format!("page URL '{url}' not found in run #{run_id}"))?;
-                    ReportRequest::page(page_id)
-                } else if let Some(tpl) = template {
-                    ReportRequest::template(tpl)
-                } else {
-                    ReportRequest::site()
-                };
-                let opts = ReportOptions {
-                    include_watermark: !no_watermark,
-                    ..ReportOptions::default()
-                };
-                let res = app.export_report(run_id, &req, resolved_format, &opts, &out)?;
-                println!(
-                    "Exported {} report ({} bytes) to {}.",
-                    res.format.label(),
-                    res.bytes_written,
-                    res.path.display()
-                );
-            }
+            let summary = execute_export(
+                &app,
+                run,
+                &out,
+                format,
+                chart,
+                template,
+                page_url,
+                no_watermark,
+            )?;
+            println!("{summary}");
         }
         CliCommand::Diff {
             base_run_id,
@@ -528,6 +638,7 @@ mod tests {
                 run,
                 out,
                 format,
+                chart,
                 template,
                 page_url,
                 no_watermark,
@@ -535,6 +646,7 @@ mod tests {
                 assert_eq!(run, None);
                 assert_eq!(out, PathBuf::from("crawl.csv"));
                 assert_eq!(format, None);
+                assert_eq!(chart, None);
                 assert_eq!(template, None);
                 assert_eq!(page_url, None);
                 assert!(!no_watermark);
@@ -559,6 +671,7 @@ mod tests {
                 run,
                 out,
                 format,
+                chart,
                 template,
                 page_url,
                 no_watermark,
@@ -566,6 +679,7 @@ mod tests {
                 assert_eq!(run, Some(3));
                 assert_eq!(out, PathBuf::from("audit.html"));
                 assert_eq!(format, None);
+                assert_eq!(chart, None);
                 assert_eq!(template.as_deref(), Some("/software/*"));
                 assert_eq!(page_url, None);
                 assert!(no_watermark);
@@ -586,13 +700,134 @@ mod tests {
         .expect("page pdf export");
         match page_pdf.command {
             CliCommand::Export {
-                format, page_url, ..
+                format,
+                chart,
+                page_url,
+                ..
             } => {
                 assert_eq!(format, Some(ExportFormatArg::Pdf));
+                assert_eq!(chart, None);
                 assert_eq!(page_url.as_deref(), Some("https://example.test/"));
             }
             _ => panic!("expected export command"),
         }
+    }
+
+    #[test]
+    fn parses_chart_export_flags_including_dedicated_outliers() {
+        for (flag, expected) in [
+            ("outliers-broken", ChartArg::OutliersBroken),
+            ("outliers-redirects", ChartArg::OutliersRedirects),
+            ("outliers-thin", ChartArg::OutliersThin),
+            ("outliers-missing-alt", ChartArg::OutliersMissingAlt),
+            ("url-ledger", ChartArg::UrlLedger),
+            ("click-depth", ChartArg::ClickDepth),
+        ] {
+            let cli = Cli::try_parse_from([
+                "ag-crawl",
+                "export",
+                "--out",
+                "out.csv",
+                "--chart",
+                flag,
+            ])
+            .unwrap_or_else(|e| panic!("parse --chart {flag}: {e}"));
+            match cli.command {
+                CliCommand::Export { chart, .. } => assert_eq!(chart, Some(expected)),
+                _ => panic!("expected export command"),
+            }
+        }
+    }
+
+    #[test]
+    fn execute_export_distinguishes_legacy_csv_url_ledger_and_outlier_charts() {
+        let app = AppHandle::open_in_memory().expect("mem");
+        let run_id = app.seed_sounding_demo_run(false).expect("seed");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ag-crawl-cli-export-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        // Legacy default CSV writes 12 snake_case columns.
+        let legacy_path = dir.join("legacy.csv");
+        execute_export(&app, Some(run_id), &legacy_path, None, None, None, None, false)
+            .expect("legacy csv");
+        let legacy_csv = std::fs::read_to_string(&legacy_path).expect("read legacy");
+        let legacy_header = legacy_csv.lines().next().expect("header");
+        assert_eq!(legacy_header.split(',').count(), 12);
+        assert_eq!(
+            legacy_header,
+            "url,final_url,status_code,depth,title,h1,word_count,internal_links,external_links,redirect_hops,issues,response_ms"
+        );
+
+        // --chart url-ledger writes the 13-column URL Ledger sheet.
+        let ledger_path = dir.join("ledger.csv");
+        execute_export(
+            &app,
+            Some(run_id),
+            &ledger_path,
+            None,
+            Some(ChartArg::UrlLedger),
+            None,
+            None,
+            false,
+        )
+        .expect("url ledger csv");
+        let ledger_csv = std::fs::read_to_string(&ledger_path).expect("read ledger");
+        let ledger_header = ledger_csv.lines().next().expect("header");
+        assert_eq!(ledger_header.split(',').count(), 13);
+        assert_eq!(
+            ledger_header,
+            "Status,URL,Final URL,Depth,TTFB (ms),Words,In Links,Ext Links,Redirect Hops,Issues,Critical,Title,H1"
+        );
+
+        // --chart outliers-broken succeeds and exports only 4xx/5xx rows.
+        let broken_path = dir.join("broken.csv");
+        execute_export(
+            &app,
+            Some(run_id),
+            &broken_path,
+            None,
+            Some(ChartArg::OutliersBroken),
+            None,
+            None,
+            false,
+        )
+        .expect("broken chart csv");
+        let broken_csv = std::fs::read_to_string(&broken_path).expect("read broken");
+        let broken_rows: Vec<&str> = broken_csv.lines().skip(1).collect();
+        assert!(!broken_rows.is_empty());
+        for row in broken_rows {
+            let status: u16 = row
+                .split(',')
+                .next()
+                .expect("status col")
+                .parse()
+                .expect("u16 status");
+            assert!(status >= 400, "unexpected non-broken status {status} in {row}");
+        }
+
+        // Invalid flag combinations fail cleanly.
+        assert!(
+            execute_export(
+                &app,
+                Some(run_id),
+                &dir.join("bad.csv"),
+                None,
+                Some(ChartArg::OutliersBroken),
+                Some("/products/*".into()),
+                None,
+                false,
+            )
+            .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

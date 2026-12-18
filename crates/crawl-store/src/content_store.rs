@@ -75,11 +75,7 @@ pub fn build_template_content_blueprint(
     run_id: i64,
     template_id: &str,
 ) -> Result<TemplateContentBlueprint, StoreError> {
-    let flat_root = if template_id == "CORE (/)" || template_id == "/:slug" {
-        is_flat_root_run(conn, run_id)?
-    } else {
-        false
-    };
+    let assignment = crate::sounding::load_template_assignment(conn, run_id)?;
 
     let mut stmt = conn.prepare(
         "SELECT id, url
@@ -99,7 +95,7 @@ pub fn build_template_content_blueprint(
 
     let mut analyzed_pages: Vec<(i64, String, ContentAnalysis)> = Vec::new();
     for (page_id, url) in candidates {
-        if !crate::sounding::url_matches_template(&url, template_id, flat_root) {
+        if !assignment.url_matches_template(&url, template_id) {
             continue;
         }
         if let Some(analysis) = load_page_content_analysis(conn, page_id)?
@@ -113,18 +109,6 @@ pub fn build_template_content_blueprint(
     }
 
     Ok(assemble_template_blueprint(template_id, &analyzed_pages))
-}
-
-pub(crate) fn is_flat_root_run(conn: &Connection, run_id: i64) -> Result<bool, StoreError> {
-    let mut stmt = conn.prepare("SELECT url FROM pages WHERE run_id = ?1")?;
-    let urls = stmt
-        .query_map(params![run_id], |r| r.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    let single_count = urls
-        .iter()
-        .filter(|u| crate::sounding::classify_url_template(u).0 == "__ROOT_SINGLE__")
-        .count();
-    Ok(single_count > 12)
 }
 
 #[derive(Default)]

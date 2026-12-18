@@ -23,7 +23,7 @@ mod schema_view;
 mod theme;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 
@@ -41,6 +41,85 @@ use crawl_app_api::{
 use rune::{App, AppSpec, Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row, spacer};
 
 use crate::theme::{ViewportLayout, pane_scroll_key, rgba, vscroll_keyed, with_alpha};
+
+/// Strict cross-platform filename segment sanitizer (ASCII allowlist only).
+/// Strips path separators, Windows reserved characters (`?`, `*`, `:`, `"`, `<`, `>`, `|`),
+/// shell metacharacters (`&`, `%`, `!`, `^`), traversal (`..`), and Windows reserved device names.
+fn sanitize_filename_segment(raw: &str, max_len: usize, fallback: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(max_len));
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
+            cleaned.push(ch);
+            prev_dash = false;
+        } else if !prev_dash {
+            cleaned.push('-');
+            prev_dash = true;
+        }
+    }
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", "-");
+    }
+    while cleaned.contains("--") {
+        cleaned = cleaned.replace("--", "-");
+    }
+    let trimmed = cleaned.trim_matches(['-', '.', '_']);
+    let capped = if trimmed.len() > max_len {
+        trimmed[..max_len].trim_end_matches(['-', '.', '_'])
+    } else {
+        trimmed
+    };
+    if capped.is_empty() || is_windows_reserved_device_name(capped) {
+        fallback.to_owned()
+    } else {
+        capped.to_owned()
+    }
+}
+
+fn is_windows_reserved_device_name(segment: &str) -> bool {
+    let base = segment.split('.').next().unwrap_or(segment);
+    matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Ensures a file path passed to Unix `open`/`xdg-open` is canonicalized when possible
+/// and never begins with `-` (which could be misinterpreted as a CLI option flag).
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn safe_external_open_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if path
+        .to_str()
+        .is_some_and(|s| s.starts_with('-'))
+    {
+        return PathBuf::from(".").join(path);
+    }
+    path.to_path_buf()
+}
 
 #[derive(Clone, Debug)]
 pub struct CachedPageDetail {
@@ -1908,11 +1987,14 @@ impl State {
             );
             return;
         };
-        let host = self
-            .active_run()
-            .map(|r| short_host_label(&r.start_url))
-            .unwrap_or_else(|| "site".into())
-            .replace([':', '/', '\\', ' '], "-");
+        let host = sanitize_filename_segment(
+            &self
+                .active_run()
+                .map(|r| short_host_label(&r.start_url))
+                .unwrap_or_else(|| "site".into()),
+            48,
+            "site",
+        );
         let default_name = format!("anchorgenius-{host}-run-{run_id}.csv");
         self.csv_picker_open = true;
         self.record_activity(
@@ -2150,12 +2232,15 @@ impl State {
             self.record_activity(ActivityLevel::Warning, "No crawl run open to export.", None);
             return;
         };
-        let host = self
-            .active_run()
-            .map(|r| short_host_label(&r.start_url))
-            .unwrap_or_else(|| "site".into())
-            .replace([':', '/', '\\', ' '], "-");
-        let slug = kind.suggested_slug();
+        let host = sanitize_filename_segment(
+            &self
+                .active_run()
+                .map(|r| short_host_label(&r.start_url))
+                .unwrap_or_else(|| "site".into()),
+            48,
+            "site",
+        );
+        let slug = sanitize_filename_segment(&kind.suggested_slug(), 48, "export");
         let ext = format.extension();
         let default_name = format!("anchorgenius-{host}-run-{run_id}-{slug}.{ext}");
         let title = format!("Export {} ({})", kind.display_label(), format.label());
@@ -2199,18 +2284,19 @@ impl State {
             default_dark: self.dark,
             generated_at_label: String::new(),
         };
-        let host = self
-            .active_run()
-            .map(|r| short_host_label(&r.start_url))
-            .unwrap_or_else(|| "site".into())
-            .replace([':', '/', '\\', ' '], "-");
+        let host = sanitize_filename_segment(
+            &self
+                .active_run()
+                .map(|r| short_host_label(&r.start_url))
+                .unwrap_or_else(|| "site".into()),
+            48,
+            "site",
+        );
         let scope_slug = match &req.target {
             ReportTarget::Site => "site-report".to_owned(),
             ReportTarget::Template { template_id } => format!(
                 "template-{}",
-                template_id
-                    .trim_matches('/')
-                    .replace(['/', '*', ':', ' ', '(', ')'], "-")
+                sanitize_filename_segment(template_id, 48, "export")
             ),
             ReportTarget::Page { page_id } => format!("page-{page_id}"),
         };
@@ -2285,24 +2371,29 @@ impl State {
         let Some(path) = self.last_export_path.clone() else {
             return;
         };
-        #[cfg(target_os = "macos")]
-        let cmd = "open";
         #[cfg(target_os = "windows")]
-        let cmd = "cmd";
-        #[cfg(all(unix, not(target_os = "macos")))]
-        let cmd = "xdg-open";
-
-        #[cfg(target_os = "windows")]
-        let res = std::process::Command::new(cmd)
-            .args(["/C", "start", "", &path.display().to_string()])
+        let res = std::process::Command::new("explorer.exe")
+            .arg(&path)
             .spawn();
         #[cfg(not(target_os = "windows"))]
-        let res = std::process::Command::new(cmd).arg(&path).spawn();
+        let res = {
+            #[cfg(target_os = "macos")]
+            let cmd = "open";
+            #[cfg(all(unix, not(target_os = "macos")))]
+            let cmd = "xdg-open";
+            let safe_path = safe_external_open_path(&path);
+            std::process::Command::new(cmd).arg(&safe_path).spawn()
+        };
 
         match res {
             Ok(_) => self.record_activity(
                 ActivityLevel::Info,
-                format!("Opened {}.", path.file_name().and_then(|n| n.to_str()).unwrap_or("export")),
+                format!(
+                    "Opened {}.",
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("export")
+                ),
                 Some(path.display().to_string()),
             ),
             Err(err) => self.record_activity(
@@ -5416,22 +5507,19 @@ mod tests {
         assert_eq!(w_clear.pose, GeniusPose::Happy);
         assert_eq!(w_clear.hint, "Bridge ready.");
 
-        assert_eq!(
-            resolve_slot(
-                GeniusSlotId::WatchStatus,
-                watch_status_state(VerdictTone::Healthy, true, false, 20)
-            )
-            .pose,
-            GeniusPose::Calm
+        let local_crawl = resolve_slot(
+            GeniusSlotId::WatchStatus,
+            watch_status_state(VerdictTone::Healthy, true, false, 20),
         );
-        assert_eq!(
-            resolve_slot(
-                GeniusSlotId::WatchStatus,
-                watch_status_state(VerdictTone::Healthy, false, true, 20)
-            )
-            .pose,
-            GeniusPose::Calm
+        assert_eq!(local_crawl.pose, GeniusPose::Calm);
+        assert_eq!(local_crawl.hint, "Crawling pages on watch.");
+
+        let cloud_sync = resolve_slot(
+            GeniusSlotId::WatchStatus,
+            watch_status_state(VerdictTone::Healthy, false, true, 20),
         );
+        assert_eq!(cloud_sync.pose, GeniusPose::Calm);
+        assert_eq!(cloud_sync.hint, "Syncing Search Console record.");
         assert_eq!(
             resolve_slot(
                 GeniusSlotId::WatchStatus,
@@ -5540,5 +5628,34 @@ mod tests {
             assert!(rt.state.show_mascot);
             assert!(rt.find("mascot-verdict").is_some());
         }
+    }
+
+    #[test]
+    fn filename_sanitizer_and_external_open_path_block_windows_and_shell_hazards() {
+        assert_eq!(
+            sanitize_filename_segment("/?* (Params)", 48, "export"),
+            "Params"
+        );
+        assert_eq!(
+            sanitize_filename_segment("/shop?*", 48, "export"),
+            "shop"
+        );
+        assert_eq!(
+            sanitize_filename_segment("a&b|c^d%e!f<g>h\"i", 48, "export"),
+            "a-b-c-d-e-f-g-h-i"
+        );
+        assert_eq!(
+            sanitize_filename_segment("../../etc/passwd", 48, "export"),
+            "etc-passwd"
+        );
+        assert_eq!(sanitize_filename_segment("CON", 48, "export"), "export");
+        assert_eq!(sanitize_filename_segment("nul.txt", 48, "export"), "export");
+        assert_eq!(sanitize_filename_segment("???***", 48, "export"), "export");
+        let long = "a".repeat(120);
+        assert_eq!(sanitize_filename_segment(&long, 48, "export").len(), 48);
+
+        let flag_like = safe_external_open_path(Path::new("-report.html"));
+        assert!(!flag_like.to_string_lossy().starts_with('-'));
+        assert_eq!(flag_like, PathBuf::from("./-report.html"));
     }
 }

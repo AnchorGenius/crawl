@@ -34,6 +34,7 @@ pub fn render_report_html(doc: &ReportDocument, opts: &ReportOptions) -> String 
     html.push_str(theme);
     html.push_str("\">\n<head>\n<meta charset=\"utf-8\">\n");
     html.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
+    html.push_str("<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'none'; font-src 'none'; base-uri 'none'; form-action 'none';\">\n");
     html.push_str("<title>");
     push_html_escaped(&mut html, &page_title);
     html.push_str("</title>\n<style>\n");
@@ -1007,12 +1008,21 @@ fn cell_numeric_sort_key(cell: &CellValue) -> Option<f64> {
     }
 }
 
-/// Escape JSON so it can never close or break out of an inline `<script>` element.
+/// Escape JSON so it can never close or break out of an inline `<script>` element
+/// while remaining strictly valid RFC 8259 JSON.
 fn escape_json_for_script_tag(raw: &str) -> String {
-    raw.replace("</", "<\\/")
-        .replace("<!--", "<\\!--")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1952,7 +1962,10 @@ const REPORT_JS: &str = r##"(function () {
   var report;
   try {
     report = JSON.parse(dataEl.textContent || '{}');
-  } catch (_err) {
+  } catch (err) {
+    if (typeof console !== 'undefined' && typeof console.error === 'function') {
+      console.error('Failed to parse embedded report payload:', err);
+    }
     return;
   }
 
@@ -2022,11 +2035,26 @@ const REPORT_JS: &str = r##"(function () {
   }
 
   function csvField(val) {
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      return String(val);
+    }
     var str = String(val == null ? '' : val);
-    if (/[",\r\n]/.test(str)) {
+    var neutralize = /^\s*[=+\-@\t\r]/.test(str);
+    if (neutralize) {
+      str = "'" + str;
+    }
+    if (neutralize || /[",\r\n]/.test(str)) {
       return '"' + str.replace(/"/g, '""') + '"';
     }
     return str;
+  }
+
+  function tableCellCsvValue(cell) {
+    if (!cell) return '';
+    if (typeof cell.n === 'number' && Number.isFinite(cell.n) && String(cell.d).slice(-1) !== '%') {
+      return cell.n;
+    }
+    return cell.d;
   }
 
   function toCsv(columns, rows) {
@@ -2744,7 +2772,7 @@ const REPORT_JS: &str = r##"(function () {
     if (csvBtn) {
       csvBtn.addEventListener('click', function () {
         var rows = computeFilteredSorted().map(function (r) {
-          return r.map(function (cell) { return cell ? cell.d : ''; });
+          return r.map(tableCellCsvValue);
         });
         downloadBlob(slugify(spec.title) + '.csv', toCsv(spec.columns, rows), 'text/csv;charset=utf-8');
       });
@@ -2840,7 +2868,7 @@ const REPORT_JS: &str = r##"(function () {
         chunks.push(toCsv(['Severity', 'Category', 'Title', 'Affected', 'Detail', 'Fix Hint'], rows4));
       } else if (sec.kind === 'data_table') {
         var rows5 = (sec.rows || []).map(function (r) {
-          return r.map(function (c) { return c ? c.d : ''; });
+          return r.map(tableCellCsvValue);
         });
         chunks.push(toCsv(sec.columns || [], rows5));
       } else if (sec.kind === 'key_value_card') {

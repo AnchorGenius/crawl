@@ -582,6 +582,9 @@ fn html_report_is_self_contained_interactive_themed_and_escaped() {
 
     // Theme & identity checks
     assert!(html.contains("<html lang=\"en\" data-theme=\"dark\">"));
+    assert!(html.contains(
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'none'; font-src 'none'; base-uri 'none'; form-action 'none';\">"
+    ));
     assert!(html.contains("#F7F4EC"));
     assert!(html.contains("#0B1F3A"));
     assert!(html.contains("#E8B04B"));
@@ -614,7 +617,7 @@ fn html_report_is_self_contained_interactive_themed_and_escaped() {
     assert!(!html.contains("<script>alert(1)</script>"));
     assert!(!html.contains("<img src=x onerror=alert(1)>"));
     assert!(!html.contains("red\" onload=\"alert(1)"));
-    assert!(html.contains("<\\/script>"));
+    assert!(html.contains("\\u003c/script\\u003e"));
 
     // Embedded JSON script parses cleanly
     let marker = "<script type=\"application/json\" id=\"ag-report-data\">";
@@ -786,4 +789,164 @@ fn real_chrome_pdf_export_when_available() {
     let bytes = fs::read(&pdf_path).expect("read generated PDF");
     assert!(bytes.starts_with(b"%PDF-"));
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn html_report_embedded_json_escapes_comments_and_script_tags_cleanly() {
+    let mut doc = sample_report();
+    let tricky_title = "<!-- comment --> </script><script>alert(1)</script> & sep\u{2028}end\u{2029}";
+    let tricky_finding = "Header <!-- hidden --> & </script>";
+    let tricky_cell = "<!-- raw --> & </script>";
+    doc.title = tricky_title.to_string();
+    if let ReportSection::Findings { ref mut items, .. } = doc.sections[3] {
+        items[0].title = tricky_finding.to_string();
+    }
+    if let ReportSection::DataTable(ref mut spec) = doc.sections[4] {
+        spec.rows[0][0] = CellValue::Text(tricky_cell.to_string());
+    }
+
+    let html = render_report_html(&doc, &ReportOptions::default());
+    let marker = "<script type=\"application/json\" id=\"ag-report-data\">";
+    let start = html.find(marker).expect("embedded json script") + marker.len();
+    let end = html[start..].find("</script>").expect("closing json script") + start;
+    let raw_json = &html[start..end];
+
+    assert!(!raw_json.contains('<'), "raw '<' must not appear in script JSON");
+    assert!(!raw_json.contains('>'), "raw '>' must not appear in script JSON");
+    assert!(!raw_json.contains('&'), "raw '&' must not appear in script JSON");
+    assert!(!raw_json.contains("<\\!--"), "invalid JSON escape must never be emitted");
+    assert!(!raw_json.contains('\u{2028}'));
+    assert!(!raw_json.contains('\u{2029}'));
+    assert!(raw_json.contains("\\u003c!--"));
+    assert!(raw_json.contains("--\\u003e"));
+    assert!(raw_json.contains("\\u003c/script\\u003e"));
+    assert!(raw_json.contains("\\u0026"));
+    assert!(raw_json.contains("\\u2028"));
+    assert!(raw_json.contains("\\u2029"));
+
+    let payload: serde_json::Value =
+        serde_json::from_str(raw_json).expect("embedded JSON must parse cleanly");
+    assert_eq!(payload["title"], tricky_title);
+    assert_eq!(payload["sections"][3]["items"][0]["title"], tricky_finding);
+    assert_eq!(payload["sections"][4]["rows"][0][0]["d"], tricky_cell);
+}
+
+#[test]
+fn csv_export_neutralizes_formula_injection_and_preserves_negative_numbers() {
+    let sheet = ExportSheet {
+        name: "Formula Guard".to_string(),
+        subtitle: None,
+        columns: vec![
+            "=HEADER".to_string(),
+            "TextA".to_string(),
+            "TextB".to_string(),
+            "NegInt".to_string(),
+            "NegFloat".to_string(),
+            "NegPct".to_string(),
+        ],
+        rows: vec![
+            vec![
+                CellValue::Text("=SUM(A1)".to_string()),
+                CellValue::Text("+1+1".to_string()),
+                CellValue::Text("-2+3".to_string()),
+                CellValue::Int(-5),
+                CellValue::Float(-1.5),
+                CellValue::Pct(-2.5),
+            ],
+            vec![
+                CellValue::Text("@SUM".to_string()),
+                CellValue::Text(" =cmd".to_string()),
+                CellValue::Text("\t=1".to_string()),
+                CellValue::Int(-42),
+                CellValue::Float(-0.25),
+                CellValue::Pct(-10.0),
+            ],
+        ],
+    };
+
+    let csv = export_sheet_csv(&sheet);
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines[0], "\"'=HEADER\",TextA,TextB,NegInt,NegFloat,NegPct");
+    assert_eq!(
+        lines[1],
+        "\"'=SUM(A1)\",\"'+1+1\",\"'-2+3\",-5,-1.50,-2.5%"
+    );
+    assert_eq!(
+        lines[2],
+        "\"'@SUM\",\"' =cmd\",\"'\t=1\",-42,-0.25,-10.0%"
+    );
+
+    // Confirm inline JS csvField also skips finite JS numbers while guarding formula strings.
+    let html = render_report_html(&sample_report(), &ReportOptions::default());
+    assert!(html.contains("typeof val === 'number' && Number.isFinite(val)"));
+    assert!(html.contains("/^\\s*[=+\\-@\\t\\r]/.test(str)"));
+}
+
+#[test]
+fn xlsx_truncates_long_cells_remaps_history_and_handles_empty_report_titles() {
+    let oversized: String = "⚓".repeat(33_000);
+    let wb = ExportWorkbook {
+        title: "Edge Cases".to_string(),
+        sheets: vec![
+            ExportSheet {
+                name: "History".to_string(),
+                subtitle: None,
+                columns: vec!["Payload".to_string()],
+                rows: vec![vec![CellValue::Text(oversized)]],
+            },
+            ExportSheet {
+                name: "history".to_string(),
+                subtitle: None,
+                columns: vec!["Count".to_string()],
+                rows: vec![vec![CellValue::Int(7)]],
+            },
+        ],
+    };
+
+    let bytes = export_workbook_xlsx(&wb).expect("xlsx edge cases");
+    let entries = parse_zip_entries(&bytes);
+    let workbook_xml = String::from_utf8(entries["xl/workbook.xml"].clone()).unwrap();
+    assert!(workbook_xml.contains("name=\"History Data\""));
+    assert!(workbook_xml.contains("name=\"History Data (2)\""));
+    assert!(!workbook_xml.contains("name=\"History\""));
+
+    let sheet1 = String::from_utf8(entries["xl/worksheets/sheet1.xml"].clone()).unwrap();
+    let start_marker = r#"<c r="A2" s="0" t="inlineStr"><is><t xml:space="preserve">"#;
+    let start = sheet1.find(start_marker).expect("A2 cell") + start_marker.len();
+    let end = sheet1[start..].find("</t>").expect("closing </t>") + start;
+    assert_eq!(sheet1[start..end].chars().count(), 32_767);
+
+    // Empty report titles and blank/quote-only section titles still produce valid non-empty sheets.
+    let mut empty_doc = sample_report();
+    empty_doc.title = "   ".to_string();
+    empty_doc.site_host = String::new();
+    if let ReportSection::DataTable(ref mut spec) = empty_doc.sections[4] {
+        spec.title = "'''".to_string();
+    }
+    let report_wb = report_to_workbook(&empty_doc);
+    assert!(!report_wb.title.trim().is_empty());
+    assert!(report_wb.sheets.iter().all(|s| !s.name.trim().is_empty()));
+    let report_xlsx = export_workbook_xlsx(&report_wb).expect("empty-title report xlsx");
+    let report_entries = parse_zip_entries(&report_xlsx);
+    assert!(report_entries.contains_key("xl/worksheets/sheet7.xml"));
+}
+
+#[test]
+fn txt_exporter_escapes_pipes_and_strips_non_whitespace_control_chars() {
+    let sheet = ExportSheet {
+        name: "Pipe & Control Check".to_string(),
+        subtitle: None,
+        columns: vec!["Col | One".to_string(), "Value".to_string()],
+        rows: vec![vec![
+            CellValue::Text("a | b \x00\x07\x1bc".to_string()),
+            CellValue::Int(10),
+        ]],
+    };
+
+    let txt = export_sheet_txt(&sheet);
+    assert!(txt.contains("Col \\| One"));
+    assert!(txt.contains("a \\| b c"));
+    assert!(!txt.contains('\x00'));
+    assert!(!txt.contains('\x07'));
+    assert!(!txt.contains('\x1b'));
 }

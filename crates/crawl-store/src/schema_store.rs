@@ -72,11 +72,7 @@ pub fn build_template_schema_blueprint(
     run_id: i64,
     template_id: &str,
 ) -> Result<TemplateSchemaBlueprint, StoreError> {
-    let flat_root = if template_id == "CORE (/)" || template_id == "/:slug" {
-        crate::content_store::is_flat_root_run(conn, run_id)?
-    } else {
-        false
-    };
+    let assignment = crate::sounding::load_template_assignment(conn, run_id)?;
 
     let mut stmt = conn.prepare(
         "SELECT id, url
@@ -96,7 +92,7 @@ pub fn build_template_schema_blueprint(
 
     let mut analyzed_pages: Vec<(i64, String, StructuredDataAnalysis)> = Vec::new();
     for (page_id, url) in candidates {
-        if !crate::sounding::url_matches_template(&url, template_id, flat_root) {
+        if !assignment.url_matches_template(&url, template_id) {
             continue;
         }
         if let Some(analysis) = load_page_structured_data(conn, page_id)?
