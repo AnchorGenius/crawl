@@ -56,9 +56,9 @@ cargo run -p crawl-cli -- run https://example.com --render-js --db ./crawl.db
 cargo run -p crawl-cli -- runs --db ./crawl.db
 cargo run -p crawl-cli -- inspect --filter issues --limit 40 --db ./crawl.db
 cargo run -p crawl-cli -- export --out ./crawl.csv --db ./crawl.db
-cargo run -p crawl-cli -- export --report site --format html --out ./site-report.html --db ./crawl.db
-cargo run -p crawl-cli -- export --report site --format pdf --out ./site-report.pdf --db ./crawl.db
-cargo run -p crawl-cli -- export --report template --template "/products/*" --format xlsx --out ./products.xlsx --db ./crawl.db
+cargo run -p crawl-cli -- export --format html --out ./site-report.html --db ./crawl.db
+cargo run -p crawl-cli -- export --format pdf --out ./site-report.pdf --db ./crawl.db
+cargo run -p crawl-cli -- export --template "/products/*" --format xlsx --out ./products.xlsx --db ./crawl.db
 cargo run -p crawl-cli -- export --chart click-depth --format xlsx --out ./click-depth.xlsx --db ./crawl.db
 cargo run -p crawl-cli -- export --chart outliers-broken --format csv --out ./broken.csv --db ./crawl.db
 cargo run -p crawl-cli -- diff 1 2 --db ./crawl.db
