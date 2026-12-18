@@ -2307,6 +2307,28 @@ impl State {
         self.bump_table_view(table_key);
     }
 
+    fn clear_modal_column_buffers(
+        &mut self,
+        table_key: &str,
+        col_idx: usize,
+        clear_contains: bool,
+        clear_range: bool,
+    ) {
+        if let Some(m) = self.table_filter_modal.as_mut()
+            && m.table_key == table_key
+            && m.active_col == col_idx
+        {
+            if clear_contains {
+                m.contains_input.replace_text("");
+            }
+            if clear_range {
+                m.min_input.replace_text("");
+                m.max_input.replace_text("");
+                m.range_error = None;
+            }
+        }
+    }
+
     pub fn toggle_table_value_filter(
         &mut self,
         table_key: &str,
@@ -2314,6 +2336,7 @@ impl State {
         col_name: &str,
         value: &str,
     ) {
+        self.clear_modal_column_buffers(table_key, col_idx, true, true);
         self.table_views
             .entry(table_key.to_owned())
             .or_default()
@@ -2328,6 +2351,7 @@ impl State {
         col_name: &str,
         is_empty: bool,
     ) {
+        self.clear_modal_column_buffers(table_key, col_idx, true, true);
         self.table_views
             .entry(table_key.to_owned())
             .or_default()
@@ -2336,6 +2360,7 @@ impl State {
     }
 
     pub fn clear_table_column_filter(&mut self, table_key: &str, col_idx: usize) {
+        self.clear_modal_column_buffers(table_key, col_idx, true, true);
         if let Some(spec) = self.table_views.get_mut(table_key) {
             spec.clear_column_filter(col_idx);
         }
@@ -2382,6 +2407,7 @@ impl State {
         }) else {
             return;
         };
+        self.clear_modal_column_buffers(&table_key, col_idx, false, true);
         self.table_views
             .entry(table_key.clone())
             .or_default()
@@ -2435,6 +2461,7 @@ impl State {
         };
         if let Some(m) = self.table_filter_modal.as_mut() {
             m.range_error = None;
+            m.contains_input.replace_text("");
         }
         self.table_views
             .entry(table_key.clone())
@@ -6424,6 +6451,61 @@ mod tests {
                 .is_some()
         );
         assert!(rt.state.table_view_spec("hub-templates").column_filter(4).is_some());
+
+        // R2-M1: Switching filter modes clears competing text buffers so Done / Apply & Close
+        // never reverts OneOf / IsEmpty / NotEmpty / NumericRange back to stale inputs.
+        let sheet3 = crawl_app_api::sheet_templates(&rt.state.sounding);
+        rt.update(|s, tx| {
+            s.open_table_filter_modal(
+                "hub-templates".into(),
+                "Templates Directory".into(),
+                sheet3,
+                4, // Avg TTFB (ms) - numeric column
+            );
+            if let Some(m) = s.table_filter_modal.as_mut() {
+                m.contains_input.replace_text("stale-text");
+                m.min_input.replace_text("999");
+            }
+            // Switch to OneOf via value checkbox, then commit_and_close: must preserve OneOf!
+            s.toggle_table_value_filter("hub-templates", 4, "Avg TTFB (ms)", "142");
+            s.commit_and_close_table_filter_modal();
+            tx.instant();
+        });
+        assert!(rt.state.table_filter_modal.is_none());
+        assert!(matches!(
+            rt.state
+                .table_view_spec("hub-templates")
+                .column_filter(4)
+                .map(|f| &f.op),
+            Some(crawl_app_api::ColumnFilterOp::OneOf(vals)) if vals == &vec!["142".to_owned()]
+        ));
+
+        // Switch from NumericRange -> IsEmpty -> commit_and_close: must preserve IsEmpty!
+        let sheet4 = crawl_app_api::sheet_templates(&rt.state.sounding);
+        rt.update(|s, tx| {
+            s.open_table_filter_modal(
+                "hub-templates".into(),
+                "Templates Directory".into(),
+                sheet4,
+                4,
+            );
+            if let Some(m) = s.table_filter_modal.as_mut() {
+                m.min_input.replace_text("100");
+                m.max_input.replace_text("300");
+            }
+            assert!(s.apply_modal_numeric_range());
+            s.set_table_empty_filter("hub-templates", 4, "Avg TTFB (ms)", true);
+            s.commit_and_close_table_filter_modal();
+            tx.instant();
+        });
+        assert!(rt.state.table_filter_modal.is_none());
+        assert!(matches!(
+            rt.state
+                .table_view_spec("hub-templates")
+                .column_filter(4)
+                .map(|f| &f.op),
+            Some(crawl_app_api::ColumnFilterOp::IsEmpty)
+        ));
 
         // L2: Switching runs clears table_views and closes any open filter modal.
         let run_id = rt.state.active_run_id.expect("active run");

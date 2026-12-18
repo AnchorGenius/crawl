@@ -902,6 +902,7 @@ pub fn column_filter_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
                                 m.contains_input.replace_text("");
                                 m.min_input.replace_text("");
                                 m.max_input.replace_text("");
+                                m.range_error = None;
                             }
                         }),
                 ),
