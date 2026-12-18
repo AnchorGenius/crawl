@@ -3,6 +3,7 @@ Type=Application
 Name=AnchorGenius Crawl
 Comment=Open-source native SEO crawler with optional AnchorGenius Cloud sync
 Exec=ag-crawl-rune
+Icon=anchorgenius-crawl
 Terminal=false
 Categories=Development;WebDevelopment;Network;
 StartupWMClass=ag-crawl-rune

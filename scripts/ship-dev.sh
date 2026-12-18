@@ -81,7 +81,8 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 RUNE_BIN="$REPO_ROOT/clients/rune/target/release/ag-crawl-rune"
 CLI_BIN="$REPO_ROOT/target/release/ag-crawl"
-EMBLEM_SVG="$REPO_ROOT/clients/rune/assets/emblem.svg"
+APP_ICON_SVG="$REPO_ROOT/clients/rune/assets/app-icon.svg"
+APP_ICON_PNG="$REPO_ROOT/clients/rune/assets/app-icon-512.png"
 FLAKE_LOCK="$REPO_ROOT/flake.lock"
 REMOTE_DIR=".cache/anchorgenius-crawl-ship"
 REMOTE_SRC_DIR=".cache/anchorgenius-crawl-src"
@@ -113,7 +114,8 @@ case "$TARGET_MODE" in
     if [[ -x "$CLI_BIN" ]]; then
       cp "$CLI_BIN" "$STAGE_DIR/ag-crawl"
     fi
-    cp "$EMBLEM_SVG" "$STAGE_DIR/emblem.svg"
+    cp "$APP_ICON_SVG" "$STAGE_DIR/app-icon.svg"
+    cp "$APP_ICON_PNG" "$STAGE_DIR/app-icon-512.png"
     if [[ -f "$FLAKE_LOCK" ]]; then
       cp "$FLAKE_LOCK" "$STAGE_DIR/flake.lock"
     fi
@@ -166,13 +168,15 @@ case "$TARGET_MODE" in
               runHook preInstall
               mkdir -p "$out/bin" \
                        "$out/share/applications" \
-                       "$out/share/icons/hicolor/scalable/apps"
+                       "$out/share/icons/hicolor/scalable/apps" \
+                       "$out/share/icons/hicolor/512x512/apps"
 
               install -m 755 "$src/ag-crawl-rune" "$out/bin/ag-crawl-rune"
               if [ -f "$src/ag-crawl" ]; then
                 install -m 755 "$src/ag-crawl" "$out/bin/ag-crawl"
               fi
-              install -m 644 "$src/emblem.svg" "$out/share/icons/hicolor/scalable/apps/anchorgenius-crawl.svg"
+              install -m 644 "$src/app-icon.svg" "$out/share/icons/hicolor/scalable/apps/anchorgenius-crawl.svg"
+              install -m 644 "$src/app-icon-512.png" "$out/share/icons/hicolor/512x512/apps/anchorgenius-crawl.png"
 
               cat > "$out/share/applications/anchorgenius-crawl.desktop" <<'DESKTOP'
 [Desktop Entry]
@@ -249,13 +253,15 @@ fi
 
 mkdir -p "$HOME/.local/bin" \
          "$HOME/.local/share/applications" \
-         "$HOME/.local/share/icons/hicolor/scalable/apps"
+         "$HOME/.local/share/icons/hicolor/scalable/apps" \
+         "$HOME/.local/share/icons/hicolor/512x512/apps"
 
 install -m 755 "$SRC/clients/rune/target/release/ag-crawl-rune" "$HOME/.local/bin/ag-crawl-rune"
 if [[ -x "$SRC/target/release/ag-crawl" ]]; then
   install -m 755 "$SRC/target/release/ag-crawl" "$HOME/.local/bin/ag-crawl"
 fi
-install -m 644 "$SRC/clients/rune/assets/emblem.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/anchorgenius-crawl.svg"
+install -m 644 "$SRC/clients/rune/assets/app-icon.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/anchorgenius-crawl.svg"
+install -m 644 "$SRC/clients/rune/assets/app-icon-512.png" "$HOME/.local/share/icons/hicolor/512x512/apps/anchorgenius-crawl.png"
 
 cat > "$HOME/.local/share/applications/anchorgenius-crawl.desktop" <<DESKTOP
 [Desktop Entry]

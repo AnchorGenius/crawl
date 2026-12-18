@@ -62,8 +62,11 @@
             ];
             buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux ([ pkgs.openssl ] ++ runtimeLibs);
             postInstall = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
-              mkdir -p "$out/share/applications" "$out/share/icons/hicolor/scalable/apps"
-              install -m 644 clients/rune/assets/emblem.svg "$out/share/icons/hicolor/scalable/apps/anchorgenius-crawl.svg"
+              mkdir -p "$out/share/applications" \
+                       "$out/share/icons/hicolor/scalable/apps" \
+                       "$out/share/icons/hicolor/512x512/apps"
+              install -m 644 clients/rune/assets/app-icon.svg "$out/share/icons/hicolor/scalable/apps/anchorgenius-crawl.svg"
+              install -m 644 clients/rune/assets/app-icon-512.png "$out/share/icons/hicolor/512x512/apps/anchorgenius-crawl.png"
               cat > "$out/share/applications/anchorgenius-crawl.desktop" <<'DESKTOP'
 [Desktop Entry]
 Type=Application
@@ -73,6 +76,7 @@ Exec=ag-crawl-rune
 Icon=anchorgenius-crawl
 Terminal=false
 Categories=Development;Network;Utility;
+StartupWMClass=ag-crawl-rune
 DESKTOP
               wrapProgram "$out/bin/ag-crawl-rune" \
                 --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath runtimeLibs}"

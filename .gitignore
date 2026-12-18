@@ -6,4 +6,5 @@
 *.sqlite
 *.parquet
 *.png
+!clients/rune/assets/*.png
 .direnv/

@@ -4,7 +4,7 @@ use rune::tok::{Family, TextStyle};
 use rune::{Color, Cursor, El, Icon, ScrollSpec, Shadow, canvas_with, col, el, icon, row, text};
 use rune_kit_core::{ScrollBar, ScrollBarStyle};
 
-/// Official AnchorGenius sailboat + golden sun + sea wave emblem (multi-color SVG).
+/// Official AnchorGenius Logo A2 (Cap & Eyes Stamp, `#FFFDF7` fill + `#0B1F3A` deep navy ink).
 pub static AG_EMBLEM: Icon = Icon::svg("ag-emblem", include_str!("../assets/emblem.svg"));
 
 /// Self-hosted OFL AnchorGenius brand fonts matching `resources/css/themes/fonts.css`.
@@ -297,13 +297,13 @@ pub fn card_col(key: impl Into<String>, dark: bool, p: InkwakePalette) -> El {
         )
 }
 
-/// Official AnchorGenius emblem tile: cream square, ink outline, gold hard offset shadow.
+/// Official AnchorGenius Logo A2 tile: Paper tile (`#F7F4EC`), deep navy ink outline, gold hard offset shadow.
 pub fn brand_emblem_tile(p: InkwakePalette) -> El {
-    let cream = Rgba8::rgb(0xF7, 0xF4, 0xEC);
+    let paper = Rgba8::rgb(0xF7, 0xF4, 0xEC);
     let navy = Rgba8::rgb(0x0B, 0x1F, 0x3A);
     el().size(34.0, 34.0)
         .radius(8.0)
-        .fill(rgba(cream))
+        .fill(rgba(paper))
         .border(2.0, rgba(navy))
         .box_shadow(hard_shadow(2.0, 2.0, rgba(p.gold)))
         .center()

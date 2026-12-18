@@ -100,6 +100,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist-desktop | Out-Null
           Copy-Item "clients\rune\target\${{ matrix.target }}\release\ag-crawl-rune.exe" dist-desktop\
+          Copy-Item "clients\rune\assets\app-icon.ico" dist-desktop\
           Copy-Item LICENSE, README.md dist-desktop\
           Compress-Archive -Path dist-desktop\* -DestinationPath "AnchorGenius-Crawl-${{ matrix.target }}.zip"
       - uses: actions/upload-artifact@v4
