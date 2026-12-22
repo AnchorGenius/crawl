@@ -4081,7 +4081,7 @@ mod tests {
         let report = store.sounding_report(run_id, None).expect("sounding");
         assert_eq!(report.latency_histogram.buckets, [2, 2, 2, 2, 2]);
 
-        for bucket_idx in 0..5 {
+        for (bucket_idx, &expected_count) in report.latency_histogram.buckets.iter().enumerate() {
             let (min_ttfb_ms, max_ttfb_ms) = ttfb_bucket_bounds(bucket_idx).expect("bounds");
             let slice = store
                 .query_pages(
@@ -4094,7 +4094,7 @@ mod tests {
                     },
                 )
                 .expect("query");
-            assert_eq!(slice.total_matching, report.latency_histogram.buckets[bucket_idx]);
+            assert_eq!(slice.total_matching, expected_count);
             assert_eq!(slice.rows.len(), 2);
             for row in &slice.rows {
                 if let Some(min_v) = min_ttfb_ms {
