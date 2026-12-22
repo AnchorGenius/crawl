@@ -22,10 +22,13 @@ use crate::panels;
 use crate::schema_view;
 use crate::table_ui;
 use crate::theme::{
-    LayoutTier, SCROLLBAR_GUTTER, TY_BODY, TY_CARD_TITLE, TY_EYEBROW, TY_HERO, TY_LABEL,
-    TY_MONO_SM, TY_PAGE_TITLE, TY_SERP_TITLE, TY_URL_HERO, ViewportLayout, action_button,
-    calm_heading, card_col, health_ring_gauge, hero_card_col, hero_pill, link_status_badge,
-    pane_scroll_key, pill, rgba, section_heading, status_badge, vscroll_keyed, with_alpha,
+    LayoutTier, TY_BODY, TY_CARD_TITLE, TY_EYEBROW, TY_KPI_VAL, TY_LABEL,
+    TY_MONO, TY_MONO_SM, TY_PAGE_TITLE, TY_SERP_TITLE, ViewportLayout, action_button,
+    action_button_fg, action_button_shell, arrow_text, calm_heading, card_col, disclosure_label,
+    health_ring_gauge, icon_action_button, icon_arrow_right, icon_arrow_up, icon_check,
+    icon_chevron_left, icon_chevron_right, icon_drawer_chevron, icon_split, jump_label,
+    link_status_badge, list_rule, pane_scroll_key, pill, rgba, section_heading, section_tab,
+    small_tag, status_badge, table_header_row, vscroll_keyed, with_alpha,
 };
 use crate::{OutlinkFilter, State, UnlockIntent};
 
@@ -83,7 +86,7 @@ fn display_host_crumb(url: &str) -> String {
         .map(|i| &url[i + 3..])
         .unwrap_or(url)
         .trim_end_matches('/');
-    stripped.replace('/', " > ")
+    stripped.replace('/', " \u{203a} ")
 }
 
 fn title_h1_alignment(title: Option<&str>, h1: Option<&str>) -> (&'static str, bool) {
@@ -120,6 +123,22 @@ fn check_colors(status: CheckStatus, p: InkwakePalette) -> (Color, Color, Color)
     }
 }
 
+/// One contract check: status dot, check name, then the result in the status colour.
+fn check_chip(label: &str, value: &str, status: CheckStatus, p: InkwakePalette) -> El {
+    let (bg, _, fg) = check_colors(status, p);
+    row()
+        .h(20.0)
+        .px(7.0)
+        .gap(5.0)
+        .center_y()
+        .radius(5.0)
+        .fill(bg)
+        .border(1.0, fg.alpha(0.35))
+        .child(el().size(6.0, 6.0).radius(3.0).fill(fg))
+        .child(text(label.to_owned()).font(TY_MONO_SM).color(rgba(p.ink2)))
+        .child(text(value.to_owned()).font(TY_MONO_SM).color(fg))
+}
+
 fn stability_colors(label: &str, p: InkwakePalette) -> (Color, Color) {
     let lower = label.to_ascii_lowercase();
     if lower.contains("improved") {
@@ -148,6 +167,16 @@ fn comparison_target_snapshot(
         Some(i) if i > 0 => history.snapshots.get(i - 1),
         Some(_) => history.snapshots.last(),
         None => history.snapshots.first(),
+    }
+}
+
+/// Links on the page's own host show the path only; other hosts keep the host for context.
+fn link_url_label(url: &str, own_host: &str) -> String {
+    let host = short_host_label(url);
+    if host == own_host {
+        short_url_path(url)
+    } else {
+        format!("{host}{}", short_url_path(url))
     }
 }
 
@@ -185,7 +214,7 @@ pub fn page_detail_view(
                     .color(rgba(p.ink)),
             )
             .child(
-                action_button("pane-up-btn", "^ Up to Overview", true, p)
+                icon_action_button("pane-up-btn", |c| icon_arrow_up(12.0, c), "Up to Overview", true, p)
                     .on_press(move |s: &mut State| s.go_up_in_pane(pane)),
             );
     };
@@ -399,26 +428,43 @@ fn detail_top_nav(
     vp: ViewportLayout,
 ) -> El {
     let url_verify = detail.row.url.clone();
+    let fg = action_button_fg(false, p);
+    let tight = vp.width < 520.0;
+    let mut next_label = row().gap(5.0).center_y();
+    if !tight {
+        next_label = next_label.child(text("Next").font(TY_LABEL).color(fg));
+    }
+    let prev_label = if tight {
+        icon_chevron_left(10.0, fg)
+    } else {
+        row()
+            .gap(5.0)
+            .center_y()
+            .child(icon_chevron_left(10.0, fg))
+            .child(text("Prev").font(TY_LABEL).color(fg))
+    };
 
     let mut right = row()
         .gap(6.0)
         .center_y()
         .child(
-            action_button("detail-prev-page", "< Prev", false, p)
+            action_button_shell("detail-prev-page", "Previous page", false, p)
                 .h(24.0)
                 .px(8.0)
-                .on_press(move |s: &mut State| s.step_page_in_pane(pane, -1)),
+                .on_press(move |s: &mut State| s.step_page_in_pane(pane, -1))
+                .child(prev_label),
         )
         .child(
-            action_button("detail-next-page", "Next >", false, p)
+            action_button_shell("detail-next-page", "Next page", false, p)
                 .h(24.0)
                 .px(8.0)
-                .on_press(move |s: &mut State| s.step_page_in_pane(pane, 1)),
+                .on_press(move |s: &mut State| s.step_page_in_pane(pane, 1))
+                .child(next_label.child(icon_chevron_right(10.0, fg))),
         );
 
     if !s.workspace.is_split() && vp.width >= 820.0 {
         right = right.child(
-            action_button("detail-compare-split", "|| Compare", false, p)
+            icon_action_button("detail-compare-split", |c| icon_split(12.0, c), "Compare", false, p)
                 .h(24.0)
                 .px(9.0)
                 .on_press(move |s: &mut State| s.compare_page_in_split(pane)),
@@ -494,29 +540,15 @@ fn detail_masthead(
         String::new()
     };
 
-    // Role tag only carries color when anomalous; normal pages stay muted gray.
-    let risky_role = digest.role_label.contains("Broken")
-        || digest.role_label.contains("Orphan")
-        || digest.role_label.contains("Thin")
-        || digest.role_label.contains("Deep");
-    let (role_bg, role_border, role_fg) = if digest.role_label.contains("Broken") {
-        (rgba(p.coral_soft), with_alpha(p.coral, 0.55), rgba(p.coral))
-    } else if risky_role {
-        (rgba(p.warn_soft), with_alpha(p.warn, 0.55), rgba(p.warn))
+    // The role tag carries colour only when the role is a risk.
+    let (role_fg, role_bg) = if digest.role_label.contains("Broken") {
+        (p.coral, p.coral_soft)
+    } else if ["Orphan", "Thin", "Deep"].iter().any(|r| digest.role_label.contains(r)) {
+        (p.warn, p.warn_soft)
     } else {
-        (
-            rgba(p.sunk),
-            with_alpha(p.line_soft, if s.dark { 0.36 } else { 0.48 }),
-            rgba(p.muted),
-        )
+        (p.muted, p.sunk)
     };
-    let role_pill = el()
-        .px(7.0)
-        .py(2.0)
-        .radius(5.0)
-        .fill(role_bg)
-        .border(1.0, role_border)
-        .child(text(digest.role_label.clone()).font(TY_MONO_SM).color(role_fg));
+    let role_pill = small_tag(digest.role_label.clone(), role_fg, role_bg);
 
     let mut title_btn = row()
         .key("detail-hero-title-btn")
@@ -550,8 +582,14 @@ fn detail_masthead(
         .center_y()
         .child(status_badge(row_d.status_code, row_d.redirect_hops, p))
         .child(title_btn)
-        .child(spacer())
-        .child(role_pill);
+        .child(spacer());
+    // On a phone-width window the title needs the whole line, so the page role joins the checks.
+    let mut role_pill = Some(role_pill);
+    if vp.width >= 520.0
+        && let Some(pill) = role_pill.take()
+    {
+        headline_row = headline_row.child(pill);
+    }
 
     if history.snapshots.len() >= 2 && vp.width >= 720.0 {
         let (ebg, efg) = stability_colors(&history.stability_label, p);
@@ -563,7 +601,7 @@ fn detail_masthead(
             .contains("crawls")
         {
             format!(
-                "{} crawls (#{}..#{})",
+                "{} crawls (#{} to #{})",
                 history.snapshots.len(),
                 first_id,
                 last_id
@@ -583,11 +621,11 @@ fn detail_masthead(
                 .label("Open multi-crawl page history")
                 .focusable(true)
                 .cursor(Cursor::Pointer)
-                .px(8.5)
-                .py(2.5)
-                .radius(6.0)
+                .px(6.0)
+                .py(2.0)
+                .radius(5.0)
                 .fill(ebg)
-                .border(1.0, efg)
+                .border(1.0, efg.alpha(0.35))
                 .on_press(move |s: &mut State| {
                     s.set_page_section_in_pane(pane, PageSection::History);
                 })
@@ -602,7 +640,7 @@ fn detail_masthead(
         .justify_between()
         .child(
             text(row_d.url.clone())
-                .font(TY_URL_HERO)
+                .font(TY_MONO)
                 .color(rgba(p.sea))
                 .grow(1.0)
                 .shrink()
@@ -612,13 +650,13 @@ fn detail_masthead(
         url_row = url_row.child(
             text(run_stamp)
                 .font(TY_MONO_SM)
-                .color(with_alpha(p.muted, 0.85)),
+                .color(rgba(p.muted)),
         );
     }
 
     let summary_color = match digest.tone {
-        VerdictTone::AtRisk => rgba(p.coral),
-        VerdictTone::Caution => rgba(p.ink),
+        // The ring and the failed checks already carry the red, so the sentence stays readable ink.
+        VerdictTone::AtRisk | VerdictTone::Caution => rgba(p.ink),
         VerdictTone::Healthy => rgba(p.ink2),
     };
 
@@ -646,168 +684,80 @@ fn detail_masthead(
         );
     }
 
-    // Signal-vs-Silence Contract Strip:
-    // Flagged checks (Fail/Warn) hug their text tightly in bright pills;
-    // Passing checks collapse into quiet disabled-gray prose with zero borders.
-    let flagged: Vec<_> = digest
+    // Failed checks come first as coloured chips; passed checks stay one quiet line.
+    let (passed, flagged): (Vec<_>, Vec<_>) = digest
         .checklist
         .iter()
-        .filter(|c| c.status != CheckStatus::Pass)
-        .collect();
-    let passed: Vec<_> = digest
-        .checklist
-        .iter()
-        .filter(|c| c.status == CheckStatus::Pass)
-        .collect();
+        .partition(|c| c.status == CheckStatus::Pass);
 
-    let mut contract_strip = col()
-        .key("detail-contract-checklist")
-        .w_full()
-        .pt(3.0)
-        .gap(5.0);
-
-    let passed_schema = passed.iter().copied().find(|c| c.label == "Schema");
-    let make_quiet_schema_pill = |value: &str| {
-        row()
-            .key("header-schema-pill")
+    let open_schema = move |chip: El| {
+        chip.key("header-schema-pill")
             .role("button")
             .label("Open Schema & Rich Results tab")
             .focusable(true)
             .cursor(Cursor::Pointer)
-            .px(7.5)
-            .py(2.5)
-            .gap(5.0)
-            .center_y()
-            .radius(5.0)
-            .fill(rgba(p.good_soft))
-            .border(1.0, with_alpha(p.good, 0.55))
             .hover_fill(rgba(p.sea_soft))
             .on_press(move |s: &mut State| {
                 s.set_page_section_in_pane(pane, PageSection::Schema);
             })
-            .child(el().size(6.0, 6.0).radius(3.0).fill(rgba(p.good)))
-            .child(
-                text(format!("Schema · {value}"))
-                    .font(TY_MONO_SM)
-                    .color(rgba(p.good)),
-            )
     };
 
-    if !flagged.is_empty() {
-        let mut flagged_row = row().w_full().gap(6.0).center_y();
-        for chk in &flagged {
-            let (bg, border_c, fg) = check_colors(chk.status, p);
-            let mut pill_el = row()
-                .px(7.5)
-                .py(2.5)
-                .gap(5.0)
-                .center_y()
-                .radius(5.0)
-                .fill(bg)
-                .border(1.0, border_c)
-                .child(el().size(6.0, 6.0).radius(3.0).fill(fg))
-                .child(
-                    text(format!("{} · {}", chk.label, chk.value))
-                        .font(TY_MONO_SM)
-                        .color(fg),
-                );
-            if chk.label == "Schema" {
-                pill_el = pill_el
-                    .key("header-schema-pill")
-                    .role("button")
-                    .label("Open Schema & Rich Results tab")
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .hover_fill(rgba(p.sea_soft))
-                    .on_press(move |s: &mut State| {
-                        s.set_page_section_in_pane(pane, PageSection::Schema);
-                    });
+    let mut contract_strip = row()
+        .key("detail-contract-checklist")
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .flex_wrap();
+    for chk in &flagged {
+        let chip = check_chip(&chk.label, &chk.value, chk.status, p);
+        contract_strip = contract_strip.child(if chk.label == "Schema" {
+            open_schema(chip)
+        } else {
+            chip.key(format!("contract-chip-{}", chk.label.to_ascii_lowercase()))
+        });
+    }
+    if let Some(sc) = passed.iter().find(|c| c.label == "Schema") {
+        contract_strip =
+            contract_strip.child(open_schema(check_chip(&sc.label, &sc.value, sc.status, p)));
+    }
+
+    if let Some(pill) = role_pill {
+        contract_strip = contract_strip.child(pill);
+    }
+
+    let passed_names: Vec<String> = passed
+        .iter()
+        .filter(|c| c.label != "Schema")
+        .map(|c| {
+            if (c.label == "Title" || c.label == "Meta") && vp.width >= 900.0 {
+                format!("{} {}", c.label, c.value)
+            } else {
+                c.label.clone()
             }
-            flagged_row = flagged_row.child(pill_el);
-        }
-        if let Some(sc) = passed_schema {
-            flagged_row = flagged_row.child(make_quiet_schema_pill(&sc.value));
-        }
-        let passed_other: Vec<_> = passed
-            .iter()
-            .copied()
-            .filter(|c| c.label != "Schema")
-            .collect();
-        if !passed_other.is_empty() && vp.width >= 900.0 && flagged.len() <= 2 {
-            let passed_names: Vec<String> = passed_other
-                .iter()
-                .map(|c| {
-                    if c.label == "Title" || c.label == "Meta" {
-                        format!("{} {}", c.label, c.value)
-                    } else {
-                        c.label.clone()
-                    }
-                })
-                .collect();
-            flagged_row = flagged_row
-                .child(el().w(1.0).h(14.0).fill(with_alpha(p.line_soft, 0.45)))
+        })
+        .collect();
+    if !passed_names.is_empty() {
+        contract_strip = contract_strip.child(
+            row()
+                .key("contract-passed")
+                .gap(5.0)
+                .pl(4.0)
+                .center_y()
+                .shrink()
+                .min_w(0.0)
+                .child(icon_check(11.0, rgba(p.good)))
                 .child(
                     text(format!(
-                        "Passed ({}): {}",
-                        passed.len(),
+                        "{} passed: {}",
+                        passed_names.len(),
                         passed_names.join(" · ")
                     ))
                     .font(TY_MONO_SM)
-                    .color(with_alpha(p.muted, 0.72))
-                    .grow(1.0)
+                    .color(rgba(p.muted))
                     .shrink()
                     .truncate(),
-                );
-        } else {
-            flagged_row = flagged_row.child(spacer());
-        }
-        contract_strip = contract_strip.child(flagged_row);
-
-        if !passed_other.is_empty() && (vp.width < 900.0 || flagged.len() > 2) {
-            let passed_names: Vec<String> = passed_other.iter().map(|c| c.label.clone()).collect();
-            contract_strip = contract_strip.child(
-                text(format!(
-                    "Passed ({}): {}",
-                    passed.len(),
-                    passed_names.join(" · ")
-                ))
-                .font(TY_MONO_SM)
-                .color(with_alpha(p.muted, 0.70))
-                .w_full()
-                .truncate(),
-            );
-        }
-    } else if !passed.is_empty() {
-        let passed_names: Vec<String> = passed
-            .iter()
-            .filter(|c| c.label != "Schema")
-            .map(|c| {
-                if c.label == "Title" || c.label == "Meta" {
-                    format!("{} {}", c.label, c.value)
-                } else {
-                    c.label.clone()
-                }
-            })
-            .collect();
-        let mut clean_row = row().w_full().gap(6.0).center_y();
-        if let Some(sc) = passed_schema {
-            clean_row = clean_row.child(make_quiet_schema_pill(&sc.value));
-        } else {
-            clean_row = clean_row.child(el().size(6.0, 6.0).radius(3.0).fill(with_alpha(p.good, 0.75)));
-        }
-        clean_row = clean_row.child(
-            text(format!(
-                "All {} contract checks passing: {}",
-                passed.len(),
-                passed_names.join(" · ")
-            ))
-            .font(TY_MONO_SM)
-            .color(with_alpha(p.muted, 0.76))
-            .grow(1.0)
-            .shrink()
-            .truncate(),
+                ),
         );
-        contract_strip = contract_strip.child(clean_row);
     }
 
     card_col("page-detail-hero", s.dark, p)
@@ -822,7 +772,7 @@ fn detail_masthead(
                 .child(health_ring_gauge(digest.score, digest.tone, s.dark, p))
                 .child(identity_text),
         )
-        .child(el().w_full().h(1.0).fill(with_alpha(p.line_soft, 0.42)))
+        .child(list_rule(p))
         .child(contract_strip)
 }
 
@@ -837,158 +787,111 @@ fn detail_section_tabs_bar(
     p: InkwakePalette,
     vp: ViewportLayout,
 ) -> El {
-    let tab = |key: &'static str, lbl: String, target: PageSection| {
-        hero_pill(key, &lbl, section == target, p)
-            .h(28.0)
-            .px(if vp.is_compact() { 8.0 } else { 11.0 })
-            .on_press(move |s: &mut State| s.set_page_section_in_pane(pane, target))
-    };
-
-    let run_count = history.snapshots.len().max(1);
-    let content_label = match content.filter(|c| c.has_source_html) {
-        Some(ca) => format!("Content ({})", ca.sections.len()),
-        None => "Content".to_owned(),
-    };
-    let (schema_label, schema_alert_colors) = match structured.filter(|sd| sd.has_source_html) {
-        Some(sd) => {
-            let n = sd.entities.len();
-            let base = if vp.is_compact() {
-                "Schema"
-            } else {
-                "Schema & Rich"
-            };
-            let has_syntax_err = sd.syntax_error_count > 0;
-            let has_err = has_syntax_err || sd.error_count() > 0;
-            let lbl = if has_err {
-                format!("{base} ({n} · !)")
-            } else {
-                format!("{base} ({n})")
-            };
-            let alert = if has_syntax_err {
-                Some((p.coral_soft, p.coral))
-            } else if has_err {
-                Some((p.warn_soft, p.warn))
-            } else {
-                None
-            };
-            (lbl, alert)
-        }
-        None => (
-            if vp.is_compact() {
-                "Schema".to_owned()
-            } else {
-                "Schema & Rich".to_owned()
-            },
-            None,
-        ),
-    };
-    let schema_tab = if section == PageSection::Schema {
-        tab("detail-tab-schema", schema_label, PageSection::Schema)
-    } else if let Some((soft, fg)) = schema_alert_colors {
-        el().key("detail-tab-schema")
-            .role("button")
-            .label(schema_label.clone())
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .h(28.0)
-            .px(if vp.is_compact() { 8.0 } else { 11.0 })
-            .center()
-            .radius(999.0)
-            .fill(rgba(soft))
-            .border(1.0, with_alpha(fg, 0.65))
-            .hover_fill(rgba(p.sunk))
-            .on_press(move |s: &mut State| s.set_page_section_in_pane(pane, PageSection::Schema))
-            .child(text(schema_label).font(TY_LABEL).color(rgba(fg)))
-    } else {
-        tab("detail-tab-schema", schema_label, PageSection::Schema)
-    };
-
-    let compact_tabs = vp.width < 720.0;
-    let inlinks_label = if compact_tabs {
-        format!("Inlinks ({})", detail.inlinks.len())
-    } else {
-        format!("Incoming Links ({})", detail.inlinks.len())
-    };
-    let out_pulse = outlink_pulse_counts(detail);
-    let out_base = if compact_tabs {
-        "Outlinks"
-    } else {
-        "Outgoing Links"
-    };
-    let outlinks_label = if out_pulse.broken > 0 {
-        format!("{out_base} ({} · !)", detail.outlinks.len())
-    } else {
-        format!("{out_base} ({})", detail.outlinks.len())
-    };
-    let outlinks_tab = if section == PageSection::Outlinks {
-        tab("detail-tab-outlinks", outlinks_label, PageSection::Outlinks)
-    } else if out_pulse.broken > 0 || out_pulse.redirects > 0 {
-        let (soft, fg) = if out_pulse.broken > 0 {
-            (p.coral_soft, p.coral)
-        } else {
-            (p.warn_soft, p.warn)
+    let compact = vp.width < 720.0;
+    let tab = |key: &'static str,
+               name: &str,
+               count: Option<usize>,
+               target: PageSection,
+               alert: Option<(Rgba8, Rgba8)>| {
+        // Six tabs only fit a phone-width window when the plain counts step back.
+        let count = count.filter(|_| vp.width >= 480.0 || alert.is_some());
+        let (accent, warm) = match alert {
+            Some((fg, soft)) => (fg, Some(soft)),
+            None => (p.sea, None),
         };
-        el().key("detail-tab-outlinks")
-            .role("button")
-            .label(outlinks_label.clone())
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .h(28.0)
-            .px(if vp.is_compact() { 8.0 } else { 11.0 })
-            .center()
-            .radius(999.0)
-            .fill(rgba(soft))
-            .border(1.0, with_alpha(fg, 0.65))
-            .hover_fill(rgba(p.sunk))
-            .on_press(move |s: &mut State| {
-                s.set_page_section_in_pane(pane, PageSection::Outlinks);
-            })
-            .child(text(outlinks_label).font(TY_LABEL).color(rgba(fg)))
+        section_tab(
+            key,
+            name.to_owned(),
+            count,
+            section == target,
+            accent,
+            warm,
+            compact,
+            p,
+        )
+        .on_press(move |s: &mut State| s.set_page_section_in_pane(pane, target))
+    };
+    let label = |full: &'static str, short: &'static str| if compact { short } else { full };
+
+    let parsed = structured.filter(|sd| sd.has_source_html);
+    let schema_alert = parsed.and_then(|sd| {
+        if sd.syntax_error_count > 0 {
+            Some((p.coral, p.coral_soft))
+        } else if sd.error_count() > 0 {
+            Some((p.warn, p.warn_soft))
+        } else {
+            None
+        }
+    });
+    let out_pulse = outlink_pulse_counts(detail);
+    let outlinks_alert = if out_pulse.broken > 0 {
+        Some((p.coral, p.coral_soft))
+    } else if out_pulse.redirects > 0 {
+        Some((p.warn, p.warn_soft))
     } else {
-        tab("detail-tab-outlinks", outlinks_label, PageSection::Outlinks)
+        None
     };
 
     let mut bar = row()
         .key("detail-section-tabs")
         .w_full()
+        .h(32.0)
+        .gap(8.0)
         .center_y()
         .justify_between()
-        .gap(8.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], with_alpha(p.line_soft, 0.35))
         .child(
             row()
-                .gap(6.0)
+                .gap(if compact { 0.0 } else { 4.0 })
+                .center_y()
                 .child(tab(
                     "detail-tab-overview",
-                    if vp.is_compact() {
-                        "Digest".to_owned()
-                    } else {
-                        "Digest & Audit".to_owned()
-                    },
+                    label("Digest & Audit", "Digest"),
+                    None,
                     PageSection::Overview,
+                    None,
                 ))
                 .child(tab(
                     "detail-tab-content",
-                    content_label,
+                    "Content",
+                    content.filter(|c| c.has_source_html).map(|c| c.sections.len()),
                     PageSection::Content,
+                    None,
                 ))
-                .child(schema_tab)
+                .child(tab(
+                    "detail-tab-schema",
+                    label("Schema & Rich", "Schema"),
+                    parsed.map(|sd| sd.entities.len()),
+                    PageSection::Schema,
+                    schema_alert,
+                ))
                 .child(tab(
                     "detail-tab-inlinks",
-                    inlinks_label,
+                    label("Incoming Links", "Inlinks"),
+                    Some(detail.inlinks.len()),
                     PageSection::Inlinks,
+                    None,
                 ))
-                .child(outlinks_tab)
+                .child(tab(
+                    "detail-tab-outlinks",
+                    label("Outgoing Links", "Outlinks"),
+                    Some(detail.outlinks.len()),
+                    PageSection::Outlinks,
+                    outlinks_alert,
+                ))
                 .child(tab(
                     "detail-tab-history",
-                    format!("History ({run_count})"),
+                    "History",
+                    Some(history.snapshots.len().max(1)),
                     PageSection::History,
+                    None,
                 )),
         );
     if vp.width >= 1020.0 {
         bar = bar.child(
-            text("Alt+Left / Alt+Right for history")
+            text("Alt+Left / Alt+Right: back and forward")
                 .font(TY_MONO_SM)
-                .color(with_alpha(p.muted, 0.68)),
+                .color(rgba(p.muted)),
         );
     }
     bar
@@ -1040,21 +943,19 @@ fn detail_links_preview_card(
     p: InkwakePalette,
     vp: ViewportLayout,
 ) -> El {
-    let divider = with_alpha(p.line_soft, 0.42);
+    let divider = with_alpha(p.line_soft, 0.35);
 
     // Left column: Incoming Links (up to 6)
     let mut in_list = col().w_full().gap(4.0);
     if detail.inlinks.is_empty() {
         in_list = in_list.child(
             el().w_full()
-                .px(10.0)
-                .py(8.0)
-                .radius(6.0)
-                .fill(rgba(p.sunk))
+                .px(7.0)
+                .py(6.0)
                 .child(
                     text("Zero crawled internal pages link here.")
                         .font(TY_MONO_SM)
-                        .color(with_alpha(p.muted, 0.80)),
+                        .color(rgba(p.muted)),
                 ),
         );
     } else {
@@ -1079,7 +980,7 @@ fn detail_links_preview_card(
                     .gap(7.0)
                     .center_y()
                     .radius(6.0)
-                    .hover_fill(rgba(p.sunk))
+                    .hover_fill(rgba(p.sea_soft))
                     .on_press(move |s: &mut State| {
                         s.open_page_by_url_in_pane(pane, &src_url, OpenHint::Auto);
                     })
@@ -1095,7 +996,7 @@ fn detail_links_preview_card(
                     .child(
                         text(anchor)
                             .font(TY_MONO_SM)
-                            .color(with_alpha(p.muted, 0.82))
+                            .color(rgba(p.muted))
                             .grow(0.9)
                             .shrink()
                             .truncate(),
@@ -1132,7 +1033,7 @@ fn detail_links_preview_card(
                         .on_press(move |s: &mut State| {
                             s.set_page_section_in_pane(pane, PageSection::Inlinks);
                         })
-                        .child(text("View all ->").font(TY_MONO_SM).color(rgba(p.sea))),
+                        .child(jump_label("View all", p)),
                 ),
         )
         .child(in_list);
@@ -1150,14 +1051,12 @@ fn detail_links_preview_card(
     if sorted_out.is_empty() {
         out_list = out_list.child(
             el().w_full()
-                .px(10.0)
-                .py(8.0)
-                .radius(6.0)
-                .fill(rgba(p.sunk))
+                .px(7.0)
+                .py(6.0)
                 .child(
                     text("No outgoing links extracted from this page.")
                         .font(TY_MONO_SM)
-                        .color(with_alpha(p.muted, 0.80)),
+                        .color(rgba(p.muted)),
                 ),
         );
     } else {
@@ -1187,7 +1086,7 @@ fn detail_links_preview_card(
                     .label(format!("Inspect target {}", outl.target_url))
                     .focusable(true)
                     .cursor(Cursor::Pointer)
-                    .hover_fill(rgba(p.sunk))
+                    .hover_fill(rgba(p.sea_soft))
                     .on_press(move |s: &mut State| {
                         s.open_page_by_url_in_pane(pane, &tgt_url, OpenHint::Auto);
                     });
@@ -1208,23 +1107,9 @@ fn detail_links_preview_card(
                             .truncate(),
                     )
                     .child(
-                        el().px(5.5)
-                            .py(1.5)
-                            .radius(4.0)
-                            .fill(if outl.is_internal {
-                                rgba(p.sea_soft)
-                            } else {
-                                rgba(p.sunk)
-                            })
-                            .child(
-                                text(if outl.is_internal { "INT" } else { "EXT" })
-                                    .font(TY_EYEBROW)
-                                    .color(if outl.is_internal {
-                                        rgba(p.sea)
-                                    } else {
-                                        with_alpha(p.muted, 0.78)
-                                    }),
-                            ),
+                        text(if outl.is_internal { "INT" } else { "EXT" })
+                            .font(TY_EYEBROW)
+                            .color(rgba(p.muted)),
                     ),
             );
         }
@@ -1258,7 +1143,7 @@ fn detail_links_preview_card(
                         .on_press(move |s: &mut State| {
                             s.set_page_section_in_pane(pane, PageSection::Outlinks);
                         })
-                        .child(text("View all ->").font(TY_MONO_SM).color(rgba(p.sea))),
+                        .child(jump_label("View all", p)),
                 ),
         )
         .child(out_list);
@@ -1293,12 +1178,11 @@ fn callout_evidence_block(
     vp: ViewportLayout,
 ) -> El {
     let label_w = if vp.is_compact() { 116.0 } else { 160.0 };
-    let divider_color = with_alpha(p.line_soft, if dark { 0.30 } else { 0.36 });
+    let divider_color = with_alpha(p.line_soft, if dark { 0.24 } else { 0.28 });
     let mut table = col()
         .w_full()
-        .radius(5.0)
-        .fill(rgba(p.sunk))
-        .border(1.0, with_alpha(p.line_soft, if dark { 0.32 } else { 0.38 }));
+        .radius(6.0)
+        .fill(rgba(p.sunk));
 
     for (ev_idx, ev) in evidence.iter().enumerate() {
         if ev_idx > 0 {
@@ -1339,7 +1223,7 @@ fn callout_evidence_block(
 
 /// THE SINGLE FOCAL CARD OF PAGE DETAIL:
 /// Merges all prioritized signals + issues into one deduplicated, ordered action brief.
-/// Uses Tier-1 Hero framing ONLY when actual faults/warnings exist; recedes to calm green when clean.
+/// The heading carries the gold dot only while faults or warnings exist.
 fn detail_attention_card(
     s: &State,
     detail: &PageInspectorData,
@@ -1368,7 +1252,7 @@ fn detail_attention_card(
     let filtered = apply_table_view(&sheet, spec);
     let key_prefix = pane_key_prefix("exp-page-callouts", "exp-page-callouts-sec", pane);
 
-    let mut rows = col().w_full().gap(7.0);
+    let mut rows = col().w_full().gap(2.0);
     if digest.callouts.is_empty() {
         let mut clean_banner = row()
             .w_full()
@@ -1417,28 +1301,22 @@ fn detail_attention_card(
                 ),
         );
     } else {
-        for &orig_idx in &filtered.matching_row_indices {
+        for (display_idx, &orig_idx) in filtered.matching_row_indices.iter().enumerate() {
             let Some(callout) = digest.callouts.get(orig_idx) else {
                 continue;
             };
             let idx = orig_idx;
-            let (bg, accent, fg) = check_colors(callout.status, p);
-            let accent_raw = match callout.status {
-                CheckStatus::Fail => p.coral,
-                CheckStatus::Warn => p.warn,
-                CheckStatus::Pass => p.good,
+            if display_idx > 0 {
+                rows = rows.child(list_rule(p));
+            }
+            let (tone, tone_soft) = match callout.status {
+                CheckStatus::Fail => (p.coral, p.coral_soft),
+                CheckStatus::Warn => (p.warn, p.warn_soft),
+                CheckStatus::Pass => (p.good, p.good_soft),
             };
-            let is_urgent = callout.status == CheckStatus::Fail;
             let is_expanded = s.expanded_callouts.contains(&idx);
-            let card_border = if is_expanded {
-                with_alpha(accent_raw, if s.dark { 0.70 } else { 0.58 })
-            } else if is_urgent {
-                with_alpha(p.coral, if s.dark { 0.55 } else { 0.40 })
-            } else {
-                with_alpha(p.line_soft, if s.dark { 0.30 } else { 0.32 })
-            };
 
-            let mut body_col = col().grow(1.0).shrink().min_w(0.0).gap(1.5).child(
+            let mut body_col = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
                 text(callout.message.clone())
                     .font(TY_LABEL)
                     .color(rgba(p.ink))
@@ -1449,35 +1327,25 @@ fn detail_attention_card(
                 body_col = body_col.child(
                     text(callout.detail.clone())
                         .font(TY_MONO_SM)
-                        .color(rgba(p.ink2))
+                        .color(rgba(p.muted))
                         .w_full()
                         .wrap(),
                 );
             }
 
-            let disclosure_chip = el()
-                .h(22.0)
-                .px(7.5)
-                .center()
-                .radius(5.0)
-                .fill(rgba(p.panel))
-                .border(
-                    1.0,
-                    if is_expanded {
-                        with_alpha(p.sea, if s.dark { 0.65 } else { 0.50 })
-                    } else {
-                        with_alpha(p.line_soft, if s.dark { 0.48 } else { 0.42 })
-                    },
-                )
-                .child(
-                    text(if is_expanded { "Hide ^" } else { "Details v" })
-                        .font(TY_MONO_SM)
-                        .color(if is_expanded {
-                            rgba(p.sea)
-                        } else {
-                            rgba(p.ink2)
-                        }),
-                );
+            let toggle = if vp.width < 560.0 {
+                icon_drawer_chevron(11.0, !is_expanded, rgba(p.ink2))
+            } else {
+                row()
+                    .w(62.0)
+                    .center_y()
+                    .child(spacer())
+                    .child(disclosure_label(
+                        if is_expanded { "Hide" } else { "Details" },
+                        is_expanded,
+                        p,
+                    ))
+            };
 
             let header_row = row()
                 .key(format!("digest-callout-toggle-{idx}"))
@@ -1487,43 +1355,28 @@ fn detail_attention_card(
                 .cursor(Cursor::Pointer)
                 .label(format!("{} - {}", callout.tag, callout.message))
                 .w_full()
-                .px(11.0)
-                .py(8.5)
+                .px(6.0)
+                .py(8.0)
                 .gap(10.0)
                 .center_y()
-                .radius(7.0)
-                .hover_fill(bg.brightness(if s.dark { 1.12 } else { 0.97 }))
+                .radius(6.0)
+                .hover_fill(rgba(p.sea_soft))
                 .on_press(move |s: &mut State| s.toggle_callout_expanded(idx))
-                .child(el().w(3.5).h(26.0).radius(2.0).fill(accent))
-                .child(
-                    el().w(78.0)
-                        .py(2.5)
-                        .center()
-                        .radius(4.0)
-                        .fill(rgba(p.panel))
-                        .border(1.0, accent)
-                        .child(text(callout.tag.clone()).font(TY_EYEBROW).color(fg)),
-                )
+                .child(el().size(8.0, 8.0).radius(4.0).fill(rgba(tone)))
                 .child(body_col)
-                .child(disclosure_chip);
+                .child(small_tag(callout.tag.clone(), tone, tone_soft))
+                .child(toggle);
 
             let mut callout_card = col()
                 .key(format!("digest-callout-{idx}"))
                 .w_full()
-                .radius(8.0)
-                .fill(bg)
-                .border(1.0, card_border)
                 .child(header_row);
 
             if is_expanded {
                 let mut drawer = col()
                     .key(format!("digest-callout-body-{idx}"))
                     .w_full()
-                    .padding(10.0)
-                    .gap(8.0)
-                    .radius(6.0)
-                    .fill(rgba(p.panel))
-                    .border(1.0, with_alpha(p.line_soft, 0.45));
+                    .gap(10.0);
 
                 let has_explanation = !callout.explanation.trim().is_empty();
                 let has_evidence = !callout.evidence.is_empty();
@@ -1556,11 +1409,7 @@ fn detail_attention_card(
 
                 if has_fix || action_pair.is_some() {
                     if has_explanation || has_evidence {
-                        drawer = drawer.child(
-                            el().w_full()
-                                .h(1.0)
-                                .fill(with_alpha(p.line_soft, if s.dark { 0.30 } else { 0.38 })),
-                        );
+                        drawer = drawer.child(list_rule(p));
                     }
 
                     let fix_col = has_fix.then(|| {
@@ -1640,7 +1489,7 @@ fn detail_attention_card(
                     );
                 }
 
-                callout_card = callout_card.child(el().w_full().px(8.0).pb(8.0).child(drawer));
+                callout_card = callout_card.child(el().w_full().pl(24.0).pr(6.0).pt(2.0).pb(12.0).child(drawer));
             }
 
             rows = rows.child(callout_card);
@@ -1695,7 +1544,7 @@ fn detail_attention_card(
             if actionable_count == 1 { "" } else { "s" }
         )
     } else if history.snapshots.len() >= 2 {
-        format!("0 faults · {} crawls ->", history.snapshots.len())
+        format!("0 faults · {} crawls", history.snapshots.len())
     } else {
         "0 faults".to_owned()
     };
@@ -1709,7 +1558,7 @@ fn detail_attention_card(
             .on_press(move |s: &mut State| {
                 s.set_page_section_in_pane(pane, PageSection::History);
             })
-            .child(text(badge_text).font(TY_MONO_SM).color(rgba(p.sea)))
+            .child(jump_label(badge_text, p))
     } else {
         let fg = if fail_count > 0 {
             rgba(p.coral)
@@ -1721,8 +1570,8 @@ fn detail_attention_card(
         text(badge_text).font(TY_MONO_SM).color(fg)
     };
 
-    let needs_hero_focus = digest.tone != VerdictTone::Healthy || fail_count > 0;
-    let heading_el = if needs_hero_focus {
+    let needs_focus = digest.tone != VerdictTone::Healthy || fail_count > 0;
+    let heading_el = if needs_focus {
         section_heading("Needs Attention", p)
     } else if actionable_count > 0 {
         calm_heading("Minor Notices", p)
@@ -1747,11 +1596,12 @@ fn detail_attention_card(
             .focusable(true)
             .press_on_return()
             .cursor(Cursor::Pointer)
-            .px(8.0)
-            .py(3.0)
-            .radius(5.0)
+            .h(22.0)
+            .px(7.5)
+            .center()
+            .radius(6.0)
             .fill(rgba(p.sunk))
-            .border(1.0, with_alpha(p.line_soft, 0.45))
+            .border(1.0, with_alpha(p.line_soft, 0.32))
             .hover_fill(rgba(p.sea_soft))
             .on_press(move |s: &mut State| s.toggle_all_callouts_expanded(callout_count))
             .child(
@@ -1819,14 +1669,11 @@ fn detail_attention_card(
             .child(right_badge)
     };
 
-    // Bold focal contrast: Tier-1 Hero border+shadow ONLY when the page truly needs attention!
-    let base = if needs_hero_focus {
-        hero_card_col("detail-digest-card", s.dark, p)
-    } else {
-        card_col("detail-digest-card", s.dark, p)
-    };
-
-    let mut card = base.w_full().padding(15.0).gap(10.0).child(header);
+    let mut card = card_col("detail-digest-card", s.dark, p)
+        .w_full()
+        .padding(14.0)
+        .gap(8.0)
+        .child(header);
     if !digest.callouts.is_empty()
         && let Some(strip) = table_ui::active_filters_strip(
             key_prefix,
@@ -1846,7 +1693,7 @@ fn detail_attention_card(
 
 /// Clean Search Snippet Preview + Progressive Disclosure for passing technical directives.
 /// Broken directives always surface immediately; passing directives stay quietly collapsed
-/// until the operator clicks `Show details v`.
+/// until the operator selects `Show details`.
 fn detail_snippet_and_directives_card(
     s: &State,
     detail: &PageInspectorData,
@@ -1862,7 +1709,7 @@ fn detail_snippet_and_directives_card(
     } else if title_len < 20 {
         (format!("Title {title_len}c · Short"), rgba(p.warn_soft), rgba(p.warn))
     } else {
-        (format!("Title {title_len}c"), rgba(p.panel), with_alpha(p.muted, 0.78))
+        (format!("Title {title_len}c"), rgba(p.panel), rgba(p.muted))
     };
 
     let meta_str = detail
@@ -1880,7 +1727,7 @@ fn detail_snippet_and_directives_card(
     } else if meta_len > 165 {
         (format!("Meta {meta_len}c · Long"), rgba(p.warn_soft), rgba(p.warn))
     } else {
-        (format!("Meta {meta_len}c"), rgba(p.panel), with_alpha(p.muted, 0.78))
+        (format!("Meta {meta_len}c"), rgba(p.panel), rgba(p.muted))
     };
 
     let h1_missing = detail.row.h1.is_none();
@@ -1920,9 +1767,9 @@ fn detail_snippet_and_directives_card(
         .border(
             1.0,
             if title_issue || meta_issue {
-                with_alpha(p.warn, 0.45)
+                with_alpha(p.warn, 0.35)
             } else {
-                with_alpha(p.line_soft, if s.dark { 0.28 } else { 0.35 })
+                with_alpha(p.line_soft, 0.22)
             },
         )
         .child(
@@ -1934,7 +1781,7 @@ fn detail_snippet_and_directives_card(
                 .child(
                     text(display_host_crumb(&detail.row.final_url))
                         .font(TY_MONO_SM)
-                        .color(with_alpha(p.muted, 0.85))
+                        .color(rgba(p.muted))
                         .grow(1.0)
                         .shrink()
                         .truncate(),
@@ -1973,7 +1820,6 @@ fn detail_snippet_and_directives_card(
                 .wrap(),
         );
 
-    let divider = with_alpha(p.line_soft, 0.38);
     let kv_row = |lbl: &'static str,
                   val: String,
                   badge: String,
@@ -1988,7 +1834,7 @@ fn detail_snippet_and_directives_card(
             .child(
                 text(lbl)
                     .font(TY_EYEBROW)
-                    .color(with_alpha(p.muted, 0.82))
+                    .color(rgba(p.muted))
                     .w(92.0),
             )
             .child(
@@ -2009,12 +1855,15 @@ fn detail_snippet_and_directives_card(
     };
 
     // Always surface any BROKEN technical directive immediately (never hide faults!).
-    let mut alert_directives = col().w_full().gap(4.0);
+    let mut alert_directives = col()
+        .key("detail-alert-directives")
+        .w_full()
+        .gap(2.0);
     let mut has_alert_directives = false;
     if canon_mismatch {
         has_alert_directives = true;
         alert_directives = alert_directives.child(kv_row(
-            "<CANONICAL>",
+            "CANONICAL",
             canon_str.to_owned(),
             "Mismatch".to_owned(),
             rgba(p.coral_soft),
@@ -2036,7 +1885,7 @@ fn detail_snippet_and_directives_card(
     if h1_missing {
         has_alert_directives = true;
         alert_directives = alert_directives.child(kv_row(
-            "<H1>",
+            "H1",
             h1_display.clone(),
             "Missing".to_owned(),
             rgba(p.warn_soft),
@@ -2061,6 +1910,7 @@ fn detail_snippet_and_directives_card(
     }
 
     let toggle_bar = row()
+        .key("detail-tech-toggle-bar")
         .w_full()
         .pt(2.0)
         .center_y()
@@ -2068,14 +1918,14 @@ fn detail_snippet_and_directives_card(
         .gap(10.0)
         .child(
             text(if s.detail_show_all_tech {
-                "Showing full technical directives & content metrics".to_owned()
+                "All technical directives and content metrics".to_owned()
             } else if passing_bits.is_empty() {
-                "Inspect raw technical directives & HTML hash".to_owned()
+                "Raw technical directives and HTML hash".to_owned()
             } else {
-                format!("Passing metadata hidden · {}", passing_bits.join(" · "))
+                format!("Passing: {}", passing_bits.join(" · "))
             })
             .font(TY_MONO_SM)
-            .color(with_alpha(p.muted, 0.72))
+            .color(rgba(p.muted))
             .grow(1.0)
             .shrink()
             .truncate(),
@@ -2090,23 +1940,24 @@ fn detail_snippet_and_directives_card(
                 })
                 .focusable(true)
                 .cursor(Cursor::Pointer)
-                .px(8.0)
-                .py(3.0)
-                .radius(5.0)
-                .fill(rgba(p.sunk))
-                .border(1.0, with_alpha(p.line_soft, 0.45))
+                .h(22.0)
+                .px(6.0)
+                .center()
+                .radius(6.0)
                 .hover_fill(rgba(p.sea_soft))
                 .on_press(|s: &mut State| {
                     s.detail_show_all_tech = !s.detail_show_all_tech;
                 })
                 .child(
-                    text(if s.detail_show_all_tech {
-                        "Hide details ^"
-                    } else {
-                        "Show details v"
-                    })
-                    .font(TY_MONO_SM)
-                    .color(rgba(p.ink2)),
+                    disclosure_label(
+                        if s.detail_show_all_tech {
+                            "Hide details"
+                        } else {
+                            "Show details"
+                        },
+                        s.detail_show_all_tech,
+                        p,
+                    ),
                 ),
         );
 
@@ -2129,7 +1980,7 @@ fn detail_snippet_and_directives_card(
                             .to_owned(),
                     )
                     .font(TY_MONO_SM)
-                    .color(with_alpha(p.muted, 0.72)),
+                    .color(rgba(p.muted)),
                 ),
         )
         .child(serp_preview);
@@ -2159,9 +2010,9 @@ fn detail_snippet_and_directives_card(
             .w_full()
             .pt(4.0)
             .gap(1.0)
-            .child(el().w_full().h(1.0).fill(divider))
+            .child(list_rule(p))
             .child(kv_row(
-                "<H1>",
+                "H1",
                 h1_display,
                 if h1_missing {
                     "Missing".to_owned()
@@ -2180,9 +2031,9 @@ fn detail_snippet_and_directives_card(
                 },
                 false,
             ))
-            .child(el().w_full().h(1.0).fill(divider))
+            .child(list_rule(p))
             .child(kv_row(
-                "<CANONICAL>",
+                "CANONICAL",
                 canon_str.to_owned(),
                 if canon_mismatch {
                     "Mismatch".to_owned()
@@ -2203,7 +2054,7 @@ fn detail_snippet_and_directives_card(
                 },
                 true,
             ))
-            .child(el().w_full().h(1.0).fill(divider))
+            .child(list_rule(p))
             .child(kv_row(
                 "ROBOTS",
                 robots_str.to_owned(),
@@ -2224,7 +2075,7 @@ fn detail_snippet_and_directives_card(
                 },
                 true,
             ))
-            .child(el().w_full().h(1.0).fill(divider))
+            .child(list_rule(p))
             .child(kv_row(
                 "SCHEMA / LD",
                 schema_str,
@@ -2233,7 +2084,7 @@ fn detail_snippet_and_directives_card(
                 rgba(p.muted),
                 true,
             ))
-            .child(el().w_full().h(1.0).fill(divider))
+            .child(list_rule(p))
             .child(kv_row(
                 "CADENCE",
                 format!(
@@ -2252,7 +2103,7 @@ fn detail_snippet_and_directives_card(
                 },
                 false,
             ))
-            .child(el().w_full().h(1.0).fill(divider))
+            .child(list_rule(p))
             .child(kv_row(
                 "HTML SHA",
                 sha_txt,
@@ -2281,7 +2132,7 @@ fn detail_bot_path_card(
 ) -> El {
     let is_orphan = is_orphan_hops(hops);
 
-    let mut body = col().w_full().gap(5.0);
+    let mut body = col().w_full().gap(1.0);
     if hops.is_empty() {
         body = body.child(
             text("No crawl path recorded for this URL.")
@@ -2300,6 +2151,9 @@ fn detail_bot_path_card(
         for (idx, hop) in hops.iter().enumerate() {
             let is_last = idx + 1 == hops.len();
             let hop_pid = hop.page_id;
+            if idx > 0 {
+                body = body.child(list_rule(p));
+            }
             let hop_row = row()
                 .key(format!("detail-hop-{idx}"))
                 .role("button")
@@ -2307,16 +2161,11 @@ fn detail_bot_path_card(
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .w_full()
-                .px(9.0)
+                .px(6.0)
                 .py(6.0)
                 .gap(9.0)
                 .center_y()
                 .radius(6.0)
-                .fill(if is_last {
-                    rgba(p.sea_soft)
-                } else {
-                    rgba(p.sunk)
-                })
                 .hover_fill(rgba(p.sea_soft))
                 .on_press(move |s: &mut State| {
                     if let Some(pid) = hop_pid {
@@ -2333,7 +2182,7 @@ fn detail_bot_path_card(
                 .child(
                     text(short_url_path(&hop.url))
                         .font(TY_MONO_SM)
-                        .color(rgba(p.ink))
+                        .color(if is_last { rgba(p.ink) } else { rgba(p.ink2) })
                         .grow(1.0)
                         .shrink()
                         .truncate(),
@@ -2369,25 +2218,23 @@ fn detail_bot_path_card(
                         )
                     })
                     .font(TY_MONO_SM)
-                    .color(with_alpha(p.muted, 0.78)),
+                    .color(rgba(p.muted)),
                 ),
         )
         .child(body)
 }
 
 fn detail_redirect_card(s: &State, detail: &PageInspectorData, p: InkwakePalette) -> El {
-    let mut hops_col = col().w_full().gap(5.0);
+    let mut hops_col = col().w_full().gap(1.0);
     for (idx, hop) in detail.redirect_chain.iter().enumerate() {
         hops_col = hops_col.child(
             row()
                 .key(format!("redir-hop-{idx}"))
                 .w_full()
-                .px(10.0)
+                .px(6.0)
                 .py(6.0)
-                .gap(10.0)
+                .gap(9.0)
                 .center_y()
-                .radius(6.0)
-                .fill(rgba(p.warn_soft))
                 .child(status_badge(hop.status_code, 0, p))
                 .child(
                     text(hop.url.clone())
@@ -2399,15 +2246,14 @@ fn detail_redirect_card(s: &State, detail: &PageInspectorData, p: InkwakePalette
                 ),
         );
     }
-    hops_col = hops_col.child(
+    hops_col = hops_col.child(list_rule(p)).child(
         row()
+            .key("redir-final")
             .w_full()
-            .px(10.0)
+            .px(6.0)
             .py(6.0)
-            .gap(10.0)
+            .gap(9.0)
             .center_y()
-            .radius(6.0)
-            .fill(rgba(p.good_soft))
             .child(status_badge(detail.row.status_code, 0, p))
             .child(
                 text(format!("Final: {}", detail.row.final_url))
@@ -2430,7 +2276,7 @@ fn detail_redirect_card(s: &State, detail: &PageInspectorData, p: InkwakePalette
                 .justify_between()
                 .child(calm_heading("Redirect Chain", p))
                 .child(
-                    text(format!("{} hop(s)", detail.redirect_chain.len()))
+                    text(format!("{} hop{}", detail.redirect_chain.len(), if detail.redirect_chain.len() == 1 { "" } else { "s" }))
                         .font(TY_MONO_SM)
                         .color(rgba(p.warn)),
                 ),
@@ -2490,8 +2336,6 @@ fn detail_pulse_card(
     pane: PaneSlot,
     p: InkwakePalette,
 ) -> El {
-    let divider = with_alpha(p.line_soft, 0.38);
-
     // 1. Content summary
     let (content_txt, content_c) = match content.filter(|c| c.has_source_html) {
         Some(ca) => (
@@ -2509,7 +2353,7 @@ fn detail_pulse_card(
         ),
         None => (
             format!("{}w · {} headings", detail.row.word_count, detail.heading_count),
-            with_alpha(p.muted, 0.84),
+            rgba(p.muted),
         ),
     };
 
@@ -2546,11 +2390,11 @@ fn detail_pulse_card(
         None => {
             if !detail.json_ld_types.is_empty() {
                 (
-                    format!("{} JSON-LD type(s)", detail.json_ld_types.len()),
+                    format!("{} JSON-LD types", detail.json_ld_types.len()),
                     rgba(p.ink2),
                 )
             } else {
-                ("No structured data parsed".to_owned(), with_alpha(p.muted, 0.80))
+                ("No structured data parsed".to_owned(), rgba(p.muted))
             }
         }
     };
@@ -2562,7 +2406,7 @@ fn detail_pulse_card(
         link_spans = link_spans.child(
             text("0 outgoing links")
                 .font(TY_MONO_SM)
-                .color(with_alpha(p.muted, 0.80)),
+                .color(rgba(p.muted)),
         );
     } else {
         let mut need_sep = false;
@@ -2570,7 +2414,7 @@ fn detail_pulse_card(
             r.child(
                 text("·")
                     .font(TY_MONO_SM)
-                    .color(with_alpha(p.muted, 0.60)),
+                    .color(rgba(p.muted)),
             )
         };
         if pulse.ok > 0 || (pulse.redirects == 0 && pulse.broken == 0 && pulse.unchecked == 0) {
@@ -2580,7 +2424,7 @@ fn detail_pulse_card(
                     .color(if pulse.ok > 0 {
                         rgba(p.good)
                     } else {
-                        with_alpha(p.muted, 0.78)
+                        rgba(p.muted)
                     }),
             );
             need_sep = true;
@@ -2614,7 +2458,7 @@ fn detail_pulse_card(
             link_spans = link_spans.child(
                 text(format!("{} unchecked", pulse.unchecked))
                     .font(TY_MONO_SM)
-                    .color(with_alpha(p.muted, 0.78)),
+                    .color(rgba(p.muted)),
             );
         }
     }
@@ -2635,7 +2479,7 @@ fn detail_pulse_card(
             .py(6.0)
             .gap(3.0)
             .radius(6.0)
-            .hover_fill(rgba(p.sunk))
+            .hover_fill(rgba(p.sea_soft))
             .on_press(move |s: &mut State| {
                 s.set_page_section_in_pane(pane, target);
             })
@@ -2647,9 +2491,9 @@ fn detail_pulse_card(
                     .child(
                         text(eyebrow)
                             .font(TY_EYEBROW)
-                            .color(with_alpha(p.muted, 0.82)),
+                            .color(rgba(p.muted)),
                     )
-                    .child(text("->").font(TY_MONO_SM).color(rgba(p.sea))),
+                    .child(icon_arrow_right(11.0, rgba(p.sea))),
             )
             .child(body)
     };
@@ -2658,7 +2502,7 @@ fn detail_pulse_card(
         .w_full()
         .padding(14.0)
         .gap(6.0)
-        .child(calm_heading("Content, Schema & Links Pulse", p))
+        .child(calm_heading("Content, Schema & Links", p))
         .child(pulse_row(
             "pulse-jump-content",
             "CONTENT",
@@ -2670,7 +2514,7 @@ fn detail_pulse_card(
                 .w_full()
                 .truncate(),
         ))
-        .child(el().w_full().h(1.0).fill(divider))
+        .child(list_rule(p))
         .child(pulse_row(
             "pulse-jump-schema",
             "SCHEMA & RICH",
@@ -2682,7 +2526,7 @@ fn detail_pulse_card(
                 .w_full()
                 .truncate(),
         ))
-        .child(el().w_full().h(1.0).fill(divider))
+        .child(list_rule(p))
         .child(pulse_row(
             "pulse-jump-links",
             "LINK HEALTH",
@@ -2703,6 +2547,8 @@ fn detail_telemetry_card(
     pane: PaneSlot,
     p: InkwakePalette,
 ) -> El {
+    // Counted from the same list as the Outgoing Links tab, so both figures agree.
+    let out_internal = detail.outlinks.iter().filter(|l| l.is_internal).count();
     let row_d = &detail.row;
     let p50 = s.sounding.latency_histogram.p50_ms.max(1);
     let med_w = s.sounding.word_breakdown.median_words.max(1);
@@ -2759,7 +2605,7 @@ fn detail_telemetry_card(
                     .child(
                         text(label)
                             .font(TY_EYEBROW)
-                            .color(with_alpha(p.muted, 0.80)),
+                            .color(rgba(p.muted)),
                     )
                     .child(
                         row()
@@ -2769,7 +2615,7 @@ fn detail_telemetry_card(
                             .child(
                                 text(sub_txt)
                                     .font(TY_MONO_SM)
-                                    .color(with_alpha(p.muted, 0.78)),
+                                    .color(rgba(p.muted)),
                             ),
                     ),
             )
@@ -2791,12 +2637,11 @@ fn detail_telemetry_card(
         .count();
     let imgs_total = detail.images_count;
     let imgs_with_alt = imgs_total.saturating_sub(detail.images_missing_alt);
-    let divider = with_alpha(p.line_soft, 0.38);
 
     let depth_txt = if is_orphan {
         "SHELF (Unlinked)".to_owned()
     } else {
-        format!("D{} ({} hops)", row_d.depth, row_d.depth)
+        format!("D{} ({} hop{})", row_d.depth, row_d.depth, if row_d.depth == 1 { "" } else { "s" })
     };
     let depth_c = if is_orphan || row_d.depth >= 4 {
         rgba(p.warn)
@@ -2817,7 +2662,7 @@ fn detail_telemetry_card(
     let img_c = if detail.images_missing_alt > 0 {
         rgba(p.warn)
     } else {
-        with_alpha(p.muted, 0.78)
+        rgba(p.muted)
     };
 
     card_col("detail-benchmark-card", s.dark, p)
@@ -2841,7 +2686,7 @@ fn detail_telemetry_card(
             word_val_c,
             word_bar_c,
         ))
-        .child(el().w_full().h(1.0).fill(divider))
+        .child(list_rule(p))
         .child(
             col()
                 .w_full()
@@ -2854,7 +2699,7 @@ fn detail_telemetry_card(
                         .child(
                             text("DEPTH")
                                 .font(TY_EYEBROW)
-                                .color(with_alpha(p.muted, 0.80)),
+                                .color(rgba(p.muted)),
                         )
                         .child(text(depth_txt).font(TY_MONO_SM).color(depth_c)),
                 )
@@ -2866,7 +2711,7 @@ fn detail_telemetry_card(
                         .child(
                             text("IMAGES")
                                 .font(TY_EYEBROW)
-                                .color(with_alpha(p.muted, 0.80)),
+                                .color(rgba(p.muted)),
                         )
                         .child(text(img_txt).font(TY_MONO_SM).color(img_c)),
                 )
@@ -2880,7 +2725,7 @@ fn detail_telemetry_card(
                         .w_full()
                         .py(2.0)
                         .radius(4.0)
-                        .hover_fill(rgba(p.sunk))
+                        .hover_fill(rgba(p.sea_soft))
                         .justify_between()
                         .center_y()
                         .on_press(move |s: &mut State| {
@@ -2889,16 +2734,21 @@ fn detail_telemetry_card(
                         .child(
                             text("INCOMING")
                                 .font(TY_EYEBROW)
-                                .color(with_alpha(p.muted, 0.80)),
+                                .color(rgba(p.muted)),
                         )
                         .child(
-                            text(format!(
-                                "{} in ({} editorial) ->",
-                                detail.inlinks.len(),
-                                editorial_in
-                            ))
-                            .font(TY_MONO_SM)
-                            .color(rgba(p.sea)),
+                            row()
+                                .gap(6.0)
+                                .center_y()
+                                .child(
+                                    text(format!(
+                                        "{} ({editorial_in} editorial)",
+                                        detail.inlinks.len()
+                                    ))
+                                    .font(TY_MONO_SM)
+                                    .color(rgba(p.ink2)),
+                                )
+                                .child(icon_arrow_right(11.0, rgba(p.sea))),
                         ),
                 )
                 .child(
@@ -2911,7 +2761,7 @@ fn detail_telemetry_card(
                         .w_full()
                         .py(2.0)
                         .radius(4.0)
-                        .hover_fill(rgba(p.sunk))
+                        .hover_fill(rgba(p.sea_soft))
                         .justify_between()
                         .center_y()
                         .on_press(move |s: &mut State| {
@@ -2920,17 +2770,23 @@ fn detail_telemetry_card(
                         .child(
                             text("OUTGOING")
                                 .font(TY_EYEBROW)
-                                .color(with_alpha(p.muted, 0.80)),
+                                .color(rgba(p.muted)),
                         )
                         .child(
-                            text(format!(
-                                "{} out ({} int · {} ext) ->",
-                                detail.outlinks.len(),
-                                row_d.internal_links_count,
-                                row_d.external_links_count
-                            ))
-                            .font(TY_MONO_SM)
-                            .color(rgba(p.sea)),
+                            row()
+                                .gap(6.0)
+                                .center_y()
+                                .child(
+                                    text(format!(
+                                        "{} ({} int · {} ext)",
+                                        detail.outlinks.len(),
+                                        out_internal,
+                                        detail.outlinks.len() - out_internal
+                                    ))
+                                    .font(TY_MONO_SM)
+                                    .color(rgba(p.ink2)),
+                                )
+                                .child(icon_arrow_right(11.0, rgba(p.sea))),
                         ),
                 ),
         )
@@ -3066,14 +2922,12 @@ fn history_sparkline_card(
     let last_id = run_ids.last().copied().unwrap_or(first_id);
     col()
         .key(key)
+        .w(0.0)
         .grow(1.0)
-        .shrink()
         .min_w(0.0)
-        .padding(11.0)
-        .gap(5.0)
-        .radius(10.0)
-        .fill(rgba(p.sunk))
-        .border(1.0, with_alpha(p.line, if dark { 0.24 } else { 0.16 }))
+        .px(10.0)
+        .py(6.0)
+        .gap(4.0)
         .child(
             row()
                 .w_full()
@@ -3121,54 +2975,44 @@ fn history_sparkline_card(
         )
 }
 
-fn change_item_chip(item: &PageChangeItem, p: InkwakePalette) -> El {
-    let (bg, border_c, fg) = match item.direction {
-        ChangeDirection::Improved => (rgba(p.good_soft), with_alpha(p.good, 0.55), rgba(p.good)),
-        ChangeDirection::Regressed => (rgba(p.coral_soft), with_alpha(p.coral, 0.65), rgba(p.coral)),
-        ChangeDirection::Neutral => (rgba(p.sunk), with_alpha(p.line_soft, 0.45), with_alpha(p.muted, 0.85)),
+fn change_item_chip(key: String, item: &PageChangeItem, p: InkwakePalette) -> El {
+    let tone = match item.direction {
+        ChangeDirection::Improved => p.good,
+        ChangeDirection::Regressed => p.coral,
+        ChangeDirection::Neutral => p.muted,
     };
-    let dot_c = match item.direction {
-        ChangeDirection::Improved => rgba(p.good),
-        ChangeDirection::Regressed => rgba(p.coral),
-        ChangeDirection::Neutral => with_alpha(p.muted, 0.65),
-    };
+    diff_chip(key, tone, item.field.to_string(), arrow_text(&item.summary), p)
+}
+
+/// One recorded change: a dot in the tone of the change, what changed, then the change itself.
+fn diff_chip(key: String, tone: Rgba8, lead: String, detail: String, p: InkwakePalette) -> El {
     row()
+        .key(key)
+        .min_h(22.0)
+        .min_w(0.0)
         .px(7.5)
-        .py(3.0)
-        .gap(5.0)
+        .gap(6.0)
         .center_y()
-        .radius(5.0)
-        .fill(bg)
-        .border(1.0, border_c)
-        .child(el().size(5.5, 5.5).radius(3.0).fill(dot_c))
+        .radius(6.0)
+        .fill(rgba(p.panel))
+        .border(1.0, with_alpha(p.line_soft, 0.35))
+        .child(el().size(6.0, 6.0).radius(3.0).fill(rgba(tone)))
+        .child(text(lead).font(TY_MONO_SM).color(rgba(p.ink2)))
         .child(
-            text(format!("{}: {}", item.field, item.summary))
+            text(detail)
                 .font(TY_MONO_SM)
-                .color(fg)
+                .color(rgba(tone))
+                .grow(1.0)
+                .shrink()
                 .truncate(),
         )
 }
 
 fn section_diff_chip(key: String, diff: &SectionDiff, p: InkwakePalette) -> El {
-    let (bg, border_c, fg, prefix) = match diff.kind {
-        SectionDiffKind::Added => (
-            rgba(p.good_soft),
-            with_alpha(p.good, 0.55),
-            rgba(p.good),
-            "+ Added",
-        ),
-        SectionDiffKind::Removed => (
-            rgba(p.coral_soft),
-            with_alpha(p.coral, 0.65),
-            rgba(p.coral),
-            "- Removed",
-        ),
-        SectionDiffKind::Edited => (
-            rgba(p.sea_soft),
-            with_alpha(p.sea, 0.55),
-            rgba(p.sea),
-            "~ Edited",
-        ),
+    let (tone, verb) = match diff.kind {
+        SectionDiffKind::Added => (p.good, "Added"),
+        SectionDiffKind::Removed => (p.warn, "Removed"),
+        SectionDiffKind::Edited => (p.sea, "Edited"),
     };
     let lvl = if diff.level == 0 {
         "Lead".to_owned()
@@ -3180,98 +3024,30 @@ fn section_diff_chip(key: String, diff: &SectionDiff, p: InkwakePalette) -> El {
     } else {
         String::new()
     };
-    let label = format!("{prefix} {lvl} \"{}\"{word_note}", diff.heading_text);
-
-    row()
-        .key(key)
-        .px(7.5)
-        .py(3.0)
-        .gap(5.0)
-        .center_y()
-        .radius(5.0)
-        .fill(bg)
-        .border(1.0, border_c)
-        .child(el().size(5.5, 5.5).radius(3.0).fill(fg))
-        .child(
-            text(label)
-                .font(TY_MONO_SM)
-                .color(fg)
-                .grow(1.0)
-                .shrink()
-                .truncate(),
-        )
+    diff_chip(
+        key,
+        tone,
+        format!("{verb} {lvl}"),
+        format!("\"{}\"{word_note}", diff.heading_text),
+        p,
+    )
 }
 
 fn schema_diff_chip(key: String, diff: &SchemaDiff, p: InkwakePalette) -> El {
-    let (badge, bg, border_c, fg) = match diff.kind {
-        SchemaDiffKind::Added => (
-            "ADDED",
-            rgba(p.good_soft),
-            with_alpha(p.good, 0.55),
-            rgba(p.good),
-        ),
-        SchemaDiffKind::Fixed => (
-            "FIXED",
-            rgba(p.good_soft),
-            with_alpha(p.good, 0.55),
-            rgba(p.good),
-        ),
-        SchemaDiffKind::Regressed => (
-            "REGRESSED",
-            rgba(p.coral_soft),
-            with_alpha(p.coral, 0.65),
-            rgba(p.coral),
-        ),
-        SchemaDiffKind::Removed => (
-            "REMOVED",
-            rgba(p.warn_soft),
-            with_alpha(p.warn, 0.60),
-            rgba(p.warn),
-        ),
-        SchemaDiffKind::Changed => (
-            "CHANGED",
-            rgba(p.sea_soft),
-            with_alpha(p.sea, 0.55),
-            rgba(p.sea),
-        ),
+    let (tone, verb) = match diff.kind {
+        SchemaDiffKind::Added => (p.good, "Added"),
+        SchemaDiffKind::Fixed => (p.good, "Fixed"),
+        SchemaDiffKind::Regressed => (p.coral, "Regressed"),
+        SchemaDiffKind::Removed => (p.warn, "Removed"),
+        SchemaDiffKind::Changed => (p.sea, "Changed"),
     };
-
-    row()
-        .key(key)
-        .px(7.5)
-        .py(3.5)
-        .gap(6.0)
-        .center_y()
-        .radius(5.0)
-        .fill(bg)
-        .border(1.0, border_c)
-        .child(
-            el().px(5.0)
-                .py(1.0)
-                .radius(3.5)
-                .fill(rgba(p.panel))
-                .border(1.0, border_c)
-                .child(text(badge).font(TY_EYEBROW).color(fg)),
-        )
-        .child(
-            text(diff.target.clone())
-                .font(TY_MONO_SM)
-                .color(rgba(p.ink))
-                .truncate(),
-        )
-        .child(
-            text("·")
-                .font(TY_MONO_SM)
-                .color(with_alpha(p.muted, 0.72)),
-        )
-        .child(
-            text(diff.summary.clone())
-                .font(TY_MONO_SM)
-                .color(fg)
-                .grow(1.0)
-                .shrink()
-                .truncate(),
-        )
+    // The core text often repeats the verb and the type. The chip says them once.
+    let lead = format!("{verb} {}", diff.target);
+    let summary = diff
+        .summary
+        .strip_prefix(lead.as_str())
+        .map_or(diff.summary.as_str(), str::trim_start);
+    diff_chip(key, tone, lead, arrow_text(summary), p)
 }
 
 /// Compact multi-crawl evolution preview in the Right Rail (shown only when >= 2 crawls exist).
@@ -3321,17 +3097,17 @@ fn detail_evolution_preview_card(
                     tr.from_run_id, tr.to_run_id
                 ))
                 .font(TY_MONO_SM)
-                .color(with_alpha(p.muted, 0.78)),
+                .color(rgba(p.muted)),
             );
         } else {
             changes_col = changes_col.child(
-                text(format!("RUN #{} -> RUN #{}", tr.from_run_id, tr.to_run_id))
+                text(format!("RUN #{} TO RUN #{}", tr.from_run_id, tr.to_run_id))
                     .font(TY_EYEBROW)
-                    .color(with_alpha(p.muted, 0.80)),
+                    .color(rgba(p.muted)),
             );
             for (idx, item) in tr.changes.iter().take(3).enumerate() {
                 changes_col = changes_col
-                    .child(change_item_chip(item, p).key(format!("evo-change-{idx}")).w_full());
+                    .child(change_item_chip(format!("evo-change-{idx}"), item, p).w_full());
             }
             for (idx, sd) in tr.section_diffs.iter().take(2).enumerate() {
                 changes_col = changes_col
@@ -3347,7 +3123,7 @@ fn detail_evolution_preview_card(
     let mut actions = row().w_full().gap(6.0).child(
         action_button(
             "detail-evolution-open-history",
-            &format!("Timeline ({}) ->", history.snapshots.len()),
+            &format!("Timeline ({})", history.snapshots.len()),
             false,
             p,
         )
@@ -3361,9 +3137,10 @@ fn detail_evolution_preview_card(
     if let Some(target) = comparison_target_snapshot(history, detail.row.id) {
         let target_pid = target.page_id;
         actions = actions.child(
-            action_button(
+            icon_action_button(
                 "detail-evolution-compare-btn",
-                &format!("|| vs #{}", target.run_id),
+                |c| icon_split(12.0, c),
+                &format!("vs #{}", target.run_id),
                 false,
                 p,
             )
@@ -3401,17 +3178,14 @@ fn detail_evolution_preview_card(
         .child(
             col()
                 .w_full()
-                .padding(8.0)
                 .gap(4.0)
-                .radius(8.0)
-                .fill(rgba(p.sunk))
                 .child(
                     row()
                         .w_full()
                         .justify_between()
                         .child(text("TTFB TREND").font(TY_EYEBROW).color(rgba(p.muted)))
                         .child(
-                            text(format!("{first_ttfb}ms -> {last_ttfb}ms ({ttfb_net:+}ms)"))
+                            text(format!("{first_ttfb}ms \u{2192} {last_ttfb}ms ({ttfb_net:+}ms)"))
                                 .font(TY_MONO_SM)
                                 .color(if ttfb_net <= -30 {
                                     rgba(p.good)
@@ -3470,14 +3244,15 @@ fn detail_full_history_view(
         .filter(|x| x.page_id != detail.row.id)
         .map(|earliest| {
             let baseline_pid = earliest.page_id;
-            action_button(
+            icon_action_button(
                 "history-compare-baseline",
-                &format!("|| Compare vs Run #{}", earliest.run_id),
+                |c| icon_split(12.0, c),
+                &format!("Compare vs Run #{}", earliest.run_id),
                 false,
                 p,
             )
-            .h(26.0)
-            .px(9.0)
+            .h(22.0)
+            .px(8.0)
             .on_press(move |s: &mut State| {
                 s.open_page_in_pane(pane, baseline_pid, OpenHint::InSplit);
             })
@@ -3588,7 +3363,7 @@ fn detail_full_history_view(
         let inlink_vals: Vec<f32> = snaps.iter().map(|x| x.inlinks_count as f32).collect();
         let inlink_net = last.inlinks_count as isize - first.inlinks_count as isize;
         let depth_note = if last.depth != first.depth {
-            format!(" · D{}->D{}", first.depth, last.depth)
+            format!(" · D{}\u{2192}D{}", first.depth, last.depth)
         } else {
             String::new()
         };
@@ -3626,7 +3401,7 @@ fn detail_full_history_view(
             run_ids.clone(),
             detail.run_id,
             ttfb_line,
-            format!("{ttfb_min}..{ttfb_max}ms"),
+            format!("{ttfb_min} to {ttfb_max}ms"),
             s.dark,
             p,
         );
@@ -3640,7 +3415,7 @@ fn detail_full_history_view(
             run_ids.clone(),
             detail.run_id,
             word_line,
-            format!("{word_min}..{word_max}w"),
+            format!("{word_min} to {word_max}w"),
             s.dark,
             p,
         );
@@ -3673,14 +3448,18 @@ fn detail_full_history_view(
             p,
         );
 
+        let spark_rule = || el().w(1.0).h(84.0).fill(with_alpha(p.line_soft, 0.35));
         let spark_grid = if vp.width >= 1020.0 {
             row()
                 .key("history-sparkline-grid")
                 .w_full()
-                .gap(10.0)
+                .center_y()
                 .child(c_ttfb)
+                .child(spark_rule())
                 .child(c_words)
+                .child(spark_rule())
                 .child(c_inlinks)
+                .child(spark_rule())
                 .child(c_issues)
         } else if vp.width >= 640.0 {
             col()
@@ -3694,10 +3473,13 @@ fn detail_full_history_view(
                 .key("history-sparkline-grid")
                 .w_full()
                 .gap(8.0)
-                .child(c_ttfb)
-                .child(c_words)
-                .child(c_inlinks)
-                .child(c_issues)
+                .child(row().w_full().child(c_ttfb))
+                .child(list_rule(p))
+                .child(row().w_full().child(c_words))
+                .child(list_rule(p))
+                .child(row().w_full().child(c_inlinks))
+                .child(list_rule(p))
+                .child(row().w_full().child(c_issues))
         };
         content = content.child(spark_grid);
 
@@ -3711,21 +3493,14 @@ fn detail_full_history_view(
                     .child(
                         text("Baseline crawl recorded for this URL. Re-crawl the site later to track speed, content, click depth, and HTML diffs across runs.")
                             .font(TY_MONO_SM)
-                            .color(with_alpha(p.muted, 0.85))
+                            .color(rgba(p.muted))
                             .w_full()
                             .wrap(),
                     ),
             );
         }
 
-        let mut timeline = col().key("history-timeline-list").w_full().gap(8.0);
-        let chips_per_row = if vp.width >= 1020.0 {
-            3
-        } else if vp.width >= 680.0 {
-            2
-        } else {
-            1
-        };
+        let mut timeline = col().key("history-timeline-list").w_full().gap(4.0);
 
         let mut display_indices = filtered.matching_row_indices.clone();
         if spec.sort.is_none() {
@@ -3746,10 +3521,13 @@ fn detail_full_history_view(
             );
         }
 
-        for orig_idx in display_indices {
+        for (display_idx, orig_idx) in display_indices.into_iter().enumerate() {
             let Some(snap) = snaps.get(orig_idx) else {
                 continue;
             };
+            if display_idx > 0 {
+                timeline = timeline.child(list_rule(p));
+            }
             let is_viewing = snap.page_id == detail.row.id;
             let is_earliest = orig_idx == 0;
             let stamp_ts = if snap.fetched_at_unix_ms > 0 {
@@ -3792,12 +3570,7 @@ fn detail_full_history_view(
 
             if is_viewing {
                 left_meta = left_meta.child(
-                    el().px(6.5)
-                        .py(2.0)
-                        .radius(4.0)
-                        .fill(rgba(p.sea_soft))
-                        .border(1.0, rgba(p.sea))
-                        .child(text("Viewing").font(TY_EYEBROW).color(rgba(p.sea))),
+                    small_tag("Viewing".to_owned(), p.sea, p.panel),
                 );
             }
 
@@ -3843,7 +3616,7 @@ fn detail_full_history_view(
                     text(format!("{} iss", snap.issues_count))
                         .font(TY_MONO_SM)
                         .color(if snap.issues_count == 0 {
-                            with_alpha(p.muted, 0.75)
+                            rgba(p.muted)
                         } else if snap.critical_count > 0 {
                             rgba(p.coral)
                         } else {
@@ -3856,17 +3629,22 @@ fn detail_full_history_view(
                 metrics = metrics.child(
                     text(sha)
                         .font(TY_MONO_SM)
-                        .color(with_alpha(p.muted, 0.68)),
+                        .color(rgba(p.muted)),
                 );
             }
 
-            let mut top_row = row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .gap(10.0)
-                .child(left_meta)
-                .child(metrics);
+            let roomy = vp.width >= 640.0;
+            let mut top_row = row().w_full().center_y().gap(10.0);
+            let own_line = if roomy {
+                top_row = top_row.child(left_meta.child(spacer()).grow(1.0));
+                None
+            } else {
+                Some(left_meta.w_full())
+            };
+            top_row = top_row.child(metrics);
+            if !roomy {
+                top_row = top_row.child(spacer());
+            }
 
             if !is_viewing {
                 let open_pid = snap.page_id;
@@ -3896,7 +3674,7 @@ fn detail_full_history_view(
                                 .on_press(move |s: &mut State| {
                                     s.open_page_in_pane(pane, open_pid, OpenHint::ReplacePane);
                                 })
-                                .child(text("Open").font(TY_MONO_SM).color(rgba(p.ink2))),
+                                .child(text("Open").font(TY_LABEL).color(rgba(p.ink2))),
                         )
                         .child(
                             el().key(cmp_key)
@@ -3909,12 +3687,18 @@ fn detail_full_history_view(
                                 .center()
                                 .radius(6.0)
                                 .fill(rgba(p.sea_soft))
-                                .border(1.0, with_alpha(p.sea, 0.55))
-                                .hover_fill(rgba(p.sea))
+                                .border(1.0, with_alpha(p.sea, 0.35))
+                                .hover_fill(with_alpha(p.sea, 0.22))
                                 .on_press(move |s: &mut State| {
                                     s.open_page_in_pane(pane, cmp_pid, OpenHint::InSplit);
                                 })
-                                .child(text("|| Compare").font(TY_MONO_SM).color(rgba(p.sea))),
+                                .child(
+                                    row()
+                                        .gap(5.0)
+                                        .center_y()
+                                        .child(icon_split(11.0, rgba(p.sea)))
+                                        .child(text("Compare").font(TY_LABEL).color(rgba(p.sea))),
+                                ),
                         ),
                 );
             }
@@ -3924,142 +3708,90 @@ fn detail_full_history_view(
                 diff_area = diff_area.child(
                     text("Baseline crawl (first time this URL was captured in local storage).")
                         .font(TY_MONO_SM)
-                        .color(with_alpha(p.muted, 0.72)),
+                        .color(rgba(p.muted)),
                 );
             } else if let Some(tr) = history.transition_for_run(snap.run_id) {
                 if tr.changes.is_empty() && tr.section_diffs.is_empty() && tr.schema_diffs.is_empty() {
                     diff_area = diff_area.child(
                         text(format!("No measurable changes vs Run #{}.", tr.from_run_id))
                             .font(TY_MONO_SM)
-                            .color(with_alpha(p.muted, 0.72)),
+                            .color(rgba(p.muted)),
                     );
                 } else {
-                    for (cidx, chunk) in tr.changes.chunks(chips_per_row).enumerate() {
-                        let mut r = row()
-                            .key(format!("hist-chg-row-{}-{cidx}", snap.run_id))
-                            .w_full()
-                            .gap(6.0);
-                        for (iidx, ch) in chunk.iter().enumerate() {
-                            r = r.child(
-                                change_item_chip(ch, p)
-                                    .key(format!("hist-chg-{}-{cidx}-{iidx}", snap.run_id)),
-                            );
-                        }
-                        r = r.child(spacer());
-                        diff_area = diff_area.child(r);
+                    // One wrapping flow: every chip keeps its own width and its stable key.
+                    let per_row = if vp.width >= 1020.0 { 2 } else { 1 };
+                    let flow = if roomy { row().flex_wrap() } else { col() };
+                    let mut flow = flow
+                        .key(format!("hist-diff-flow-{}", snap.run_id))
+                        .w_full()
+                        .gap(6.0);
+                    for (idx, ch) in tr.changes.iter().enumerate() {
+                        flow = flow.child(change_item_chip(
+                            format!("hist-chg-{}-{idx}", snap.run_id),
+                            ch,
+                            p,
+                        ));
                     }
-                    if !tr.section_diffs.is_empty() {
-                        let sec_per_row = if vp.width >= 1020.0 { 2 } else { 1 };
-                        for (sidx, chunk) in tr.section_diffs.chunks(sec_per_row).enumerate() {
-                            let mut r = row()
-                                .key(format!("hist-secdiff-row-{}-{sidx}", snap.run_id))
-                                .w_full()
-                                .gap(6.0);
-                            for (didx, sd) in chunk.iter().enumerate() {
-                                r = r.child(
-                                    section_diff_chip(
-                                        format!("hist-secdiff-{}-{sidx}-{didx}", snap.run_id),
-                                        sd,
-                                        p,
-                                    )
-                                    .grow(1.0)
-                                    .shrink()
-                                    .min_w(0.0),
-                                );
-                            }
-                            for pad in chunk.len()..sec_per_row {
-                                r = r.child(
-                                    el().key(format!(
-                                        "hist-secdiff-pad-{}-{sidx}-{pad}",
-                                        snap.run_id
-                                    ))
-                                    .grow(1.0)
-                                    .shrink()
-                                    .min_w(0.0),
-                                );
-                            }
-                            diff_area = diff_area.child(r);
-                        }
+                    for (idx, sd) in tr.section_diffs.iter().enumerate() {
+                        flow = flow.child(section_diff_chip(
+                            format!(
+                                "hist-secdiff-{}-{}-{}",
+                                snap.run_id,
+                                idx / per_row,
+                                idx % per_row
+                            ),
+                            sd,
+                            p,
+                        ));
                     }
-                    if !tr.schema_diffs.is_empty() {
-                        let sd_per_row = if vp.width >= 1020.0 { 2 } else { 1 };
-                        for (sidx, chunk) in tr.schema_diffs.chunks(sd_per_row).enumerate() {
-                            let mut r = row()
-                                .key(format!("hist-schemadiff-row-{}-{sidx}", snap.run_id))
-                                .w_full()
-                                .gap(6.0);
-                            for (didx, scd) in chunk.iter().enumerate() {
-                                r = r.child(
-                                    schema_diff_chip(
-                                        format!("hist-schemadiff-{}-{sidx}-{didx}", snap.run_id),
-                                        scd,
-                                        p,
-                                    )
-                                    .grow(1.0)
-                                    .shrink()
-                                    .min_w(0.0),
-                                );
-                            }
-                            for pad in chunk.len()..sd_per_row {
-                                r = r.child(
-                                    el().key(format!(
-                                        "hist-schemadiff-pad-{}-{sidx}-{pad}",
-                                        snap.run_id
-                                    ))
-                                    .grow(1.0)
-                                    .shrink()
-                                    .min_w(0.0),
-                                );
-                            }
-                            diff_area = diff_area.child(r);
-                        }
+                    for (idx, scd) in tr.schema_diffs.iter().enumerate() {
+                        flow = flow.child(schema_diff_chip(
+                            format!(
+                                "hist-schemadiff-{}-{}-{}",
+                                snap.run_id,
+                                idx / per_row,
+                                idx % per_row
+                            ),
+                            scd,
+                            p,
+                        ));
                     }
+                    diff_area = diff_area.child(flow);
                 }
             }
 
-            let run_card = col()
+            let mut run_card = col()
                 .key(format!("hist-run-{}", snap.run_id))
                 .w_full()
-                .padding(11.0)
-                .gap(7.0)
-                .radius(9.0)
+                .padding(10.0)
+                .gap(8.0)
+                .radius(8.0)
                 .fill(if is_viewing {
                     rgba(p.sea_soft)
                 } else {
-                    rgba(p.panel)
-                })
-                .border(
-                    if is_viewing { 1.5 } else { 1.0 },
-                    if is_viewing {
-                        rgba(p.sea)
-                    } else {
-                        with_alpha(p.line, if s.dark { 0.28 } else { 0.16 })
-                    },
-                )
-                .child(top_row)
-                .child(diff_area);
+                    Color::TRANSPARENT
+                });
+            if let Some(meta) = own_line {
+                run_card = run_card.child(meta);
+            }
+            run_card = run_card.child(top_row).child(diff_area);
 
             timeline = timeline.child(run_card);
         }
 
-        content = content
-            .child(
-                row()
-                    .w_full()
-                    .justify_between()
-                    .center_y()
-                    .child(
-                        text("CHRONOLOGICAL RUN-BY-RUN DIFF TIMELINE")
-                            .font(TY_EYEBROW)
-                            .color(with_alpha(p.muted, 0.80)),
-                    )
-                    .child(
-                        text("Open a snapshot or || Compare side-by-side")
-                            .font(TY_MONO_SM)
-                            .color(with_alpha(p.muted, 0.72)),
-                    ),
-            )
-            .child(timeline);
+        let mut timeline_head = row().w_full().justify_between().center_y().child(
+            text("CHANGES RUN BY RUN")
+                .font(TY_EYEBROW)
+                .color(rgba(p.muted)),
+        );
+        if vp.width >= 640.0 {
+            timeline_head = timeline_head.child(
+                text("Open a snapshot, or compare it side by side")
+                    .font(TY_MONO_SM)
+                    .color(rgba(p.muted)),
+            );
+        }
+        content = content.child(timeline_head).child(timeline);
     }
 
     let mut card = card_col("detail-full-history-card", s.dark, p)
@@ -4098,7 +3830,9 @@ fn detail_full_inlinks_view(
     p: InkwakePalette,
     vp: ViewportLayout,
 ) -> El {
-    let divider = with_alpha(p.line_soft, 0.42);
+    // Narrow panes keep source, status and anchor; the placement column needs more room.
+    let show_placement = vp.width >= 640.0;
+    let own_host = short_host_label(&detail.row.url);
     let content_count = detail
         .inlinks
         .iter()
@@ -4117,7 +3851,7 @@ fn detail_full_inlinks_view(
             el().w_full()
                 .padding(18.0)
                 .radius(8.0)
-                .fill(rgba(p.warn_soft))
+                .fill(rgba(p.sunk))
                 .child(
                     text("Zero crawled internal pages link to this URL (orphan or sitemap-only).")
                         .font(TY_LABEL)
@@ -4142,7 +3876,7 @@ fn detail_full_inlinks_view(
                 continue;
             };
             if display_idx > 0 {
-                list = list.child(el().w_full().h(1.0).fill(divider));
+                list = list.child(list_rule(p));
             }
             let src_url = inl.source_url.clone();
             let anchor = if inl.anchor_text.trim().is_empty() {
@@ -4150,71 +3884,65 @@ fn detail_full_inlinks_view(
             } else {
                 inl.anchor_text.trim().to_owned()
             };
-            list = list.child(
-                row()
-                    .key(format!("full-inlink-{orig_idx}"))
-                    .role("button")
-                    .label(format!("Navigate to {}", inl.source_url))
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .w_full()
-                    .px(10.0)
-                    .py(7.0)
-                    .gap(12.0)
-                    .center_y()
-                    .radius(6.0)
-                    .hover_fill(rgba(p.sunk))
-                    .on_press(move |s: &mut State| {
-                        s.open_page_by_url_in_pane(pane, &src_url, OpenHint::Auto);
+            let mut row_el = row()
+                .key(format!("full-inlink-{orig_idx}"))
+                .role("button")
+                .label(format!("Navigate to {}", inl.source_url))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .min_h(34.0)
+                .pl(10.0)
+                .pr(10.0)
+                .py(5.0)
+                .gap(12.0)
+                .center_y()
+                .radius(6.0)
+                .hover_fill(rgba(p.sea_soft))
+                .on_press(move |s: &mut State| {
+                    s.open_page_by_url_in_pane(pane, &src_url, OpenHint::Auto);
+                })
+                .child(
+                    text(link_url_label(&inl.source_url, &own_host))
+                        .font(TY_MONO)
+                        .color(rgba(p.ink))
+                        .w(0.0)
+                        .grow(1.4)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    row()
+                        .w(98.0)
+                        .center_y()
+                        .child(link_status_badge(Some(&inl.status), p)),
+                )
+                .child(
+                    text(anchor)
+                        .font(TY_BODY)
+                        .color(rgba(p.ink2))
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                );
+            if show_placement {
+                row_el = row_el.child(
+                    text(if inl.in_boilerplate_landmark {
+                        "Nav or footer"
+                    } else {
+                        "Editorial"
                     })
-                    .child(
-                        text(inl.source_url.clone())
-                            .font(TY_MONO_SM)
-                            .color(rgba(p.ink))
-                            .grow(1.4)
-                            .shrink()
-                            .truncate(),
-                    )
-                    .child(
-                        row()
-                            .w(98.0)
-                            .center_y()
-                            .child(link_status_badge(Some(&inl.status), p)),
-                    )
-                    .child(
-                        text(format!("\"{anchor}\""))
-                            .font(TY_BODY)
-                            .color(rgba(p.ink2))
-                            .grow(1.0)
-                            .shrink()
-                            .truncate(),
-                    )
-                    .child(
-                        row().w(125.0).child(
-                            el().px(8.0)
-                                .py(2.5)
-                                .radius(4.0)
-                                .fill(if inl.in_boilerplate_landmark {
-                                    rgba(p.sunk)
-                                } else {
-                                    rgba(p.sea_soft)
-                                })
-                                .child(
-                                    text(if inl.in_boilerplate_landmark {
-                                        "Nav / Chrome"
-                                    } else {
-                                        "Editorial Content"
-                                    })
-                                    .font(TY_MONO_SM)
-                                    .color(if inl.in_boilerplate_landmark {
-                                        rgba(p.muted)
-                                    } else {
-                                        rgba(p.sea)
-                                    }),
-                                ),
-                        ),
-                    ),
-            );
+                    .font(TY_MONO_SM)
+                    .color(if inl.in_boilerplate_landmark {
+                        rgba(p.muted)
+                    } else {
+                        rgba(p.sea)
+                    })
+                    .w(125.0),
+                );
+            }
+            list = list.child(row_el);
         }
     }
 
@@ -4231,10 +3959,10 @@ fn detail_full_inlinks_view(
         p,
     );
     let inlinks_counts = text(format!(
-        "{content_count} editorial content · {nav_count} nav/chrome"
+        "{content_count} editorial · {nav_count} nav or footer"
     ))
     .font(TY_MONO_SM)
-    .color(rgba(p.sea));
+    .color(rgba(p.muted));
     let inlinks_heading = calm_heading(
         format!("Incoming Internal Links ({})", detail.inlinks.len()),
         p,
@@ -4290,83 +4018,78 @@ fn detail_full_inlinks_view(
         card = card.child(strip);
     }
 
-    card.child(
-        row()
-            .w_full()
-            .pl(10.0)
-            .pr(10.0 + SCROLLBAR_GUTTER)
-            .py(5.0)
-            .gap(12.0)
-            .center_y()
-            .radius(5.0)
-            .fill(rgba(p.sunk))
-            .child(
-                table_ui::col_header_cell(
-                    key_prefix,
-                    "page-inlinks",
-                    "Incoming Links",
-                    sheet.clone(),
-                    1,
-                    "SOURCE URL",
-                    false,
-                    s,
-                    p,
-                )
-                .grow(1.4)
-                .shrink()
-                .min_w(0.0),
+    let mut header = table_header_row("detail-inlinks-table-head", p)
+        .gap(12.0)
+        .child(
+            table_ui::col_header_cell(
+                key_prefix,
+                "page-inlinks",
+                "Incoming Links",
+                sheet.clone(),
+                1,
+                "SOURCE URL",
+                false,
+                s,
+                p,
             )
-            .child(
-                table_ui::col_header_cell(
-                    key_prefix,
-                    "page-inlinks",
-                    "Incoming Links",
-                    sheet.clone(),
-                    0,
-                    "STATUS",
-                    false,
-                    s,
-                    p,
-                )
-                .w(98.0),
+            .w(0.0)
+            .grow(1.4)
+            .min_w(0.0),
+        )
+        .child(
+            table_ui::col_header_cell(
+                key_prefix,
+                "page-inlinks",
+                "Incoming Links",
+                sheet.clone(),
+                0,
+                "STATUS",
+                false,
+                s,
+                p,
             )
-            .child(
-                table_ui::col_header_cell(
-                    key_prefix,
-                    "page-inlinks",
-                    "Incoming Links",
-                    sheet.clone(),
-                    2,
-                    "ANCHOR TEXT",
-                    false,
-                    s,
-                    p,
-                )
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
+            .w(98.0),
+        )
+        .child(
+            table_ui::col_header_cell(
+                key_prefix,
+                "page-inlinks",
+                "Incoming Links",
+                sheet.clone(),
+                2,
+                "ANCHOR TEXT",
+                false,
+                s,
+                p,
             )
-            .child(
-                table_ui::col_header_cell(
-                    key_prefix,
-                    "page-inlinks",
-                    "Incoming Links",
-                    sheet,
-                    3,
-                    "PLACEMENT",
-                    false,
-                    s,
-                    p,
-                )
-                .w(125.0),
-            ),
-    )
-    .child(vscroll_keyed(
+            .w(0.0)
+            .grow(1.0)
+            .min_w(0.0),
+        );
+    if show_placement {
+        header = header.child(
+            table_ui::col_header_cell(
+                key_prefix,
+                "page-inlinks",
+                "Incoming Links",
+                sheet.clone(),
+                3,
+                "PLACEMENT",
+                false,
+                s,
+                p,
+            )
+            .w(125.0),
+        );
+    }
+
+    card.child(header).child(vscroll_keyed(
         list.grow(1.0).shrink().min_h(0.0),
         pane_scroll_key("detail-inlinks-scroll", pane),
         p,
     ))
 }
+
 
 /// Full-width dedicated Outgoing Links tab table with HTTP status column, filters, and live HEAD probing.
 fn detail_full_outlinks_view(
@@ -4376,7 +4099,9 @@ fn detail_full_outlinks_view(
     p: InkwakePalette,
     vp: ViewportLayout,
 ) -> El {
-    let divider = with_alpha(p.line_soft, 0.42);
+    // Narrow panes keep target, status and anchor; REL and TYPE need more room.
+    let show_details = vp.width >= 760.0;
+    let own_host = short_host_label(&detail.row.url);
     let total_count = detail.outlinks.len();
     let internal_count = detail.outlinks.iter().filter(|l| l.is_internal).count();
     let external_count = total_count.saturating_sub(internal_count);
@@ -4563,7 +4288,7 @@ fn detail_full_outlinks_view(
                 continue;
             };
             if display_idx > 0 {
-                list = list.child(el().w_full().h(1.0).fill(divider));
+                list = list.child(list_rule(p));
             }
             let st = detail.status_for_url(&outl.target_url);
             let tgt_url = outl.target_url.clone();
@@ -4583,40 +4308,29 @@ fn detail_full_outlinks_view(
                 .and_then(|x| x.final_url.as_deref())
                 .filter(|fu| !fu.is_empty() && *fu != outl.target_url.as_str());
 
-            let target_cell = if let Some(fin) = redirect_final {
-                col()
-                    .grow(1.4)
-                    .shrink()
-                    .min_w(0.0)
-                    .gap(2.0)
-                    .child(
-                        text(outl.target_url.clone())
-                            .font(TY_MONO_SM)
-                            .color(if is_int { rgba(p.ink) } else { rgba(p.muted) })
-                            .w_full()
-                            .truncate(),
-                    )
-                    .child(
-                        text(format!("-> {fin}"))
-                            .font(TY_MONO_SM)
-                            .color(rgba(p.warn))
-                            .w_full()
-                            .truncate(),
-                    )
-            } else {
-                text(outl.target_url.clone())
-                    .font(TY_MONO_SM)
-                    .color(if is_int { rgba(p.ink) } else { rgba(p.muted) })
-                    .grow(1.4)
-                    .shrink()
-                    .truncate()
-            };
+            let mut target_cell = col().w(0.0).grow(1.4).min_w(0.0).gap(2.0).child(
+                text(link_url_label(&outl.target_url, &own_host))
+                    .font(TY_MONO)
+                    .color(if is_int { rgba(p.ink) } else { rgba(p.ink2) })
+                    .w_full()
+                    .truncate(),
+            );
+            if let Some(fin) = redirect_final {
+                target_cell = target_cell.child(
+                    text(format!("\u{2192} {}", link_url_label(fin, &own_host)))
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.warn))
+                        .w_full()
+                        .truncate(),
+                );
+            }
 
             let mut row_el = row()
                 .key(format!("full-outlink-{orig_idx}"))
                 .w_full()
+                .min_h(34.0)
                 .px(10.0)
-                .py(7.0)
+                .py(5.0)
                 .gap(12.0)
                 .center_y()
                 .radius(6.0);
@@ -4626,28 +4340,30 @@ fn detail_full_outlinks_view(
                     .label(format!("Navigate to {}", outl.target_url))
                     .focusable(true)
                     .cursor(Cursor::Pointer)
-                    .hover_fill(rgba(p.sunk))
+                    .hover_fill(rgba(p.sea_soft))
                     .on_press(move |s: &mut State| {
                         s.open_page_by_url_in_pane(pane, &tgt_url, OpenHint::Auto);
                     });
             }
-            list = list.child(
-                row_el
-                    .child(target_cell)
-                    .child(
-                        row()
-                            .w(104.0)
-                            .center_y()
-                            .child(link_status_badge(st, p)),
-                    )
-                    .child(
-                        text(format!("\"{anchor}\""))
-                            .font(TY_BODY)
-                            .color(rgba(p.ink2))
-                            .grow(1.0)
-                            .shrink()
-                            .truncate(),
-                    )
+            row_el = row_el
+                .child(target_cell)
+                .child(
+                    row()
+                        .w(104.0)
+                        .center_y()
+                        .child(link_status_badge(st, p)),
+                )
+                .child(
+                    text(anchor)
+                        .font(TY_BODY)
+                        .color(rgba(p.ink2))
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                );
+            if show_details {
+                row_el = row_el
                     .child(
                         text(rel_txt)
                             .font(TY_MONO_SM)
@@ -4656,29 +4372,19 @@ fn detail_full_outlinks_view(
                             .truncate(),
                     )
                     .child(
-                        row().w(125.0).child(
-                            el().px(8.0)
-                                .py(2.5)
-                                .radius(4.0)
-                                .fill(if is_int {
-                                    rgba(p.sea_soft)
-                                } else {
-                                    rgba(p.sunk)
-                                })
-                                .child(
-                                    text(if !is_int {
-                                        "External"
-                                    } else if outl.in_boilerplate_landmark {
-                                        "Internal · Nav"
-                                    } else {
-                                        "Internal · Content"
-                                    })
-                                    .font(TY_MONO_SM)
-                                    .color(if is_int { rgba(p.sea) } else { rgba(p.muted) }),
-                                ),
-                        ),
-                    ),
-            );
+                        text(if !is_int {
+                            "External"
+                        } else if outl.in_boilerplate_landmark {
+                            "Internal · Nav"
+                        } else {
+                            "Internal · Body"
+                        })
+                        .font(TY_MONO_SM)
+                        .color(if is_int { rgba(p.sea) } else { rgba(p.muted) })
+                        .w(125.0),
+                    );
+            }
+            list = list.child(row_el);
         }
     }
 
@@ -4699,8 +4405,7 @@ fn detail_full_outlinks_view(
                 .px(9.0)
                 .center()
                 .radius(999.0)
-                .fill(rgba(accent_soft))
-                .border(1.0, with_alpha(accent, 0.55))
+                .border(1.0, with_alpha(accent, 0.35))
                 .hover_fill(rgba(p.sunk))
                 .on_press(move |s: &mut State| s.set_outlink_filter(target))
                 .child(text(lbl).font(TY_LABEL).color(rgba(accent)))
@@ -4849,7 +4554,7 @@ fn detail_full_outlinks_view(
         "{internal_count} internal · {external_count} external"
     ))
     .font(TY_MONO_SM)
-    .color(rgba(p.sea));
+    .color(rgba(p.muted));
 
     let outlinks_header = if vp.width < 920.0 {
         col()
@@ -4912,97 +4617,93 @@ fn detail_full_outlinks_view(
         card = card.child(strip);
     }
 
-    card.child(
-        row()
-            .w_full()
-            .pl(10.0)
-            .pr(10.0 + SCROLLBAR_GUTTER)
-            .py(5.0)
-            .gap(12.0)
-            .center_y()
-            .radius(5.0)
-            .fill(rgba(p.sunk))
-            .child(
-                table_ui::col_header_cell(
-                    key_prefix,
-                    "page-outlinks",
-                    "Outgoing Links",
-                    sheet.clone(),
-                    1,
-                    "TARGET URL",
-                    false,
-                    s,
-                    p,
-                )
-                .grow(1.4)
-                .shrink()
-                .min_w(0.0),
+    let mut header = table_header_row("detail-outlinks-table-head", p)
+        .gap(12.0)
+        .child(
+            table_ui::col_header_cell(
+                key_prefix,
+                "page-outlinks",
+                "Outgoing Links",
+                sheet.clone(),
+                1,
+                "TARGET URL",
+                false,
+                s,
+                p,
             )
-            .child(
-                table_ui::col_header_cell(
-                    key_prefix,
-                    "page-outlinks",
-                    "Outgoing Links",
-                    sheet.clone(),
-                    0,
-                    "STATUS",
-                    false,
-                    s,
-                    p,
-                )
-                .w(104.0),
+            .w(0.0)
+            .grow(1.4)
+            .min_w(0.0),
+        )
+        .child(
+            table_ui::col_header_cell(
+                key_prefix,
+                "page-outlinks",
+                "Outgoing Links",
+                sheet.clone(),
+                0,
+                "STATUS",
+                false,
+                s,
+                p,
             )
-            .child(
-                table_ui::col_header_cell(
-                    key_prefix,
-                    "page-outlinks",
-                    "Outgoing Links",
-                    sheet.clone(),
-                    3,
-                    "ANCHOR TEXT",
-                    false,
-                    s,
-                    p,
-                )
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
+            .w(104.0),
+        )
+        .child(
+            table_ui::col_header_cell(
+                key_prefix,
+                "page-outlinks",
+                "Outgoing Links",
+                sheet.clone(),
+                3,
+                "ANCHOR TEXT",
+                false,
+                s,
+                p,
             )
-            .child(
-                table_ui::col_header_cell(
-                    key_prefix,
-                    "page-outlinks",
-                    "Outgoing Links",
-                    sheet.clone(),
-                    4,
-                    "REL",
-                    false,
-                    s,
-                    p,
-                )
-                .w(72.0),
+            .w(0.0)
+            .grow(1.0)
+            .min_w(0.0),
+        );
+    if show_details {
+        header = header
+        .child(
+            table_ui::col_header_cell(
+                key_prefix,
+                "page-outlinks",
+                "Outgoing Links",
+                sheet.clone(),
+                4,
+                "REL",
+                false,
+                s,
+                p,
             )
-            .child(
-                table_ui::col_header_cell(
-                    key_prefix,
-                    "page-outlinks",
-                    "Outgoing Links",
-                    sheet,
-                    5,
-                    "TYPE",
-                    false,
-                    s,
-                    p,
-                )
-                .w(125.0),
-            ),
-    )
-    .child(vscroll_keyed(
+            .w(72.0),
+        )
+        .child(
+            table_ui::col_header_cell(
+                key_prefix,
+                "page-outlinks",
+                "Outgoing Links",
+                sheet.clone(),
+                5,
+                "TYPE",
+                false,
+                s,
+                p,
+            )
+            .w(125.0),
+        );
+    }
+
+    card.child(header).child(vscroll_keyed(
         list.grow(1.0).shrink().min_h(0.0),
         pane_scroll_key("detail-outlinks-scroll", pane),
         p,
     ))
 }
+
 
 /// Cloud Search Console card:
 /// - Connected with GSC metrics: clean data card + cannibalization partner jump.
@@ -5018,14 +4719,13 @@ fn detail_cloud_card(
             .w_full()
             .padding(14.0)
             .gap(9.0)
-            .border(1.0, with_alpha(p.gold, if s.dark { 0.42 } else { 0.48 }))
             .child(
                 row()
                     .w_full()
                     .justify_between()
                     .center_y()
                     .child(calm_heading("Search Console", p))
-                    .child(text("Synced").font(TY_MONO_SM).color(rgba(p.good))),
+                    .child(small_tag("Synced".to_owned(), p.good, p.good_soft)),
             )
             .child(
                 row()
@@ -5041,7 +4741,7 @@ fn detail_cloud_card(
                                         .map(|v| v.to_string())
                                         .unwrap_or_else(|| "-".into()),
                                 )
-                                .font(TY_HERO)
+                                .font(TY_KPI_VAL)
                                 .color(rgba(p.ink)),
                             ),
                     )
@@ -5055,8 +4755,8 @@ fn detail_cloud_card(
                                         .map(|v| format!("{v:.1}"))
                                         .unwrap_or_else(|| "-".into()),
                                 )
-                                .font(TY_HERO)
-                                .color(rgba(p.sea)),
+                                .font(TY_KPI_VAL)
+                                .color(rgba(p.ink)),
                             ),
                     ),
             )
@@ -5090,7 +4790,7 @@ fn detail_cloud_card(
                         s.open_page_by_url_in_pane(pane, &comp_url, OpenHint::InSplit);
                     })
                     .child(
-                        text("CANNIBALIZATION PARTNER (CLICK TO COMPARE)")
+                        text("COMPETES WITH THIS PAGE")
                             .font(TY_EYEBROW)
                             .color(rgba(p.coral)),
                     )
@@ -5117,7 +4817,7 @@ fn detail_cloud_card(
             .child(
                 text("Search Console · 0 clicks recorded in 28d window")
                     .font(TY_MONO_SM)
-                    .color(with_alpha(p.muted, 0.72))
+                    .color(rgba(p.muted))
                     .w_full()
                     .wrap(),
             );
@@ -5147,18 +4847,16 @@ fn detail_cloud_card(
                 .child(
                     text("SEARCH CONSOLE (OFFLINE)")
                         .font(TY_EYEBROW)
-                        .color(with_alpha(p.muted, 0.75)),
+                        .color(rgba(p.muted)),
                 )
                 .child(
-                    text("Connect ->")
-                        .font(TY_MONO_SM)
-                        .color(with_alpha(p.sea, 0.85)),
+                    jump_label("Connect", p),
                 ),
         )
         .child(
             text("Overlay 28d GSC clicks, cannibalization, and section links (0 fetch credits).")
                 .font(TY_MONO_SM)
-                .color(with_alpha(p.muted, 0.72))
+                .color(rgba(p.muted))
                 .w_full()
                 .wrap(),
         )

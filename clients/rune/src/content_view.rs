@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crawl_app_api::{
     ChartExportKind, ChunkFitness, ContentAnalysis, ContentLint, ContentLintSeverity,
-    ContentSection, InkwakePalette, OpenHint, PageInspectorData, PaneSlot, SectionLink, TermSignal,
+    ContentSection, InkwakePalette, OpenHint, PageInspectorData, PaneSlot, SectionLink, TermSignal, Rgba8,
     apply_table_view, sheet_page_content_lints, sheet_page_content_sections,
     sheet_page_editorial_links, sheet_page_top_terms, short_host_label, short_url_path,
 };
@@ -11,8 +11,9 @@ use rune::{Color, Cursor, El, canvas_with, col, el, row, spacer, text};
 
 use crate::table_ui;
 use crate::theme::{
-    TY_BODY, TY_EYEBROW, TY_HERO, TY_LABEL, TY_MONO_SM, ViewportLayout, calm_heading, card_col,
-    icon_link, link_status_badge, pane_scroll_key, rgba, vscroll_keyed, with_alpha,
+    TY_BODY, TY_EYEBROW, TY_LABEL, TY_MONO_SM, ViewportLayout, calm_heading, card_col, hub_strip,
+    icon_drawer_chevron, icon_link, jump_label, link_status_badge, list_rule, pane_scroll_key,
+    rgba, small_tag, strip_cell, vscroll_keyed, with_alpha,
 };
 use crate::State;
 
@@ -120,7 +121,7 @@ fn empty_content_state(
         .child(
             text(subtitle)
                 .font(TY_BODY)
-                .color(with_alpha(p.muted, 0.82))
+                .color(rgba(p.muted))
                 .w_full()
                 .wrap(),
         );
@@ -137,298 +138,115 @@ fn empty_content_state(
     }
 }
 
-struct MetricTileSpec {
-    key: &'static str,
-    eyebrow: &'static str,
-    big_num: String,
-    big_color: Color,
-    tag: String,
-    tag_color: Color,
-    subline: String,
-    extra: Option<El>,
-}
-
-fn metric_tile(spec: MetricTileSpec, dark: bool, p: InkwakePalette) -> El {
-    let mut tile = col()
-        .key(spec.key)
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .padding(12.0)
-        .gap(5.0)
-        .radius(10.0)
-        .fill(rgba(p.panel))
-        .border(1.2, with_alpha(p.line, if dark { 0.34 } else { 0.20 }))
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .gap(6.0)
-                .child(
-                    text(spec.eyebrow)
-                        .font(TY_EYEBROW)
-                        .color(with_alpha(p.muted, 0.78)),
-                )
-                .child(
-                    text(spec.tag)
-                        .font(TY_MONO_SM)
-                        .color(spec.tag_color)
-                        .truncate(),
-                ),
-        )
-        .child(
-            text(spec.big_num)
-                .font(TY_HERO)
-                .color(spec.big_color)
-                .w_full()
-                .truncate(),
-        );
-
-    if let Some(el_extra) = spec.extra {
-        tile = tile.child(el_extra);
-    }
-
-    tile.child(
-        text(spec.subline)
-            .font(TY_MONO_SM)
-            .color(with_alpha(p.muted, 0.76))
-            .w_full()
-            .wrap(),
-    )
-}
-
-/// Top 4 numbers-first KPI cards: Body vs Chrome, Editorial Links, Headings & Blocks, Passages & Readability.
+/// Four figures on top: body share, editorial links, headings, and passage score.
 fn content_metrics_strip(
     s: &State,
     ca: &ContentAnalysis,
     p: InkwakePalette,
     vp: ViewportLayout,
 ) -> El {
-    let quiet_bar = with_alpha(p.ink2, if s.dark { 0.45 } else { 0.34 });
-
-    // 1. Signal vs Chrome
     let bloated = ca.signal_ratio_pct < 40 && ca.total_words >= 150;
-    let sig_frac = (f32::from(ca.signal_ratio_pct) / 100.0).clamp(0.04, 1.0);
-    let sig_bar = row()
-        .w_full()
-        .h(6.0)
-        .radius(3.0)
-        .fill(rgba(p.sunk))
-        .child(
-            el().grow(sig_frac)
-                .h_full()
-                .radius(3.0)
-                .fill(if bloated { rgba(p.warn) } else { rgba(p.sea) }),
-        )
-        .child(el().grow((1.0 - sig_frac).max(0.0)).h_full());
-
-    let c_signal = metric_tile(
-        MetricTileSpec {
-            key: "content-metric-signal",
-            eyebrow: "BODY VS CHROME",
-            big_num: format!("{}%", ca.signal_ratio_pct),
-            big_color: if bloated { rgba(p.warn) } else { rgba(p.ink) },
-            tag: ca.boundary_kind.label().to_owned(),
-            tag_color: with_alpha(p.muted, 0.75),
-            subline: format!("{}w body · {}w chrome", ca.body_words, ca.chrome_words),
-            extra: Some(sig_bar),
-        },
-        s.dark,
+    let c_signal = strip_cell(
+        "content-metric-signal",
+        "BODY VS CHROME",
+        format!("{}%", ca.signal_ratio_pct),
+        format!("{}w body · {}w chrome", ca.body_words, ca.chrome_words),
+        bloated.then_some(p.warn),
         p,
     );
 
-    // 2. Editorial Links (immediate numbers: total, internal, external, nofollow, starved sections)
     let total_int: usize = ca.sections.iter().map(|sec| sec.internal_link_count).sum();
     let total_ext: usize = ca.sections.iter().map(|sec| sec.external_link_count).sum();
     let total_links = total_int + total_ext;
-    let total_nofollow: usize = ca
+    let nofollow = ca
         .sections
         .iter()
         .flat_map(|sec| sec.links.iter())
         .filter(|l| l.nofollow)
         .count();
-    let starved_secs = ca
+    let starved = ca
         .sections
         .iter()
         .filter(|sec| sec.word_count >= 300 && sec.internal_link_count == 0)
         .count();
-
-    let links_bar = if total_links == 0 {
-        row()
-            .w_full()
-            .h(6.0)
-            .radius(3.0)
-            .fill(rgba(p.sunk))
-            .child(el().grow(1.0).h_full())
-    } else {
-        let int_frac = (total_int as f32 / total_links as f32).clamp(0.0, 1.0);
-        let ext_frac = (1.0 - int_frac).max(0.0);
-        let mut r = row().w_full().h(6.0).gap(2.0).radius(3.0).fill(rgba(p.sunk));
-        if int_frac > 0.0 {
-            r = r.child(
-                el().grow(int_frac.max(0.05))
-                    .h_full()
-                    .radius(3.0)
-                    .fill(rgba(p.sea)),
-            );
-        }
-        if ext_frac > 0.0 {
-            r = r.child(
-                el().grow(ext_frac.max(0.05))
-                    .h_full()
-                    .radius(3.0)
-                    .fill(quiet_bar),
-            );
-        }
-        r
-    };
-
-    let mut link_sub = format!("{total_int} internal · {total_ext} external");
-    if total_nofollow > 0 {
-        link_sub.push_str(&format!(" · {total_nofollow} nf"));
+    let duplicates = ca.duplicate_link_targets.len();
+    let mut link_sub = format!("{total_int} int · {total_ext} ext");
+    if nofollow > 0 {
+        link_sub.push_str(&format!(" · {nofollow} nofollow"));
     }
-    let (link_tag, link_tag_c) = if starved_secs > 0 {
-        (
-            format!("{starved_secs} starved"),
-            rgba(p.warn),
-        )
-    } else if !ca.duplicate_link_targets.is_empty() {
-        (
-            format!("{} dup targets", ca.duplicate_link_targets.len()),
-            rgba(p.warn),
-        )
-    } else if total_links == 0 {
-        ("0 in body".to_owned(), rgba(p.warn))
-    } else {
-        ("Editorial body".to_owned(), rgba(p.sea))
-    };
-
-    let c_links = metric_tile(
-        MetricTileSpec {
-            key: "content-metric-outline",
-            eyebrow: "EDITORIAL LINKS",
-            big_num: format!("{total_links} link{}", if total_links == 1 { "" } else { "s" }),
-            big_color: if total_links == 0 {
-                rgba(p.warn)
-            } else {
-                rgba(p.sea)
-            },
-            tag: link_tag,
-            tag_color: link_tag_c,
-            subline: link_sub,
-            extra: Some(links_bar),
-        },
-        s.dark,
+    if starved > 0 {
+        link_sub.push_str(&format!(" · {starved} starved"));
+    } else if duplicates > 0 {
+        link_sub.push_str(&format!(" · {duplicates} repeated"));
+    }
+    let c_links = strip_cell(
+        "content-metric-outline",
+        "EDITORIAL LINKS",
+        total_links.to_string(),
+        link_sub,
+        (total_links == 0 || starved > 0 || duplicates > 0).then_some(p.warn),
         p,
     );
 
-    // 3. Headings & Content Blocks (paragraphs, lists, tables, code, images)
     let hc = &ca.headings_count;
-    let total_paras: u32 = ca.sections.iter().map(|sec| sec.elements.paragraphs).sum();
-    let total_lists: u32 = ca.sections.iter().map(|sec| sec.elements.lists).sum();
-    let total_tables: u32 = ca.sections.iter().map(|sec| sec.elements.tables).sum();
-    let total_code: u32 = ca.sections.iter().map(|sec| sec.elements.code_blocks).sum();
-    let total_imgs: u32 = ca.sections.iter().map(|sec| sec.elements.images).sum();
-
-    let mut block_bits = vec![format!("{total_paras} paras")];
-    if total_lists > 0 {
-        block_bits.push(format!("{total_lists} lists"));
-    }
-    if total_tables > 0 {
-        block_bits.push(format!("{total_tables} tbl"));
-    }
-    if total_code > 0 {
-        block_bits.push(format!("{total_code} code"));
-    }
-    if total_imgs > 0 {
-        block_bits.push(format!("{total_imgs} img"));
-    }
-    let hdg_breakdown = format!("H1:{} · H2:{} · H3:{}", hc.h1, hc.h2, hc.h3);
-
-    let c_blocks = metric_tile(
-        MetricTileSpec {
-            key: "content-metric-readability",
-            eyebrow: "HEADINGS & BLOCKS",
-            big_num: format!("{} hdgs", hc.total),
-            big_color: if hc.h1 != 1 {
-                rgba(p.warn)
-            } else {
-                rgba(p.ink)
-            },
-            tag: hdg_breakdown,
-            tag_color: with_alpha(p.muted, 0.78),
-            subline: block_bits.join(" · "),
-            extra: None,
-        },
-        s.dark,
+    let c_blocks = strip_cell(
+        "content-metric-readability",
+        "HEADINGS",
+        hc.total.to_string(),
+        format!("{} H1 · {} H2 · {} H3", hc.h1, hc.h2, hc.h3),
+        (hc.h1 != 1).then_some(p.warn),
         p,
     );
 
-    // 4. Passages & Readability
-    let pr = &ca.passage;
     let rd = &ca.readability;
-    let pass_c = if pr.score < 50 {
-        rgba(p.warn)
-    } else if pr.score >= 80 {
-        rgba(p.good)
-    } else {
-        rgba(p.ink)
-    };
     let grade = if rd.grade_label.is_empty() {
         "No prose"
     } else {
         rd.grade_label.as_str()
     };
-
-    let c_passage = metric_tile(
-        MetricTileSpec {
-            key: "content-metric-passage",
-            eyebrow: "PASSAGES & PROSE",
-            big_num: format!("{}/100", pr.score),
-            big_color: pass_c,
-            tag: format!("Flesch {:.0}", rd.flesch_reading_ease),
-            tag_color: if rd.sentence_count > 0 && rd.flesch_reading_ease < 30.0 {
-                rgba(p.warn)
-            } else {
-                with_alpha(p.muted, 0.78)
-            },
-            subline: format!(
-                "{grade} · ~{} tok · {:.1}w/sent",
-                pr.total_estimated_tokens, rd.avg_sentence_words
-            ),
-            extra: None,
+    let c_passage = strip_cell(
+        "content-metric-passage",
+        "PASSAGES & PROSE",
+        format!("{}/100", ca.passage.score),
+        format!("Flesch {:.0} · {grade}", rd.flesch_reading_ease),
+        if ca.passage.score < 50 {
+            Some(p.warn)
+        } else if ca.passage.score >= 80 {
+            Some(p.good)
+        } else {
+            None
         },
-        s.dark,
         p,
     );
 
-    if vp.width >= 1020.0 {
-        row()
-            .key("content-metrics-strip")
-            .w_full()
-            .gap(10.0)
-            .child(c_signal)
-            .child(c_links)
-            .child(c_blocks)
-            .child(c_passage)
-    } else if vp.width >= 620.0 {
-        col()
-            .key("content-metrics-strip")
-            .w_full()
-            .gap(10.0)
-            .child(row().w_full().gap(10.0).child(c_signal).child(c_links))
-            .child(row().w_full().gap(10.0).child(c_blocks).child(c_passage))
-    } else {
-        col()
-            .key("content-metrics-strip")
-            .w_full()
-            .gap(8.0)
-            .child(c_signal)
-            .child(c_links)
-            .child(c_blocks)
-            .child(c_passage)
-    }
+    hub_strip(
+        "content-metrics-strip",
+        [c_signal, c_links, c_blocks, c_passage],
+        vp,
+        s.dark,
+        p,
+    )
+}
+
+/// Quiet facts about the whole body that sit under the outline heading.
+fn outline_note(ca: &ContentAnalysis) -> String {
+    let sum = |pick: fn(&ContentSection) -> u32| -> u32 { ca.sections.iter().map(pick).sum() };
+    let counts = [
+        (sum(|sec| sec.elements.paragraphs), "paragraph"),
+        (sum(|sec| sec.elements.lists), "list"),
+        (sum(|sec| sec.elements.tables), "table"),
+        (sum(|sec| sec.elements.code_blocks), "code block"),
+        (sum(|sec| sec.elements.images), "image"),
+    ];
+    let mut bits: Vec<String> = counts
+        .iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, noun)| format!("{n} {noun}{}", if *n == 1 { "" } else { "s" }))
+        .collect();
+    bits.push(format!("~{} tokens", ca.passage.total_estimated_tokens));
+    bits.push(format!("{:.1} words per sentence", ca.readability.avg_sentence_words));
+    bits.push(format!("body from {}", ca.boundary_kind.label()));
+    bits.join(" · ")
 }
 
 /// GPU Document Flow & Link Density Minimap:
@@ -486,7 +304,7 @@ fn content_flow_minimap_card(
     let good_top = rgba(p.good);
     let warn_top = rgba(p.warn);
     let sea_c = rgba(p.sea);
-    let ext_dot_c = with_alpha(p.muted, 0.72);
+    let ext_dot_c = rgba(p.muted);
     let quiet_top = with_alpha(p.ink2, if dark { 0.50 } else { 0.35 });
 
     let blocks_for_canvas = blocks.clone();
@@ -579,7 +397,7 @@ fn content_flow_minimap_card(
                 .child(
                     text("Internal link")
                         .font(TY_MONO_SM)
-                        .color(with_alpha(p.muted, 0.78)),
+                        .color(rgba(p.muted)),
                 ),
         )
         .child(
@@ -590,7 +408,7 @@ fn content_flow_minimap_card(
                 .child(
                     text("Ideal chunk")
                         .font(TY_MONO_SM)
-                        .color(with_alpha(p.muted, 0.78)),
+                        .color(rgba(p.muted)),
                 ),
         )
         .child(
@@ -601,7 +419,7 @@ fn content_flow_minimap_card(
                 .child(
                     text("Dense / starved")
                         .font(TY_MONO_SM)
-                        .color(with_alpha(p.muted, 0.78)),
+                        .color(rgba(p.muted)),
                 ),
         );
 
@@ -617,27 +435,25 @@ fn content_flow_minimap_card(
     );
     let inline_legend = vp.width >= 1640.0;
 
-    let mut ticks = row().w_full().gap(5.0).center_y();
-    let max_ticks = if vp.width >= 1120.0 { 6 } else { 5 };
+    let mut ticks = row().w_full().gap(4.0).center_y();
+    // The map shares its card with the link table on wide windows.
+    let map_w = if vp.width < 960.0 { vp.width } else { vp.width * 0.44 };
     if !ca.sections.is_empty() && matched_sections.is_empty() {
         ticks = ticks.child(
             text("No sections match the active column filters.")
                 .font(TY_MONO_SM)
-                .color(with_alpha(p.muted, 0.78)),
+                .color(rgba(p.muted)),
         );
     } else {
-        for (idx, sec) in matched_sections.iter().take(max_ticks).enumerate() {
+        for (idx, sec) in matched_sections.iter().enumerate() {
             let lvl = if sec.level == 0 {
                 "Lead".to_owned()
             } else {
                 format!("H{}", sec.level)
             };
-            let short_h = if sec.heading_text.chars().count() > 14 {
-                let cut: String = sec.heading_text.chars().take(13).collect();
-                format!("{cut}...")
-            } else {
-                sec.heading_text.clone()
-            };
+            // Same share as the block above, so each label sits under its own section.
+            let share = sec.word_count.max(22) as f32;
+            let label_w = share / total_weight * map_w;
             let sec_ord = sec.order;
             ticks = ticks.child(
                 row()
@@ -646,10 +462,10 @@ fn content_flow_minimap_card(
                     .label(format!("Inspect section {}", sec.heading_text))
                     .focusable(true)
                     .cursor(Cursor::Pointer)
-                    .grow(1.0)
-                    .shrink()
+                    .w(0.0)
+                    .grow(share)
                     .min_w(0.0)
-                    .px(5.0)
+                    .px(3.0)
                     .py(2.0)
                     .gap(4.0)
                     .center_y()
@@ -657,14 +473,18 @@ fn content_flow_minimap_card(
                     .hover_fill(rgba(p.sea_soft))
                     .on_press(move |s: &mut State| s.expand_content_section(sec_ord))
                     .child(
-                        text(lvl)
+                        text(if label_w >= 20.0 { lvl } else { String::new() })
                             .font(TY_EYEBROW)
-                            .color(with_alpha(p.muted, 0.80)),
+                            .color(rgba(p.muted)),
                     )
                     .child(
-                        text(short_h)
+                        text(if label_w >= 64.0 {
+                            sec.heading_text.clone()
+                        } else {
+                            String::new()
+                        })
                             .font(TY_MONO_SM)
-                            .color(with_alpha(p.muted, 0.72))
+                            .color(rgba(p.muted))
                             .grow(1.0)
                             .shrink()
                             .truncate(),
@@ -790,7 +610,7 @@ fn content_linked_targets_card(
     let show_host = card_w >= 760.0;
     let display_limit = if spec.has_user_controls() { 20 } else { 6 };
 
-    let mut list = col().w_full().gap(5.0);
+    let mut list = col().w_full().gap(1.0);
     if flat_links.is_empty() {
         list = list.child(
             row()
@@ -825,10 +645,18 @@ fn content_linked_targets_card(
                 ),
         );
     } else {
-        for &orig_idx in filtered.matching_row_indices.iter().take(display_limit) {
+        for (display_idx, &orig_idx) in filtered
+            .matching_row_indices
+            .iter()
+            .take(display_limit)
+            .enumerate()
+        {
             let Some(item) = flat_links.get(orig_idx) else {
                 continue;
             };
+            if display_idx > 0 {
+                list = list.child(list_rule(p));
+            }
             let display_url = if item.is_internal {
                 short_url_path(item.target_url)
             } else {
@@ -842,7 +670,7 @@ fn content_linked_targets_card(
             let anchor_display = if anchor_trimmed.is_empty() {
                 "(no anchor)".to_owned()
             } else {
-                format!("\"{anchor_trimmed}\"")
+                anchor_trimmed.to_owned()
             };
 
             let mut row_el = row()
@@ -852,9 +680,7 @@ fn content_linked_targets_card(
                 .py(6.0)
                 .gap(8.0)
                 .center_y()
-                .radius(7.0)
-                .fill(rgba(p.sunk))
-                .border(1.0, with_alpha(p.line_soft, if s.dark { 0.28 } else { 0.35 }));
+                .radius(6.0);
 
             if item.is_internal {
                 let target_url = item.target_url.to_owned();
@@ -893,11 +719,11 @@ fn content_linked_targets_card(
                     el().px(4.5)
                         .py(1.0)
                         .radius(3.5)
-                        .fill(rgba(p.panel))
+                        .fill(rgba(p.sunk))
                         .child(
-                            text("nf")
+                            text("nofollow")
                                 .font(TY_MONO_SM)
-                                .color(with_alpha(p.muted, 0.75)),
+                                .color(rgba(p.muted)),
                         ),
                 );
             }
@@ -906,36 +732,21 @@ fn content_linked_targets_card(
                     el().px(4.5)
                         .py(1.0)
                         .radius(3.5)
-                        .fill(rgba(p.panel))
+                        .fill(rgba(p.sunk))
                         .child(
-                            text("_blank")
+                            text("new tab")
                                 .font(TY_MONO_SM)
-                                .color(with_alpha(p.muted, 0.75)),
+                                .color(rgba(p.muted)),
                         ),
                 );
             }
 
             row_el = row_el
                 .child(
-                    row().w(68.0).center_y().child(
-                        el().px(6.0)
-                            .py(2.0)
-                            .radius(4.0)
-                            .fill(if item.is_internal {
-                                rgba(p.sea_soft)
-                            } else {
-                                rgba(p.panel)
-                            })
-                            .child(
-                                text(if item.is_internal { "INT" } else { "EXT" })
-                                    .font(TY_EYEBROW)
-                                    .color(if item.is_internal {
-                                        rgba(p.sea)
-                                    } else {
-                                        with_alpha(p.muted, 0.78)
-                                    }),
-                            ),
-                    ),
+                    text(if item.is_internal { "INT" } else { "EXT" })
+                        .font(TY_EYEBROW)
+                        .color(rgba(p.muted))
+                        .w(68.0),
                 )
                 .child(
                     text(anchor_display)
@@ -952,7 +763,7 @@ fn content_linked_targets_card(
                 row_el = row_el.child(
                     text(item.section_label.clone())
                         .font(TY_MONO_SM)
-                        .color(with_alpha(p.muted, 0.75))
+                        .color(rgba(p.muted))
                         .w(118.0)
                         .truncate(),
                 );
@@ -961,7 +772,7 @@ fn content_linked_targets_card(
                 row_el = row_el.child(
                     text(item.target_host.clone())
                         .font(TY_MONO_SM)
-                        .color(with_alpha(p.muted, 0.72))
+                        .color(rgba(p.muted))
                         .w(110.0)
                         .truncate(),
                 );
@@ -977,7 +788,7 @@ fn content_linked_targets_card(
                     filtered.matching_row_indices.len() - display_limit
                 ))
                 .font(TY_MONO_SM)
-                .color(with_alpha(p.muted, 0.72)),
+                .color(rgba(p.muted)),
             );
         }
     }
@@ -998,7 +809,7 @@ fn content_linked_targets_card(
         "{total_links} links ({int_count} int · {ext_count} ext)"
     ))
     .font(TY_MONO_SM)
-    .color(rgba(p.sea));
+    .color(rgba(p.muted));
 
     let header = if card_w < 480.0 {
         col()
@@ -1010,7 +821,7 @@ fn content_linked_targets_card(
                     .center_y()
                     .justify_between()
                     .gap(8.0)
-                    .child(calm_heading("What Is Linked in Editorial Copy", p))
+                    .child(calm_heading("Links in the Body Copy", p))
                     .child(summary_txt),
             )
             .child(row().w_full().center_y().child(spacer()).child(controls_bar))
@@ -1020,7 +831,7 @@ fn content_linked_targets_card(
             .center_y()
             .justify_between()
             .gap(8.0)
-            .child(calm_heading("What Is Linked in Editorial Copy", p))
+            .child(calm_heading("Links in the Body Copy", p))
             .child(row().gap(8.0).center_y().child(summary_txt).child(controls_bar))
     } else {
         col()
@@ -1032,7 +843,7 @@ fn content_linked_targets_card(
                     .center_y()
                     .justify_between()
                     .gap(8.0)
-                    .child(calm_heading("What Is Linked in Editorial Copy", p))
+                    .child(calm_heading("Links in the Body Copy", p))
                     .child(controls_bar),
             )
             .child(summary_txt)
@@ -1150,19 +961,18 @@ fn content_linked_targets_card(
     card.child(list)
 }
 
-fn lint_colors(sev: ContentLintSeverity, p: InkwakePalette) -> (Color, Color, &'static str) {
+fn lint_tone(sev: ContentLintSeverity, p: InkwakePalette) -> (Rgba8, Rgba8, &'static str) {
     match sev {
-        ContentLintSeverity::Critical => (rgba(p.coral_soft), rgba(p.coral), "CRITICAL"),
-        ContentLintSeverity::Warning => (rgba(p.warn_soft), rgba(p.warn), "WARNING"),
-        ContentLintSeverity::Info => (rgba(p.sea_soft), rgba(p.sea), "INFO"),
+        ContentLintSeverity::Critical => (p.coral, p.coral_soft, "CRITICAL"),
+        ContentLintSeverity::Warning => (p.warn, p.warn_soft, "WARN"),
+        ContentLintSeverity::Info => (p.sea, p.sea_soft, "INFO"),
     }
 }
 
-fn content_lint_row(idx: usize, lint: &ContentLint, dark: bool, p: InkwakePalette) -> El {
-    let (bg, fg, tag) = lint_colors(lint.severity, p);
-    let target_sec = lint.section_order;
+fn content_lint_row(idx: usize, lint: &ContentLint, p: InkwakePalette) -> El {
+    let (tone, tone_soft, tag) = lint_tone(lint.severity, p);
 
-    let mut body = col().grow(1.0).shrink().min_w(0.0).gap(1.5).child(
+    let mut body = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
         text(lint.headline.clone())
             .font(TY_LABEL)
             .color(rgba(p.ink))
@@ -1173,7 +983,7 @@ fn content_lint_row(idx: usize, lint: &ContentLint, dark: bool, p: InkwakePalett
         body = body.child(
             text(lint.detail.clone())
                 .font(TY_MONO_SM)
-                .color(rgba(p.ink2))
+                .color(rgba(p.muted))
                 .w_full()
                 .wrap(),
         );
@@ -1182,33 +992,16 @@ fn content_lint_row(idx: usize, lint: &ContentLint, dark: bool, p: InkwakePalett
     let mut r = row()
         .key(format!("content-lint-{idx}"))
         .w_full()
-        .px(10.0)
+        .px(6.0)
         .py(8.0)
         .gap(10.0)
         .center_y()
-        .radius(8.0)
-        .fill(bg)
-        .border(
-            1.0,
-            if lint.severity == ContentLintSeverity::Critical {
-                with_alpha(p.coral, if dark { 0.55 } else { 0.42 })
-            } else {
-                with_alpha(p.line_soft, if dark { 0.30 } else { 0.34 })
-            },
-        )
-        .child(el().size(6.0, 6.0).radius(3.0).fill(fg))
-        .child(
-            el().w(72.0)
-                .py(2.0)
-                .center()
-                .radius(4.0)
-                .fill(rgba(p.panel))
-                .border(1.0, fg)
-                .child(text(tag).font(TY_EYEBROW).color(fg)),
-        )
-        .child(body);
+        .radius(6.0)
+        .child(el().size(8.0, 8.0).radius(4.0).fill(rgba(tone)))
+        .child(body)
+        .child(small_tag(tag.to_owned(), tone, tone_soft));
 
-    if let Some(ord) = target_sec {
+    if let Some(ord) = lint.section_order {
         r = r
             .role("button")
             .label(format!("Expand section #{ord}: {}", lint.headline))
@@ -1216,11 +1009,7 @@ fn content_lint_row(idx: usize, lint: &ContentLint, dark: bool, p: InkwakePalett
             .cursor(Cursor::Pointer)
             .hover_fill(rgba(p.sea_soft))
             .on_press(move |s: &mut State| s.expand_content_section(ord))
-            .child(
-                text(format!("Sec #{ord} ->"))
-                    .font(TY_MONO_SM)
-                    .color(rgba(p.sea)),
-            );
+            .child(jump_label(format!("Section {ord}"), p));
     }
 
     r
@@ -1243,7 +1032,7 @@ fn content_lints_card(
         pane,
     );
 
-    let mut list = col().w_full().gap(6.0);
+    let mut list = col().w_full().gap(1.0);
     if filtered.matching_row_indices.is_empty() {
         list = list.child(
             el().w_full()
@@ -1258,11 +1047,14 @@ fn content_lints_card(
                 ),
         );
     } else {
-        for &orig_idx in &filtered.matching_row_indices {
+        for (display_idx, &orig_idx) in filtered.matching_row_indices.iter().enumerate() {
             let Some(lint) = ca.lints.get(orig_idx) else {
                 continue;
             };
-            list = list.child(content_lint_row(orig_idx, lint, s.dark, p));
+            if display_idx > 0 {
+                list = list.child(list_rule(p));
+            }
+            list = list.child(content_lint_row(orig_idx, lint, p));
         }
     }
 
@@ -1281,7 +1073,7 @@ fn content_lints_card(
     .color(if warn_or_crit > 0 {
         rgba(p.warn)
     } else {
-        with_alpha(p.muted, 0.78)
+        rgba(p.muted)
     });
 
     let controls_bar = table_ui::table_controls_bar(
@@ -1344,20 +1136,15 @@ fn content_lints_card(
 fn placement_tag(label: &'static str, p: InkwakePalette) -> El {
     el().px(4.5)
         .py(1.0)
-        .radius(3.0)
-        .fill(rgba(p.panel))
-        .border(1.0, with_alpha(p.line_soft, 0.45))
-        .child(
-            text(label)
-                .font(TY_EYEBROW)
-                .color(with_alpha(p.muted, 0.80)),
-        )
+        .radius(4.0)
+        .fill(rgba(p.sunk))
+        .child(text(label).font(TY_EYEBROW).color(rgba(p.muted)))
 }
 
-fn term_pill(idx: usize, term: &TermSignal, dark: bool, p: InkwakePalette) -> El {
+fn term_pill(idx: usize, term: &TermSignal, p: InkwakePalette) -> El {
     let mut tags = row().gap(3.0).center_y();
     if term.in_title {
-        tags = tags.child(placement_tag("T", p));
+        tags = tags.child(placement_tag("Title", p));
     }
     if term.in_h1 {
         tags = tags.child(placement_tag("H1", p));
@@ -1366,22 +1153,21 @@ fn term_pill(idx: usize, term: &TermSignal, dark: bool, p: InkwakePalette) -> El
         tags = tags.child(placement_tag("H2", p));
     }
     if term.in_lead {
-        tags = tags.child(placement_tag("L", p));
+        tags = tags.child(placement_tag("Lead", p));
     }
 
     row()
         .key(format!("content-term-{idx}"))
+        .w(0.0)
         .grow(1.0)
-        .shrink()
         .min_w(0.0)
+        .h(30.0)
         .px(9.0)
-        .py(6.0)
         .gap(6.0)
         .center_y()
         .justify_between()
-        .radius(7.0)
-        .fill(rgba(p.sunk))
-        .border(1.0, with_alpha(p.line_soft, if dark { 0.30 } else { 0.40 }))
+        .radius(6.0)
+        .border(1.0, with_alpha(p.line_soft, 0.28))
         .child(
             text(term.term.clone())
                 .font(TY_LABEL)
@@ -1395,9 +1181,9 @@ fn term_pill(idx: usize, term: &TermSignal, dark: bool, p: InkwakePalette) -> El
                 .gap(5.0)
                 .center_y()
                 .child(
-                    text(format!("x{}", term.count))
+                    text(format!("{}\u{d7}", term.count))
                         .font(TY_MONO_SM)
-                        .color(with_alpha(p.muted, 0.75)),
+                        .color(rgba(p.muted)),
                 )
                 .child(tags),
         )
@@ -1430,7 +1216,7 @@ fn content_terms_card(
         body = body.child(
             text("Not enough editorial text to extract top recurring terms.")
                 .font(TY_MONO_SM)
-                .color(with_alpha(p.muted, 0.72)),
+                .color(rgba(p.muted)),
         );
     } else if filtered.matching_row_indices.is_empty() {
         body = body.child(
@@ -1458,13 +1244,13 @@ fn content_terms_card(
                 .w_full()
                 .gap(7.0);
             for &(tidx, term) in chunk {
-                r = r.child(term_pill(tidx, term, s.dark, p));
+                r = r.child(term_pill(tidx, term, p));
             }
             for pad in chunk.len()..per_row {
                 r = r.child(
                     el().key(format!("content-term-pad-{ridx}-{pad}"))
+                        .w(0.0)
                         .grow(1.0)
-                        .shrink()
                         .min_w(0.0),
                 );
             }
@@ -1476,7 +1262,7 @@ fn content_terms_card(
     let align_fg = if align_diverges {
         rgba(p.warn)
     } else {
-        with_alpha(p.muted, 0.72)
+        rgba(p.muted)
     };
     let align_txt = text(format!(
         "Title/H1 {}% · In H2 {}% · In Lead {}%",
@@ -1549,8 +1335,8 @@ fn chunk_fitness_badge(fitness: ChunkFitness, p: InkwakePalette) -> El {
     let (bg, fg, label) = match fitness {
         ChunkFitness::Ideal => (rgba(p.good_soft), rgba(p.good), "Ideal"),
         ChunkFitness::Dense => (rgba(p.warn_soft), rgba(p.warn), "Dense"),
-        ChunkFitness::Compact => (rgba(p.sunk), with_alpha(p.muted, 0.78), "Compact"),
-        ChunkFitness::Empty => (rgba(p.sunk), with_alpha(p.muted, 0.65), "Empty"),
+        ChunkFitness::Compact => (rgba(p.sunk), rgba(p.muted), "Compact"),
+        ChunkFitness::Empty => (rgba(p.sunk), rgba(p.muted), "Empty"),
     };
     el().px(6.0)
         .py(2.0)
@@ -1622,7 +1408,7 @@ fn highlighted_prose_block(
         return col_el.child(
             text("No body prose captured directly under this heading.")
                 .font(TY_MONO_SM)
-                .color(with_alpha(p.muted, 0.72)),
+                .color(rgba(p.muted)),
         );
     }
 
@@ -1646,7 +1432,7 @@ fn highlighted_prose_block(
         let sent_words = sent.split_whitespace().count();
         let is_lead = sidx == 0;
 
-        let (row_bg, accent_opt, badges) = if let Some(anchor) = matched_anchor {
+        let (row_bg, marked, badges) = if let Some(anchor) = matched_anchor {
             let mut b = row().gap(5.0).center_y();
             if is_lead {
                 b = b.child(
@@ -1683,7 +1469,7 @@ fn highlighted_prose_block(
                             .truncate(),
                     ),
             );
-            (rgba(p.sea_soft), Some(rgba(p.sea)), Some(b))
+            (rgba(p.sea_soft), true, Some(b))
         } else if !matched_terms.is_empty() {
             let mut b = row().gap(5.0).center_y();
             if is_lead {
@@ -1711,13 +1497,13 @@ fn highlighted_prose_block(
                         .fill(rgba(p.panel))
                         .border(1.0, with_alpha(p.gold, 0.65))
                         .child(
-                            text(format!("TERM: {t}"))
+                            text(format!("TERM {t}"))
                                 .font(TY_EYEBROW)
                                 .color(if dark { rgba(p.gold) } else { rgba(p.warn) }),
                         ),
                 );
             }
-            (rgba(p.gold_soft), Some(rgba(p.gold)), Some(b))
+            (rgba(p.gold_soft), true, Some(b))
         } else if is_lead {
             let b = row().gap(5.0).center_y().child(
                 el().px(5.0)
@@ -1734,9 +1520,9 @@ fn highlighted_prose_block(
                             }),
                     ),
             );
-            (Color::TRANSPARENT, None, Some(b))
+            (Color::TRANSPARENT, false, Some(b))
         } else {
-            (Color::TRANSPARENT, None, None)
+            (Color::TRANSPARENT, false, None)
         };
 
         let mut sent_col = col().grow(1.0).shrink().min_w(0.0).gap(3.0);
@@ -1746,7 +1532,7 @@ fn highlighted_prose_block(
         sent_col = sent_col.child(
             text(sent.clone())
                 .font(TY_BODY)
-                .color(if accent_opt.is_some() {
+                .color(if marked {
                     rgba(p.ink)
                 } else {
                     rgba(p.ink2)
@@ -1755,18 +1541,14 @@ fn highlighted_prose_block(
                 .wrap(),
         );
 
-        let mut sent_row = row()
+        let sent_row = row()
             .key(format!("sec-{}-sent-{sidx}", sec.order))
             .w_full()
-            .px(if accent_opt.is_some() { 8.0 } else { 2.0 })
-            .py(if accent_opt.is_some() { 6.0 } else { 2.0 })
+            .px(if marked { 8.0 } else { 2.0 })
+            .py(if marked { 6.0 } else { 2.0 })
             .gap(8.0)
             .radius(6.0)
             .fill(row_bg);
-
-        if let Some(bar_c) = accent_opt {
-            sent_row = sent_row.child(el().w(3.0).h(20.0).radius(2.0).fill(bar_c));
-        }
 
         col_el = col_el.child(sent_row.child(sent_col));
     }
@@ -1779,7 +1561,6 @@ fn section_link_row(
     idx: usize,
     link: &SectionLink,
     pane: PaneSlot,
-    dark: bool,
     p: InkwakePalette,
 ) -> El {
     let anchor = if link.anchor_text.trim().is_empty() {
@@ -1802,22 +1583,22 @@ fn section_link_row(
             if link.is_internal {
                 rgba(p.sea)
             } else {
-                with_alpha(p.muted, 0.65)
+                rgba(p.muted)
             },
         ))
         .child(
-            text(format!("\"{anchor}\""))
+            text(anchor)
                 .font(TY_LABEL)
                 .color(rgba(p.ink))
                 .truncate(),
         )
         .child(
-            text(format!("-> {display_target}"))
+            text(format!("\u{2192} {display_target}"))
                 .font(TY_MONO_SM)
                 .color(if link.is_internal {
                     rgba(p.sea)
                 } else {
-                    with_alpha(p.muted, 0.80)
+                    rgba(p.muted)
                 })
                 .grow(1.0)
                 .shrink()
@@ -1833,7 +1614,7 @@ fn section_link_row(
                 .py(1.0)
                 .radius(3.0)
                 .fill(rgba(p.sunk))
-                .child(text("ext").font(TY_MONO_SM).color(with_alpha(p.muted, 0.78))),
+                .child(text("ext").font(TY_MONO_SM).color(rgba(p.muted))),
         );
     }
     if link.nofollow {
@@ -1863,7 +1644,7 @@ fn section_link_row(
                 .py(1.0)
                 .radius(3.0)
                 .fill(rgba(p.sunk))
-                .child(text("ugc").font(TY_MONO_SM).color(with_alpha(p.muted, 0.78))),
+                .child(text("ugc").font(TY_MONO_SM).color(rgba(p.muted))),
         );
     }
     if link.new_tab {
@@ -1874,9 +1655,9 @@ fn section_link_row(
                 .radius(3.0)
                 .fill(rgba(p.sunk))
                 .child(
-                    text("_blank")
+                    text("new tab")
                         .font(TY_MONO_SM)
-                        .color(with_alpha(p.muted, 0.78)),
+                        .color(rgba(p.muted)),
                 ),
         );
     }
@@ -1891,15 +1672,14 @@ fn section_link_row(
         .py(7.0)
         .gap(3.0)
         .radius(6.0)
-        .fill(rgba(p.panel))
-        .border(1.0, with_alpha(p.line_soft, if dark { 0.30 } else { 0.38 }))
+        .border(1.0, with_alpha(p.line_soft, 0.28))
         .child(top);
 
     if !link.context_snippet.trim().is_empty() {
         wrap = wrap.child(
             text(format!("\"{}\"", link.context_snippet.trim()))
                 .font(TY_MONO_SM)
-                .color(with_alpha(p.muted, 0.78))
+                .color(rgba(p.muted))
                 .w_full()
                 .wrap(),
         );
@@ -1951,7 +1731,7 @@ fn content_outline_tree(
     let indent_step = if vp.is_compact() { 10.0 } else { 18.0 };
     let linked_sec_count = ca.sections.iter().filter(|sec| !sec.links.is_empty()).count();
 
-    let mut list = col().w_full().gap(7.0);
+    let mut list = col().w_full().gap(1.0);
     let visible_sections: Vec<&ContentSection> = filtered
         .matching_row_indices
         .iter()
@@ -1978,10 +1758,13 @@ fn content_outline_tree(
                 "No heading sections were extracted from the main content container."
             })
             .font(TY_MONO_SM)
-            .color(with_alpha(p.muted, 0.72)),
+            .color(rgba(p.muted)),
         );
     } else {
-        for sec in visible_sections {
+        for (display_idx, sec) in visible_sections.into_iter().enumerate() {
+            if display_idx > 0 {
+                list = list.child(list_rule(p));
+            }
             let order = sec.order;
             let expanded = s.expanded_content_sections.contains(&order);
             let indent = (sec.level.saturating_sub(1) as f32 * indent_step).min(72.0);
@@ -2002,7 +1785,7 @@ fn content_outline_tree(
             } else if sec.level == 2 {
                 rgba(p.ink)
             } else {
-                with_alpha(p.muted, 0.85)
+                rgba(p.muted)
             };
 
             let heading_display = if sec.heading_text.trim().is_empty() {
@@ -2022,8 +1805,7 @@ fn content_outline_tree(
                     el().px(6.0)
                         .py(2.0)
                         .radius(4.0)
-                        .fill(rgba(p.panel))
-                        .border(1.0, with_alpha(p.line_soft, 0.50))
+                        .fill(rgba(p.sunk))
                         .child(text(level_label).font(TY_EYEBROW).color(level_color)),
                 );
 
@@ -2060,7 +1842,7 @@ fn content_outline_tree(
                         "Section group"
                     })
                     .font(TY_MONO_SM)
-                    .color(with_alpha(p.muted, 0.65)),
+                    .color(rgba(p.muted)),
                 );
             } else {
                 if vp.width >= 760.0 {
@@ -2092,7 +1874,7 @@ fn content_outline_tree(
                 right = right.child(
                     text(para_lbl)
                         .font(TY_MONO_SM)
-                        .color(with_alpha(p.muted, 0.78)),
+                        .color(rgba(p.muted)),
                 );
 
                 if !elem_txt.is_empty() && vp.width >= 960.0 {
@@ -2104,7 +1886,7 @@ fn content_outline_tree(
                             .child(
                                 text(elem_txt.clone())
                                     .font(TY_MONO_SM)
-                                    .color(with_alpha(p.muted, 0.78)),
+                                    .color(rgba(p.muted)),
                             ),
                     );
                 }
@@ -2145,7 +1927,7 @@ fn content_outline_tree(
                     right = right.child(
                         text("0 links")
                             .font(TY_MONO_SM)
-                            .color(with_alpha(p.muted, 0.58)),
+                            .color(rgba(p.muted)),
                     );
                 }
 
@@ -2154,11 +1936,7 @@ fn content_outline_tree(
                 }
             }
 
-            right = right.child(
-                text(if expanded { "^" } else { "v" })
-                    .font(TY_MONO_SM)
-                    .color(rgba(p.muted)),
-            );
+            right = right.child(icon_drawer_chevron(12.0, !expanded, rgba(p.muted)));
 
             let top_header = row()
                 .w_full()
@@ -2177,7 +1955,7 @@ fn content_outline_tree(
                     sec_card_inner = sec_card_inner.child(
                         text(sec.preview_text.trim().to_owned())
                             .font(TY_MONO_SM)
-                            .color(with_alpha(p.muted, 0.78))
+                            .color(rgba(p.muted))
                             .w_full()
                             .pl(preview_pl)
                             .truncate(),
@@ -2205,7 +1983,7 @@ fn content_outline_tree(
                         let chip_fg = if lnk.is_internal {
                             rgba(p.sea)
                         } else {
-                            with_alpha(p.muted, 0.82)
+                            rgba(p.muted)
                         };
                         chips = chips.child(
                             row()
@@ -2218,7 +1996,7 @@ fn content_outline_tree(
                                 .fill(chip_bg)
                                 .child(icon_link(10.0, chip_fg))
                                 .child(
-                                    text(format!("\"{a_txt}\" -> {tgt}"))
+                                    text(format!("{a_txt} \u{2192} {tgt}"))
                                         .font(TY_MONO_SM)
                                         .color(chip_fg)
                                         .max_w(if vp.width >= 960.0 { 380.0 } else { 220.0 })
@@ -2230,7 +2008,7 @@ fn content_outline_tree(
                         chips = chips.child(
                             text(format!("+{} more", sec.links.len() - max_inline))
                                 .font(TY_MONO_SM)
-                                .color(with_alpha(p.muted, 0.72)),
+                                .color(rgba(p.muted)),
                         );
                     }
                     chips = chips.child(spacer());
@@ -2247,20 +2025,12 @@ fn content_outline_tree(
                 .w_full()
                 .px(10.0)
                 .py(8.5)
-                .radius(8.0)
+                .radius(6.0)
                 .fill(if expanded {
                     rgba(p.sea_soft)
                 } else {
-                    rgba(p.sunk)
+                    Color::TRANSPARENT
                 })
-                .border(
-                    1.0,
-                    if expanded {
-                        with_alpha(p.sea, if s.dark { 0.65 } else { 0.55 })
-                    } else {
-                        with_alpha(p.line, if s.dark { 0.22 } else { 0.14 })
-                    },
-                )
                 .hover_fill(rgba(p.sea_soft))
                 .on_press(move |s: &mut State| s.toggle_content_section(order))
                 .child(sec_card_inner);
@@ -2279,13 +2049,7 @@ fn content_outline_tree(
                     .pl(drawer_pad_l)
                     .pr(12.0)
                     .py(10.0)
-                    .gap(9.0)
-                    .radius(8.0)
-                    .fill(rgba(p.sunk))
-                    .border(
-                        1.0,
-                        with_alpha(p.line_soft, if s.dark { 0.30 } else { 0.38 }),
-                    );
+                    .gap(9.0);
 
                 drawer = drawer.child(highlighted_prose_block(sec, &ca.terms.top_terms, s.dark, p));
 
@@ -2306,7 +2070,7 @@ fn content_outline_tree(
                     drawer = drawer.child(
                         text(meta_bits.join(" · "))
                             .font(TY_MONO_SM)
-                            .color(with_alpha(p.muted, 0.72)),
+                            .color(rgba(p.muted)),
                     );
                 }
 
@@ -2321,16 +2085,16 @@ fn content_outline_tree(
                                 sec.internal_link_count, sec.external_link_count
                             ))
                             .font(TY_EYEBROW)
-                            .color(with_alpha(p.muted, 0.78)),
+                            .color(rgba(p.muted)),
                         );
                     for (lidx, lnk) in sec.links.iter().take(12).enumerate() {
-                        links_col = links_col.child(section_link_row(order, lidx, lnk, pane, s.dark, p));
+                        links_col = links_col.child(section_link_row(order, lidx, lnk, pane, p));
                     }
                     if sec.links.len() > 12 {
                         links_col = links_col.child(
                             text(format!("+{} more links in this section", sec.links.len() - 12))
                                 .font(TY_MONO_SM)
-                                .color(with_alpha(p.muted, 0.70)),
+                                .color(rgba(p.muted)),
                         );
                     }
                     drawer = drawer.child(links_col);
@@ -2433,6 +2197,13 @@ fn content_outline_tree(
                         .child(filter_btn)
                         .child(expand_btn),
                 ),
+        )
+        .child(
+            text(outline_note(ca))
+                .font(TY_MONO_SM)
+                .color(rgba(p.muted))
+                .w_full()
+                .wrap(),
         );
 
     if let Some(strip) = table_ui::active_filters_strip(
@@ -2452,37 +2223,43 @@ fn content_outline_tree(
 }
 
 fn chrome_headings_footnote(s: &State, ca: &ContentAnalysis, p: InkwakePalette) -> El {
-    let mut rows = col().w_full().gap(3.0);
+    let mut rows = col().w_full().gap(1.0);
     for (idx, ch) in ca.chrome_headings.iter().take(6).enumerate() {
+        if idx > 0 {
+            rows = rows.child(list_rule(p));
+        }
         rows = rows.child(
-            text(format!(
-                "· <{}> \"{}\" inside <{}>",
-                ch.tag, ch.text, ch.landmark
-            ))
-            .key(format!("chrome-hdg-{idx}"))
-            .font(TY_MONO_SM)
-            .color(with_alpha(p.muted, 0.72))
-            .w_full()
-            .truncate(),
+            row()
+                .key(format!("chrome-hdg-{idx}"))
+                .w_full()
+                .px(6.0)
+                .py(6.0)
+                .gap(10.0)
+                .center_y()
+                .child(small_tag(ch.tag.to_ascii_uppercase(), p.muted, p.sunk))
+                .child(
+                    text(ch.text.clone())
+                        .font(TY_LABEL)
+                        .color(rgba(p.ink))
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                )
+                .child(
+                    text(format!("in <{}>", ch.landmark))
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.muted)),
+                ),
         );
     }
 
-    col()
-        .key("content-chrome-headings")
+    card_col("content-chrome-headings", s.dark, p)
         .w_full()
-        .px(12.0)
-        .py(10.0)
-        .gap(5.0)
-        .radius(9.0)
-        .fill(with_alpha(p.sunk, if s.dark { 0.45 } else { 0.55 }))
-        .border(1.0, with_alpha(p.line_soft, if s.dark { 0.28 } else { 0.36 }))
-        .child(
-            text(format!(
-                "CHROME-POLLUTED HEADINGS ({} outside main editorial container)",
-                ca.chrome_headings.len()
-            ))
-            .font(TY_EYEBROW)
-            .color(with_alpha(p.muted, 0.78)),
-        )
+        .padding(14.0)
+        .gap(8.0)
+        .child(calm_heading(
+            format!("Headings Outside the Body ({})", ca.chrome_headings.len()),
+            p,
+        ))
         .child(rows)
 }

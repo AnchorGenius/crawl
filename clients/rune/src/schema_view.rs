@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crawl_app_api::{
     ChartExportKind, ColumnFilter, ColumnFilterOp, InkwakePalette, JsonLdBlock, PageInspectorData,
-    PaneSlot, RichResultEligibility, SchemaEntity, SchemaEntityStatus, SchemaFinding,
+    PaneSlot, Rgba8, RichResultEligibility, SchemaEntity, SchemaEntityStatus, SchemaFinding,
     SchemaParityCheck, SchemaPropStatus, SchemaProperty, SchemaSeverity, SchemaSyntax,
     SchemaValueKind, StructuredDataAnalysis, apply_table_view, sheet_page_discovery,
     sheet_page_rich_results, sheet_page_schema_entities, sheet_page_schema_findings,
@@ -14,8 +14,9 @@ use crate::export_ui;
 use crate::mascot::{self, GeniusSlotId, GeniusState};
 use crate::table_ui;
 use crate::theme::{
-    TY_BODY, TY_EYEBROW, TY_HERO, TY_LABEL, TY_MONO, TY_MONO_SM, ViewportLayout, action_button,
-    calm_heading, card_col, pane_scroll_key, rgba, vscroll_keyed, with_alpha,
+    TY_BODY, TY_EYEBROW, TY_LABEL, TY_MONO_SM, ViewportLayout, action_button, arrow_text,
+    calm_heading, card_col, hub_strip, icon_drawer_chevron, jump_label, list_rule,
+    pane_scroll_key, rgba, small_tag, strip_cell, vscroll_keyed, with_alpha,
 };
 use crate::{SchemaEntityFilter, State};
 
@@ -33,7 +34,7 @@ const fn pane_key_prefix(
 /// Full-width visual deterministic Schema & Rich Results tab (`PageSection::Schema`).
 ///
 /// Surfaces Schema Health KPIs, Rich Result Eligibility cards, an unfurled Social Card preview,
-/// HTML <-> Schema 1:1 parity checks, validation findings, a filterable collapsible Entity Graph,
+/// HTML and Schema 1:1 parity checks, validation findings, a filterable collapsible Entity Graph,
 /// raw JSON-LD script blocks, and international/discovery metadata.
 pub fn detail_schema_view(
     s: &State,
@@ -150,7 +151,7 @@ fn empty_schema_state(
     empty_body = empty_body.child(
         text(subtitle)
             .font(TY_BODY)
-            .color(with_alpha(p.muted, 0.84))
+            .color(rgba(p.muted))
             .grow(1.0)
             .shrink()
             .min_w(0.0)
@@ -229,378 +230,139 @@ fn is_block_expanded(s: &State, block: &JsonLdBlock) -> bool {
     }
 }
 
-fn badge_pill(label: impl Into<String>, bg: Color, border_c: Color, fg: Color) -> El {
-    el().px(6.5)
-        .py(2.0)
-        .radius(4.5)
-        .fill(bg)
-        .border(1.0, border_c)
-        .child(text(label.into()).font(TY_MONO_SM).color(fg).truncate())
-}
-
-fn eyebrow_badge(label: impl Into<String>, bg: Color, border_c: Color, fg: Color) -> El {
+/// Quiet tag for types and syntaxes: sunk plate, no outline.
+fn quiet_tag(label: impl Into<String>, fg: Rgba8, p: InkwakePalette) -> El {
     el().px(6.0)
         .py(2.0)
-        .radius(4.0)
-        .fill(bg)
-        .border(1.0, border_c)
-        .child(text(label.into()).font(TY_EYEBROW).color(fg))
-}
-
-fn progress_bar(frac: f32, fill_color: Color, p: InkwakePalette) -> El {
-    let clamped = frac.clamp(0.0, 1.0);
-    if clamped <= 0.001 {
-        return row()
-            .w_full()
-            .h(6.0)
-            .radius(3.0)
-            .fill(rgba(p.sunk))
-            .child(el().grow(1.0).h_full());
-    }
-    let filled = clamped.max(0.04);
-    let rest = (1.0 - filled).max(0.0);
-    row()
-        .w_full()
-        .h(6.0)
-        .radius(3.0)
+        .radius(5.0)
         .fill(rgba(p.sunk))
-        .child(el().grow(filled).h_full().radius(3.0).fill(fill_color))
-        .child(el().grow(rest).h_full())
+        .child(text(label.into()).font(TY_MONO_SM).color(rgba(fg)).truncate())
 }
 
-struct KpiTileSpec {
-    key: &'static str,
-    eyebrow: &'static str,
-    big_num: String,
-    big_color: Color,
-    pill_label: String,
-    pill_bg: Color,
-    pill_border: Color,
-    pill_fg: Color,
-    bar_frac: f32,
-    bar_color: Color,
-    footer: String,
+/// One muted line for an empty list.
+fn quiet_line(msg: impl Into<String>, p: InkwakePalette) -> El {
+    text(msg.into())
+        .font(TY_MONO_SM)
+        .color(rgba(p.muted))
+        .w_full()
+        .wrap()
 }
 
-fn kpi_tile(spec: KpiTileSpec, dark: bool, p: InkwakePalette) -> El {
-    col()
-        .key(spec.key)
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .padding(12.0)
-        .gap(6.0)
-        .radius(10.0)
-        .fill(rgba(p.panel))
-        .border(1.2, with_alpha(p.line, if dark { 0.34 } else { 0.20 }))
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .gap(6.0)
-                .child(
-                    text(spec.eyebrow)
-                        .font(TY_EYEBROW)
-                        .color(with_alpha(p.muted, 0.80)),
-                )
-                .child(badge_pill(
-                    spec.pill_label,
-                    spec.pill_bg,
-                    spec.pill_border,
-                    spec.pill_fg,
-                )),
-        )
-        .child(
-            text(spec.big_num)
-                .font(TY_HERO)
-                .color(spec.big_color)
-                .w_full()
-                .truncate(),
-        )
-        .child(progress_bar(spec.bar_frac, spec.bar_color, p))
-        .child(
-            text(spec.footer)
-                .font(TY_MONO_SM)
-                .color(with_alpha(p.muted, 0.78))
-                .w_full()
-                .wrap(),
-        )
-}
-
-/// Row 1: 4-Card KPI Strip (4-up on Wide/Desktop, 2x2 on Medium, stacked on Compact).
+/// Four figures on top: health, rich results, social cards, and parity.
 fn schema_metrics_strip(
     s: &State,
     sd: &StructuredDataAnalysis,
     p: InkwakePalette,
     vp: ViewportLayout,
 ) -> El {
-    let soft_border = with_alpha(p.line_soft, if s.dark { 0.34 } else { 0.42 });
-
-    // 1. SCHEMA HEALTH
-    let health_color = if sd.health_score >= 80 {
-        rgba(p.good)
-    } else if sd.health_score >= 55 {
-        rgba(p.warn)
-    } else {
-        rgba(p.coral)
-    };
-    let (h_pill, h_bg, h_bdr, h_fg) = if sd.syntax_error_count > 0 {
-        (
-            format!("{} syntax err", sd.syntax_error_count),
-            rgba(p.coral_soft),
-            with_alpha(p.coral, 0.60),
-            rgba(p.coral),
-        )
-    } else {
-        (
-            format!("{} entities", sd.entities.len()),
-            rgba(p.sunk),
-            soft_border,
-            rgba(p.ink2),
-        )
-    };
-    let c_health = kpi_tile(
-        KpiTileSpec {
-            key: "schema-metric-health",
-            eyebrow: "SCHEMA HEALTH",
-            big_num: format!("{}/100", sd.health_score),
-            big_color: health_color,
-            pill_label: h_pill,
-            pill_bg: h_bg,
-            pill_border: h_bdr,
-            pill_fg: h_fg,
-            bar_frac: f32::from(sd.health_score) / 100.0,
-            bar_color: health_color,
-            footer: format!(
-                "{} JSON-LD · {} Micro · {} RDFa",
-                sd.json_ld_count, sd.microdata_count, sd.rdfa_count
-            ),
+    let mut kinds: Vec<String> = [
+        (sd.json_ld_count, "JSON-LD"),
+        (sd.microdata_count, "Microdata"),
+        (sd.rdfa_count, "RDFa"),
+    ]
+    .iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, label)| format!("{n} {label}"))
+    .collect();
+    if sd.syntax_error_count > 0 {
+        kinds.insert(0, format!("{} syntax err", sd.syntax_error_count));
+    }
+    if kinds.is_empty() {
+        kinds.push("No entities".to_owned());
+    }
+    let c_health = strip_cell(
+        "schema-metric-health",
+        "SCHEMA HEALTH",
+        format!("{}/100", sd.health_score),
+        kinds.join(" · "),
+        if sd.health_score < 55 || sd.syntax_error_count > 0 {
+            Some(p.coral)
+        } else if sd.health_score < 80 {
+            Some(p.warn)
+        } else {
+            None
         },
-        s.dark,
         p,
     );
 
-    // 2. RICH RESULTS
     let total_rich = sd.rich_results.len();
-    let eligible_rich = sd.eligible_rich_count();
-    let incomplete_rich = total_rich.saturating_sub(eligible_rich);
-    let (rich_big_c, rich_bar_c) = if total_rich == 0 {
-        (with_alpha(p.muted, 0.82), with_alpha(p.muted, 0.45))
-    } else if incomplete_rich == 0 {
-        (rgba(p.good), rgba(p.good))
-    } else if eligible_rich > 0 {
-        (rgba(p.warn), rgba(p.warn))
-    } else {
-        (rgba(p.coral), rgba(p.coral))
-    };
-    let (r_pill, r_bg, r_bdr, r_fg) = if incomplete_rich > 0 {
-        (
-            format!("{incomplete_rich} need fields"),
-            rgba(p.warn_soft),
-            with_alpha(p.warn, 0.58),
-            rgba(p.warn),
-        )
-    } else if total_rich > 0 {
-        (
-            "All valid".to_owned(),
-            rgba(p.good_soft),
-            with_alpha(p.good, 0.55),
-            rgba(p.good),
-        )
-    } else {
-        (
-            "None".to_owned(),
-            rgba(p.sunk),
-            soft_border,
-            with_alpha(p.muted, 0.80),
-        )
-    };
-    let rich_frac = if total_rich == 0 {
-        0.0
-    } else {
-        eligible_rich as f32 / total_rich as f32
-    };
-    let c_rich = kpi_tile(
-        KpiTileSpec {
-            key: "schema-metric-rich",
-            eyebrow: "RICH RESULTS",
-            big_num: format!("{eligible_rich} eligible"),
-            big_color: rich_big_c,
-            pill_label: r_pill,
-            pill_bg: r_bg,
-            pill_border: r_bdr,
-            pill_fg: r_fg,
-            bar_frac: rich_frac,
-            bar_color: rich_bar_c,
-            footer: format!(
-                "{total_rich} rich feature{} detected",
-                if total_rich == 1 { "" } else { "s" }
-            ),
+    let eligible = sd.eligible_rich_count();
+    let incomplete = total_rich.saturating_sub(eligible);
+    let c_rich = strip_cell(
+        "schema-metric-rich",
+        "RICH RESULTS",
+        format!("{eligible}/{total_rich}"),
+        if total_rich == 0 {
+            "No features detected".to_owned()
+        } else if incomplete > 0 {
+            format!("eligible · {incomplete} need fields")
+        } else {
+            "eligible".to_owned()
         },
-        s.dark,
+        (incomplete > 0).then_some(p.warn),
         p,
     );
 
-    // 3. SOCIAL CARDS
     let soc = &sd.social;
-    let pct = soc.card_completeness_pct;
     let rel_img = (soc.og_image.is_some() && !soc.og_image_is_absolute)
         || (soc.twitter_image.is_some() && !soc.twitter_image_is_absolute);
-    let soc_color = if pct >= 80 && !rel_img {
-        rgba(p.good)
-    } else if pct >= 40 || rel_img {
-        rgba(p.warn)
+    let missing: Vec<&str> = [
+        (soc.og_title.is_none(), "title"),
+        (soc.og_description.is_none(), "description"),
+        (soc.og_image.is_none(), "image"),
+        (soc.twitter_card.is_none(), "card"),
+    ]
+    .iter()
+    .filter(|(gone, _)| *gone)
+    .map(|(_, name)| *name)
+    .collect();
+    let social_sub = if rel_img {
+        "Image URL is relative".to_owned()
+    } else if missing.is_empty() {
+        "Title, text, image, card set".to_owned()
     } else {
-        rgba(p.coral)
+        format!("No {}", missing.join(", "))
     };
-    let (s_pill, s_bg, s_bdr, s_fg) = if rel_img {
-        (
-            "Img relative".to_owned(),
-            rgba(p.warn_soft),
-            with_alpha(p.warn, 0.60),
-            rgba(p.warn),
-        )
-    } else if let Some(card) = soc.twitter_card.as_deref().filter(|c| !c.trim().is_empty()) {
-        let short_card = if card == "summary_large_image" {
-            "large_image".to_owned()
+    let c_social = strip_cell(
+        "schema-metric-social",
+        "SOCIAL CARDS",
+        format!("{}%", soc.card_completeness_pct),
+        social_sub,
+        if soc.card_completeness_pct < 40 && !rel_img {
+            Some(p.coral)
+        } else if soc.card_completeness_pct < 80 || rel_img {
+            Some(p.warn)
         } else {
-            card.to_owned()
-        };
-        (
-            short_card,
-            rgba(p.sea_soft),
-            with_alpha(p.sea, 0.50),
-            rgba(p.sea),
-        )
-    } else {
-        (
-            "OG + X".to_owned(),
-            rgba(p.sunk),
-            soft_border,
-            with_alpha(p.muted, 0.82),
-        )
-    };
-    let flag = |ok: bool| if ok { "ok" } else { "miss" };
-    let soc_footer = format!(
-        "title:{} · desc:{} · img:{} · card:{}",
-        flag(soc.og_title.is_some()),
-        flag(soc.og_description.is_some()),
-        flag(soc.og_image.is_some()),
-        flag(soc.twitter_card.is_some()),
-    );
-    let c_social = kpi_tile(
-        KpiTileSpec {
-            key: "schema-metric-social",
-            eyebrow: "SOCIAL CARDS",
-            big_num: format!("{pct}%"),
-            big_color: soc_color,
-            pill_label: s_pill,
-            pill_bg: s_bg,
-            pill_border: s_bdr,
-            pill_fg: s_fg,
-            bar_frac: f32::from(pct) / 100.0,
-            bar_color: soc_color,
-            footer: soc_footer,
+            None
         },
-        s.dark,
         p,
     );
 
-    // 4. PARITY & DISCOVERY
     let total_parity = sd.parity_checks.len();
-    let matched_parity = sd.parity_checks.iter().filter(|c| c.matched).count();
-    let mismatches = total_parity.saturating_sub(matched_parity);
+    let matched = sd.parity_checks.iter().filter(|c| c.matched).count();
+    let mismatches = total_parity.saturating_sub(matched);
     let hreflang_n = sd.discovery.hreflang_links.len();
-    let feeds_n = sd.discovery.feeds.len();
-    let lang_str = sd.discovery.lang_attr.as_deref().unwrap_or("-");
-
-    let (p_big, p_big_c, p_frac, p_bar_c) = if total_parity > 0 {
-        let col_c = if mismatches > 0 {
-            rgba(p.coral)
+    let lang = sd.discovery.lang_attr.as_deref().unwrap_or("not set");
+    let c_parity = strip_cell(
+        "schema-metric-parity",
+        "HTML PARITY",
+        format!("{matched}/{total_parity}"),
+        if mismatches > 0 {
+            format!("{mismatches} differ · lang {lang}")
         } else {
-            rgba(p.good)
-        };
-        (
-            format!("{matched_parity}/{total_parity}"),
-            col_c,
-            matched_parity as f32 / total_parity as f32,
-            col_c,
-        )
-    } else {
-        (
-            format!("{hreflang_n} langs"),
-            rgba(p.ink),
-            if hreflang_n > 0 { 1.0 } else { 0.0 },
-            rgba(p.sea),
-        )
-    };
-    let (p_pill, p_bg, p_bdr, p_fg) = if mismatches > 0 {
-        (
-            format!("{mismatches} drift"),
-            rgba(p.coral_soft),
-            with_alpha(p.coral, 0.62),
-            rgba(p.coral),
-        )
-    } else if total_parity > 0 {
-        (
-            "1:1 Match".to_owned(),
-            rgba(p.good_soft),
-            with_alpha(p.good, 0.55),
-            rgba(p.good),
-        )
-    } else {
-        (
-            "Discovery".to_owned(),
-            rgba(p.sunk),
-            soft_border,
-            with_alpha(p.muted, 0.80),
-        )
-    };
-    let c_parity = kpi_tile(
-        KpiTileSpec {
-            key: "schema-metric-parity",
-            eyebrow: "PARITY & DISCOVERY",
-            big_num: p_big,
-            big_color: p_big_c,
-            pill_label: p_pill,
-            pill_bg: p_bg,
-            pill_border: p_bdr,
-            pill_fg: p_fg,
-            bar_frac: p_frac,
-            bar_color: p_bar_c,
-            footer: format!("{hreflang_n} hreflang · {feeds_n} feeds · lang:{lang_str}"),
+            format!("lang {lang} · {hreflang_n} hreflang")
         },
-        s.dark,
+        (mismatches > 0).then_some(p.coral),
         p,
     );
 
-    if vp.width >= 1020.0 {
-        row()
-            .key("schema-metrics-strip")
-            .w_full()
-            .gap(10.0)
-            .child(c_health)
-            .child(c_rich)
-            .child(c_social)
-            .child(c_parity)
-    } else if vp.width >= 620.0 {
-        col()
-            .key("schema-metrics-strip")
-            .w_full()
-            .gap(10.0)
-            .child(row().w_full().gap(10.0).child(c_health).child(c_rich))
-            .child(row().w_full().gap(10.0).child(c_social).child(c_parity))
-    } else {
-        col()
-            .key("schema-metrics-strip")
-            .w_full()
-            .gap(8.0)
-            .child(c_health)
-            .child(c_rich)
-            .child(c_social)
-            .child(c_parity)
-    }
+    hub_strip(
+        "schema-metrics-strip",
+        [c_health, c_rich, c_social, c_parity],
+        vp,
+        s.dark,
+        p,
+    )
 }
 
 /// Row 2 Left Card: Rich Result Eligibility.
@@ -624,17 +386,14 @@ fn rich_results_card(
         pane,
     );
 
-    let mut body = col().w_full().gap(7.0);
+    let mut body = col().w_full().gap(1.0);
 
     if sd.rich_results.is_empty() {
         if sd.entities.is_empty() {
             body = body.child(
                 col()
                     .w_full()
-                    .padding(11.0)
                     .gap(4.0)
-                    .radius(8.0)
-                    .fill(rgba(p.sunk))
                     .child(
                         text("No Schema.org structured data detected on this page.")
                             .font(TY_LABEL)
@@ -645,7 +404,7 @@ fn rich_results_card(
                     .child(
                         text("Add JSON-LD for Article, Product, SoftwareApplication, FAQPage, or BreadcrumbList to unlock Rich Result eligibility.")
                             .font(TY_MONO_SM)
-                            .color(with_alpha(p.muted, 0.80))
+                            .color(rgba(p.muted))
                             .w_full()
                             .wrap(),
                     ),
@@ -660,12 +419,7 @@ fn rich_results_card(
             let mut chips = row().w_full().gap(5.0).center_y();
             for (idx, ty) in seen_types.iter().take(6).enumerate() {
                 chips = chips.child(
-                    badge_pill(
-                        ty.clone(),
-                        rgba(p.panel),
-                        with_alpha(p.line_soft, 0.45),
-                        rgba(p.ink2),
-                    )
+                    quiet_tag(ty.clone(), p.ink2, p)
                     .key(format!("non-rich-type-{idx}")),
                 );
             }
@@ -673,10 +427,7 @@ fn rich_results_card(
             body = body.child(
                 col()
                     .w_full()
-                    .padding(11.0)
                     .gap(7.0)
-                    .radius(8.0)
-                    .fill(rgba(p.sunk))
                     .child(
                         text("Detected entities do not map to a Rich Result feature yet:")
                             .font(TY_LABEL)
@@ -688,7 +439,7 @@ fn rich_results_card(
                     .child(
                         text("Rich Result validators check Article, Product, SoftwareApplication, FAQPage, HowTo, Event, Recipe, JobPosting, Organization, WebSite, and BreadcrumbList.")
                             .font(TY_MONO_SM)
-                            .color(with_alpha(p.muted, 0.78))
+                            .color(rgba(p.muted))
                             .w_full()
                             .wrap(),
                     ),
@@ -696,27 +447,22 @@ fn rich_results_card(
         }
     } else if filtered.matching_row_indices.is_empty() {
         body = body.child(
-            el().w_full()
-                .padding(11.0)
-                .radius(8.0)
-                .fill(rgba(p.sunk))
-                .child(
-                    text("No rich result features match the active column filters.")
-                        .font(TY_MONO_SM)
-                        .color(rgba(p.muted)),
-                ),
+            quiet_line("No rich result features match the active column filters.", p),
         );
     } else {
-        for &orig_idx in &filtered.matching_row_indices {
+        for (display_idx, &orig_idx) in filtered.matching_row_indices.iter().enumerate() {
             let Some(rr) = sd.rich_results.get(orig_idx) else {
                 continue;
             };
+            if display_idx > 0 {
+                body = body.child(list_rule(p));
+            }
             body = body.child(rich_result_item_card(s, sd, orig_idx, rr, p));
         }
     }
 
     let summary_color = if total == 0 {
-        with_alpha(p.muted, 0.78)
+        rgba(p.muted)
     } else if eligible == total {
         rgba(p.good)
     } else {
@@ -799,27 +545,12 @@ fn rich_result_item_card(
     rr: &RichResultEligibility,
     p: InkwakePalette,
 ) -> El {
-    let (status_lbl, st_bg, st_bdr, st_fg) = if rr.eligible {
-        (
-            "ELIGIBLE",
-            rgba(p.good_soft),
-            with_alpha(p.good, 0.60),
-            rgba(p.good),
-        )
+    let (tone, tone_soft, status) = if rr.eligible {
+        (p.good, p.good_soft, "ELIGIBLE")
     } else if !rr.invalid_fields.is_empty() {
-        (
-            "INVALID",
-            rgba(p.coral_soft),
-            with_alpha(p.coral, 0.65),
-            rgba(p.coral),
-        )
+        (p.coral, p.coral_soft, "INVALID")
     } else {
-        (
-            "INCOMPLETE",
-            rgba(p.warn_soft),
-            with_alpha(p.warn, 0.62),
-            rgba(p.warn),
-        )
+        (p.warn, p.warn_soft, "INCOMPLETE")
     };
 
     let matched = sd
@@ -827,151 +558,98 @@ fn rich_result_item_card(
         .iter()
         .enumerate()
         .find(|(_, e)| e.id == rr.entity_id);
-    let req_rec_txt = matched.and_then(|(_, e)| {
-        if e.required_total > 0 || e.recommended_total > 0 {
-            Some(format!(
+    let counters = matched.and_then(|(_, e)| {
+        (e.required_total > 0 || e.recommended_total > 0).then(|| {
+            format!(
                 "{}/{} req · {}/{} rec",
                 e.required_present, e.required_total, e.recommended_present, e.recommended_total
-            ))
-        } else {
-            None
-        }
+            )
+        })
     });
     let default_exp = matched.is_some_and(|(eidx, e)| entity_default_expanded(s, eidx, e));
     let target_entity_id = rr.entity_id.clone();
 
-    let mut header = row()
+    let mut head = row()
         .w_full()
-        .center_y()
-        .justify_between()
         .gap(8.0)
+        .center_y()
+        .child(el().size(8.0, 8.0).radius(4.0).fill(rgba(tone)))
         .child(
-            row()
-                .gap(6.0)
-                .center_y()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .child(eyebrow_badge(status_lbl, st_bg, st_bdr, st_fg))
-                .child(
-                    text(rr.feature.clone())
-                        .font(TY_LABEL)
-                        .color(rgba(p.ink))
-                        .truncate(),
-                )
-                .child(badge_pill(
-                    rr.schema_type.clone(),
-                    rgba(p.panel),
-                    with_alpha(p.line_soft, 0.45),
-                    rgba(p.sea),
-                )),
+            text(rr.feature.clone())
+                .font(TY_LABEL)
+                .color(rgba(p.ink))
+                .truncate(),
         );
-
-    let mut right_meta = row().gap(6.0).center_y();
-    if let Some(counters) = req_rec_txt {
-        right_meta = right_meta.child(
-            text(counters)
-                .font(TY_MONO_SM)
-                .color(with_alpha(p.muted, 0.80)),
-        );
+    if rr.schema_type != rr.feature {
+        head = head.child(quiet_tag(rr.schema_type.clone(), p.ink2, p));
     }
-    right_meta = right_meta.child(
-        text("Inspect ->")
-            .font(TY_MONO_SM)
-            .color(rgba(p.sea)),
-    );
-    header = header.child(right_meta);
+    head = head
+        .child(spacer())
+        .child(small_tag(status.to_owned(), tone, tone_soft))
+        .child(jump_label("Inspect", p));
+
+    let mut lines: Vec<(String, Color)> = Vec::new();
+    if !rr.missing_required.is_empty() {
+        lines.push((
+            format!("Missing required: {}", rr.missing_required.join(", ")),
+            rgba(p.coral),
+        ));
+    }
+    for inv in &rr.invalid_fields {
+        lines.push((format!("Invalid: {inv}"), rgba(p.coral)));
+    }
+    if !rr.missing_recommended.is_empty() {
+        lines.push((
+            format!("Missing recommended: {}", rr.missing_recommended.join(", ")),
+            rgba(p.warn),
+        ));
+    }
+    if lines.is_empty() && rr.eligible {
+        lines.push(("All fields present".to_owned(), rgba(p.muted)));
+    }
+    if let Some(counters) = counters {
+        match lines.last_mut() {
+            Some((line, color)) if *color == rgba(p.muted) => {
+                line.push_str(" · ");
+                line.push_str(&counters);
+            }
+            _ => lines.push((counters, rgba(p.muted))),
+        }
+    }
 
     let mut inner = col()
         .key(format!("schema-rich-card-{idx}"))
         .role("button")
-        .label(format!("Inspect {} ({}) entity below", rr.feature, rr.schema_type))
+        .label(format!(
+            "Inspect {} ({}) entity below",
+            rr.feature, rr.schema_type
+        ))
         .focusable(true)
         .cursor(Cursor::Pointer)
         .w_full()
-        .padding(10.0)
-        .gap(6.0)
-        .radius(8.0)
-        .fill(rgba(p.sunk))
-        .border(
-            1.0,
-            if !rr.eligible {
-                st_bdr
-            } else {
-                with_alpha(p.line, if s.dark { 0.24 } else { 0.14 })
-            },
-        )
+        .px(6.0)
+        .py(8.0)
+        .gap(3.0)
+        .radius(6.0)
         .hover_fill(rgba(p.sea_soft))
         .on_press(move |s: &mut State| {
             s.focus_schema_entity(&target_entity_id, default_exp);
         })
-        .child(header);
-
-    if !rr.missing_required.is_empty() {
-        for (cidx, chunk) in rr.missing_required.chunks(4).enumerate() {
-            let mut r = row()
-                .key(format!("rich-mreq-{idx}-{cidx}"))
-                .w_full()
-                .gap(5.0)
-                .center_y();
-            for field in chunk {
-                r = r.child(badge_pill(
-                    format!("- {field}"),
-                    rgba(p.coral_soft),
-                    with_alpha(p.coral, 0.55),
-                    rgba(p.coral),
-                ));
-            }
-            r = r.child(spacer());
-            inner = inner.child(r);
-        }
-    }
-
-    if !rr.missing_recommended.is_empty() {
-        for (cidx, chunk) in rr.missing_recommended.chunks(4).enumerate() {
-            let mut r = row()
-                .key(format!("rich-mrec-{idx}-{cidx}"))
-                .w_full()
-                .gap(5.0)
-                .center_y();
-            for field in chunk {
-                r = r.child(badge_pill(
-                    format!("rec: {field}"),
-                    rgba(p.warn_soft),
-                    with_alpha(p.warn, 0.42),
-                    rgba(p.warn),
-                ));
-            }
-            r = r.child(spacer());
-            inner = inner.child(r);
-        }
-    }
-
-    if !rr.invalid_fields.is_empty() {
-        for (iidx, inv) in rr.invalid_fields.iter().enumerate() {
-            inner = inner.child(
-                text(format!("Invalid: {inv}"))
-                    .key(format!("rich-inv-{idx}-{iidx}"))
-                    .font(TY_MONO_SM)
-                    .color(rgba(p.coral))
-                    .w_full()
-                    .wrap(),
-            );
-        }
-    }
-
-    if rr.eligible && rr.missing_recommended.is_empty() && rr.invalid_fields.is_empty() {
+        .child(head);
+    for (line, color) in lines {
         inner = inner.child(
-            text("All required and recommended fields present.")
+            text(line)
                 .font(TY_MONO_SM)
-                .color(with_alpha(p.good, 0.88)),
+                .color(color)
+                .w_full()
+                .pl(16.0)
+                .wrap(),
         );
     }
-
     inner
 }
 
-/// Row 2 Right Card: Live Unfurled Social Share Preview + HTML <-> Schema 1:1 Parity Matrix.
+/// Row 2 Right Card: Live Unfurled Social Share Preview + HTML and Schema 1:1 Parity Matrix.
 fn social_and_parity_card(
     s: &State,
     sd: &StructuredDataAnalysis,
@@ -995,54 +673,44 @@ fn social_and_parity_card(
         .or(soc.twitter_description.as_deref())
         .unwrap_or("No og:description or twitter:description tag found on this page.");
 
-    let (img_text, img_badge_lbl, img_bg, img_bdr, img_fg) = match soc.og_image.as_deref() {
+    let (img_text, img_label, img_tone, img_soft) = match soc.og_image.as_deref() {
         Some(url) if soc.og_image_is_absolute => (
             url.to_owned(),
-            "ABS OK",
-            rgba(p.good_soft),
-            with_alpha(p.good, 0.55),
-            rgba(p.good),
+            "ABSOLUTE",
+            p.good,
+            p.good_soft,
         ),
         Some(url) => (
             url.to_owned(),
             "RELATIVE URL",
-            rgba(p.coral_soft),
-            with_alpha(p.coral, 0.65),
-            rgba(p.coral),
+            p.coral,
+            p.coral_soft,
         ),
         None => match soc.twitter_image.as_deref() {
             Some(url) if soc.twitter_image_is_absolute => (
                 format!("twitter:image {url}"),
-                "ABS OK",
-                rgba(p.good_soft),
-                with_alpha(p.good, 0.55),
-                rgba(p.good),
+                "ABSOLUTE",
+            p.good,
+            p.good_soft,
             ),
             Some(url) => (
                 format!("twitter:image {url}"),
                 "RELATIVE URL",
-                rgba(p.coral_soft),
-                with_alpha(p.coral, 0.65),
-                rgba(p.coral),
+            p.coral,
+            p.coral_soft,
             ),
             None => (
                 "No og:image set".to_owned(),
                 "NO OG:IMAGE",
-                rgba(p.warn_soft),
-                with_alpha(p.warn, 0.55),
-                rgba(p.warn),
+            p.warn,
+            p.warn_soft,
             ),
         },
     };
 
     let tw_card_badge = match soc.twitter_card.as_deref() {
-        Some(c) => badge_pill(c, rgba(p.sea_soft), with_alpha(p.sea, 0.50), rgba(p.sea)),
-        None => badge_pill(
-            "no twitter:card",
-            rgba(p.warn_soft),
-            with_alpha(p.warn, 0.50),
-            rgba(p.warn),
-        ),
+        Some(c) => quiet_tag(c, p.ink2, p),
+        None => small_tag("no twitter:card".to_owned(), p.warn, p.warn_soft),
     };
 
     let mut meta_bits: Vec<String> = Vec::new();
@@ -1078,12 +746,12 @@ fn social_and_parity_card(
                 .child(
                     text(img_text)
                         .font(TY_MONO_SM)
-                        .color(with_alpha(p.muted, 0.85))
+                        .color(rgba(p.muted))
                         .grow(1.0)
                         .shrink()
                         .truncate(),
                 )
-                .child(eyebrow_badge(img_badge_lbl, img_bg, img_bdr, img_fg)),
+                .child(small_tag(img_label.to_owned(), img_tone, img_soft)),
         )
         .child(
             col()
@@ -1099,7 +767,7 @@ fn social_and_parity_card(
                         .child(
                             text(domain.to_ascii_uppercase())
                                 .font(TY_EYEBROW)
-                                .color(with_alpha(p.muted, 0.82))
+                                .color(rgba(p.muted))
                                 .truncate(),
                         )
                         .child(tw_card_badge),
@@ -1129,7 +797,7 @@ fn social_and_parity_card(
                         meta_bits.join(" · ")
                     })
                     .font(TY_MONO_SM)
-                    .color(with_alpha(p.muted, 0.76))
+                    .color(rgba(p.muted))
                     .w_full()
                     .truncate(),
                 ),
@@ -1140,7 +808,7 @@ fn social_and_parity_card(
     let mut parity_col = col()
         .key("schema-parity-matrix")
         .w_full()
-        .gap(6.0)
+        .gap(1.0)
         .child(
             row()
                 .w_full()
@@ -1148,9 +816,9 @@ fn social_and_parity_card(
                 .justify_between()
                 .gap(8.0)
                 .child(
-                    text("HTML <-> SCHEMA 1:1 PARITY")
+                    text("HTML AND SCHEMA SIDE BY SIDE")
                         .font(TY_EYEBROW)
-                        .color(with_alpha(p.muted, 0.82)),
+                        .color(rgba(p.muted)),
                 )
                 .child(
                     text(if total_p == 0 {
@@ -1164,7 +832,7 @@ fn social_and_parity_card(
                     } else if total_p > 0 {
                         rgba(p.good)
                     } else {
-                        with_alpha(p.muted, 0.76)
+                        rgba(p.muted)
                     }),
                 ),
         );
@@ -1173,11 +841,14 @@ fn social_and_parity_card(
         parity_col = parity_col.child(
             text("No cross-checked HTML vs Schema fields on this page.")
                 .font(TY_MONO_SM)
-                .color(with_alpha(p.muted, 0.76)),
+                .color(rgba(p.muted)),
         );
     } else {
         for (idx, chk) in sd.parity_checks.iter().enumerate() {
-            parity_col = parity_col.child(parity_check_row(idx, chk, s.dark, p, vp));
+            if idx > 0 {
+                parity_col = parity_col.child(list_rule(p));
+            }
+            parity_col = parity_col.child(parity_check_row(idx, chk, p, vp));
         }
     }
 
@@ -1210,118 +881,85 @@ fn social_and_parity_card(
 fn parity_check_row(
     idx: usize,
     chk: &SchemaParityCheck,
-    dark: bool,
     p: InkwakePalette,
     vp: ViewportLayout,
 ) -> El {
-    let (pill_lbl, bg, bdr, fg) = if chk.matched {
-        (
-            "MATCH",
-            rgba(p.good_soft),
-            with_alpha(p.good, 0.55),
-            rgba(p.good),
-        )
+    let (tone, tone_soft, status) = if chk.matched {
+        (p.good, p.good_soft, "MATCH")
     } else {
-        (
-            "MISMATCH",
-            rgba(p.coral_soft),
-            with_alpha(p.coral, 0.65),
-            rgba(p.coral),
-        )
+        (p.coral, p.coral_soft, "MISMATCH")
     };
 
-    let schema_val = col()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .px(7.0)
-        .py(4.0)
-        .radius(5.0)
-        .fill(rgba(p.panel))
-        .child(
-            text(format!("Schema: {}", truncate_chars(&chk.schema_value, 84)))
-                .font(TY_MONO_SM)
-                .color(rgba(p.ink2))
-                .w_full()
-                .truncate(),
-        );
-    let html_val = col()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .px(7.0)
-        .py(4.0)
-        .radius(5.0)
-        .fill(rgba(p.panel))
-        .child(
-            text(format!("HTML: {}", truncate_chars(&chk.html_value, 84)))
-                .font(TY_MONO_SM)
-                .color(with_alpha(p.muted, 0.85))
-                .w_full()
-                .truncate(),
-        );
-
-    let comparison = if vp.width >= 960.0 {
-        row().w_full().gap(6.0).child(schema_val).child(html_val)
+    let value = |name: &'static str, raw: &str| {
+        row()
+            .w(0.0)
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(6.0)
+            .center_y()
+            .child(text(name).font(TY_MONO_SM).color(rgba(p.muted)))
+            .child(
+                text(raw.to_owned())
+                    .font(TY_MONO_SM)
+                    .color(rgba(p.ink2))
+                    .grow(1.0)
+                    .shrink()
+                    .truncate(),
+            )
+    };
+    let schema_val = value("Schema", &chk.schema_value);
+    let html_val = value("HTML", &chk.html_value);
+    let values = if vp.width >= 960.0 {
+        row()
+            .w_full()
+            .pl(16.0)
+            .gap(12.0)
+            .child(schema_val)
+            .child(html_val)
     } else {
-        col().w_full().gap(4.0).child(schema_val).child(html_val)
+        col()
+            .w_full()
+            .pl(16.0)
+            .gap(2.0)
+            .child(schema_val.w_full())
+            .child(html_val.w_full())
     };
 
     col()
         .key(format!("schema-parity-{idx}"))
         .w_full()
-        .padding(8.5)
-        .gap(5.0)
-        .radius(7.0)
-        .fill(if chk.matched {
-            rgba(p.sunk)
-        } else {
-            rgba(p.coral_soft)
-        })
-        .border(
-            1.0,
-            if chk.matched {
-                with_alpha(p.line, if dark { 0.22 } else { 0.14 })
-            } else {
-                with_alpha(p.coral, 0.55)
-            },
-        )
+        .px(6.0)
+        .py(7.0)
+        .gap(3.0)
         .child(
             row()
                 .w_full()
+                .gap(8.0)
                 .center_y()
-                .justify_between()
-                .gap(6.0)
+                .child(el().size(8.0, 8.0).radius(4.0).fill(rgba(tone)))
                 .child(
-                    row()
-                        .gap(6.0)
-                        .center_y()
+                    text(chk.label.clone())
+                        .font(TY_LABEL)
+                        .color(rgba(p.ink))
                         .grow(1.0)
                         .shrink()
-                        .min_w(0.0)
-                        .child(eyebrow_badge(pill_lbl, bg, bdr, fg))
-                        .child(
-                            text(chk.label.clone())
-                                .font(TY_LABEL)
-                                .color(rgba(p.ink))
-                                .grow(1.0)
-                                .shrink()
-                                .truncate(),
-                        ),
-                )
-                .child(
-                    text(chk.detail.clone())
-                        .font(TY_MONO_SM)
-                        .color(if chk.matched {
-                            with_alpha(p.muted, 0.80)
-                        } else {
-                            rgba(p.coral)
-                        })
-                        .max_w(220.0)
                         .truncate(),
-                ),
+                )
+                .child(small_tag(status.to_owned(), tone, tone_soft)),
         )
-        .child(comparison)
+        .child(values)
+        .child(
+            text(chk.detail.clone())
+                .font(TY_MONO_SM)
+                .color(if chk.matched {
+                    rgba(p.muted)
+                } else {
+                    rgba(p.coral)
+                })
+                .w_full()
+                .pl(16.0)
+                .truncate(),
+        )
 }
 
 /// Row 3: Validation & Parity Findings Card.
@@ -1358,7 +996,7 @@ fn findings_card(
         rgba(p.good)
     };
 
-    let mut list = col().w_full().gap(6.0);
+    let mut list = col().w_full().gap(1.0);
     if sd.findings.is_empty() {
         let mut clean_strip = row()
             .key("schema-findings-clean")
@@ -1409,22 +1047,17 @@ fn findings_card(
 
         if display_indices.is_empty() {
             list = list.child(
-                el().w_full()
-                    .padding(11.0)
-                    .radius(8.0)
-                    .fill(rgba(p.sunk))
-                    .child(
-                        text("No validation findings match the active column filters.")
-                            .font(TY_MONO_SM)
-                            .color(rgba(p.muted)),
-                    ),
+                quiet_line("No validation findings match the active column filters.", p),
             );
         } else {
-            for orig_idx in display_indices {
+            for (display_idx, orig_idx) in display_indices.into_iter().enumerate() {
                 let Some(f) = sd.findings.get(orig_idx) else {
                     continue;
                 };
-                list = list.child(finding_row(orig_idx, f, s.dark, p));
+                if display_idx > 0 {
+                    list = list.child(list_rule(p));
+                }
+                list = list.child(finding_row(orig_idx, f, p));
             }
         }
     }
@@ -1489,91 +1122,51 @@ fn findings_card(
     card.child(list)
 }
 
-fn finding_row(idx: usize, f: &SchemaFinding, dark: bool, p: InkwakePalette) -> El {
-    let (sev_lbl, bg, bdr, fg) = match f.severity {
-        SchemaSeverity::Error => (
-            "ERROR",
-            rgba(p.coral_soft),
-            with_alpha(p.coral, if dark { 0.62 } else { 0.48 }),
-            rgba(p.coral),
-        ),
-        SchemaSeverity::Warning => (
-            "WARN",
-            rgba(p.warn_soft),
-            with_alpha(p.warn, if dark { 0.55 } else { 0.42 }),
-            rgba(p.warn),
-        ),
-        SchemaSeverity::Info => (
-            "INFO",
-            rgba(p.sea_soft),
-            with_alpha(p.sea, if dark { 0.50 } else { 0.38 }),
-            rgba(p.sea),
-        ),
+fn finding_row(idx: usize, f: &SchemaFinding, p: InkwakePalette) -> El {
+    let (tone, tone_soft, severity) = match f.severity {
+        SchemaSeverity::Error => (p.coral, p.coral_soft, "ERROR"),
+        SchemaSeverity::Warning => (p.warn, p.warn_soft, "WARN"),
+        SchemaSeverity::Info => (p.sea, p.sea_soft, "INFO"),
     };
 
-    let mut chips = row()
-        .gap(5.0)
-        .center_y()
-        .child(eyebrow_badge(sev_lbl, rgba(p.panel), bdr, fg))
-        .child(eyebrow_badge(
-            f.category.to_ascii_uppercase(),
-            rgba(p.panel),
-            with_alpha(p.line_soft, 0.45),
-            with_alpha(p.muted, 0.85),
-        ));
-
+    let mut meta = f.category.clone();
     if let Some(et) = f.entity_type.as_deref() {
-        chips = chips.child(badge_pill(
-            et,
-            rgba(p.panel),
-            with_alpha(p.sea, 0.40),
-            rgba(p.sea),
-        ));
+        meta = format!("{meta} · {et}");
     }
-
-    let mut text_col = col()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(3.0)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(chips)
-                .child(
-                    text(f.message.clone())
-                        .font(TY_LABEL)
-                        .color(rgba(p.ink))
-                        .grow(1.0)
-                        .shrink()
-                        .wrap(),
-                ),
-        );
-
     if !f.remediation.trim().is_empty() {
-        text_col = text_col.child(
-            text(format!("Fix: {}", f.remediation.trim()))
-                .font(TY_MONO_SM)
-                .color(rgba(p.ink2))
-                .w_full()
-                .wrap(),
-        );
+        meta = format!("{meta} · Fix: {}", f.remediation.trim());
     }
 
     row()
         .key(format!("schema-finding-{idx}"))
         .w_full()
-        .px(10.0)
-        .py(8.5)
-        .gap(9.0)
+        .px(6.0)
+        .py(8.0)
+        .gap(10.0)
         .center_y()
-        .radius(8.0)
-        .fill(bg)
-        .border(1.0, bdr)
-        .child(el().w(3.5).h(26.0).radius(2.0).fill(fg))
-        .child(text_col)
+        .child(el().size(8.0, 8.0).radius(4.0).fill(rgba(tone)))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(f.message.clone())
+                        .font(TY_LABEL)
+                        .color(rgba(p.ink))
+                        .w_full()
+                        .wrap(),
+                )
+                .child(
+                    text(meta)
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.muted))
+                        .w_full()
+                        .wrap(),
+                ),
+        )
+        .child(small_tag(severity.to_owned(), tone, tone_soft))
 }
 
 fn entity_has_issues(ent: &SchemaEntity) -> bool {
@@ -1903,7 +1496,7 @@ fn entity_graph_card(
     };
 
     let visible_len = visible.len();
-    let mut list = col().w_full().gap(6.0);
+    let mut list = col().w_full().gap(1.0);
     if visible.is_empty() {
         let msg = if total_n == 0 {
             "No structured data entities extracted from this HTML snapshot."
@@ -1911,19 +1504,13 @@ fn entity_graph_card(
             "No entities match the selected filter."
         };
         list = list.child(
-            el().key("schema-entities-empty")
-                .w_full()
-                .padding(12.0)
-                .radius(8.0)
-                .fill(rgba(p.sunk))
-                .child(
-                    text(msg)
-                        .font(TY_MONO_SM)
-                        .color(with_alpha(p.muted, 0.80)),
-                ),
+            quiet_line(msg, p).key("schema-entities-empty"),
         );
     } else {
-        for (orig_idx, ent) in visible {
+        for (display_idx, (orig_idx, ent)) in visible.into_iter().enumerate() {
+            if display_idx > 0 {
+                list = list.child(list_rule(p));
+            }
             list = list.child(entity_card(s, orig_idx, ent, p, vp));
         }
     }
@@ -1958,34 +1545,14 @@ fn entity_card(
     vp: ViewportLayout,
 ) -> El {
     let expanded = is_entity_expanded(s, orig_idx, ent);
-    let indent = (f32::from(ent.depth) * 14.0).min(70.0);
+    let indent = (f32::from(ent.depth) * 18.0).min(72.0);
     let ent_id = ent.id.clone();
 
-    let (st_lbl, st_bg, st_bdr, st_fg) = match ent.status {
-        SchemaEntityStatus::Eligible => (
-            "Eligible",
-            rgba(p.good_soft),
-            with_alpha(p.good, 0.55),
-            rgba(p.good),
-        ),
-        SchemaEntityStatus::Warnings => (
-            "Warnings",
-            rgba(p.warn_soft),
-            with_alpha(p.warn, 0.55),
-            rgba(p.warn),
-        ),
-        SchemaEntityStatus::Invalid => (
-            "Invalid",
-            rgba(p.coral_soft),
-            with_alpha(p.coral, 0.62),
-            rgba(p.coral),
-        ),
-        SchemaEntityStatus::Informational => (
-            "Info",
-            rgba(p.panel),
-            with_alpha(p.line_soft, 0.45),
-            with_alpha(p.muted, 0.80),
-        ),
+    let status_tag = match ent.status {
+        SchemaEntityStatus::Eligible => Some(("ELIGIBLE", p.good, p.good_soft)),
+        SchemaEntityStatus::Warnings => Some(("WARN", p.warn, p.warn_soft)),
+        SchemaEntityStatus::Invalid => Some(("INVALID", p.coral, p.coral_soft)),
+        SchemaEntityStatus::Informational => None,
     };
 
     let extra_types: Vec<&str> = ent
@@ -2002,76 +1569,68 @@ fn entity_card(
     };
 
     let mut left = row()
-        .gap(6.0)
+        .gap(8.0)
         .center_y()
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .child(
-            text(if expanded { "v" } else { ">" })
-                .font(TY_MONO_SM)
-                .color(rgba(p.muted))
-                .w(12.0),
-        )
+        .child(icon_drawer_chevron(12.0, !expanded, rgba(p.muted)))
         .child(
             text(type_label)
                 .font(TY_LABEL)
                 .color(rgba(p.ink))
                 .truncate(),
-        )
-        .child(eyebrow_badge(
-            ent.syntax.label(),
-            rgba(p.panel),
-            with_alpha(p.sea, 0.42),
-            rgba(p.sea),
-        ));
+        );
+    if !vp.is_compact() {
+        left = left.child(quiet_tag(ent.syntax.label(), p.ink2, p));
+    }
 
     if let Some(pp) = ent.parent_property.as_deref() {
-        let lbl = if pp.starts_with("via ") {
-            pp.to_owned()
-        } else {
-            format!("via {pp}")
-        };
-        left = left.child(badge_pill(
-            lbl,
-            rgba(p.panel),
-            with_alpha(p.line_soft, 0.42),
-            with_alpha(p.muted, 0.85),
-        ));
+        let via = arrow_text(pp.strip_prefix("via ").unwrap_or(pp));
+        left = left.child(
+            text(format!("in {via}"))
+                .font(TY_MONO_SM)
+                .color(rgba(p.muted))
+                .shrink()
+                .truncate(),
+        );
     }
 
     if let Some(nid) = ent.node_id.as_deref()
         && vp.width >= 820.0
     {
         left = left.child(
-            text(format!("@id {}", truncate_chars(nid, 38)))
+            text(format!("@id {nid}"))
                 .font(TY_MONO_SM)
-                .color(with_alpha(p.muted, 0.72))
+                .color(rgba(p.muted))
+                .shrink()
                 .truncate(),
         );
     }
 
-    let mut right = row().gap(7.0).center_y();
-    if ent.required_total > 0 || ent.recommended_total > 0 {
-        right = right.child(
-            text(format!(
-                "{}/{} req · {}/{} rec",
-                ent.required_present,
-                ent.required_total,
-                ent.recommended_present,
-                ent.recommended_total
-            ))
-            .font(TY_MONO_SM)
-            .color(with_alpha(p.muted, 0.82)),
-        );
+    let counters = if ent.required_total > 0 || ent.recommended_total > 0 {
+        format!(
+            "{}/{} req · {}/{} rec",
+            ent.required_present,
+            ent.required_total,
+            ent.recommended_present,
+            ent.recommended_total
+        )
     } else {
-        right = right.child(
-            text(format!("{} props", ent.properties.len()))
-                .font(TY_MONO_SM)
-                .color(with_alpha(p.muted, 0.74)),
-        );
+        format!(
+            "{} prop{}",
+            ent.properties.len(),
+            if ent.properties.len() == 1 { "" } else { "s" }
+        )
+    };
+    let mut right = row().gap(8.0).center_y().child(
+        text(counters)
+            .font(TY_MONO_SM)
+            .color(rgba(p.muted)),
+    );
+    if let Some((label, tone, tone_soft)) = status_tag {
+        right = right.child(small_tag(label.to_owned(), tone, tone_soft));
     }
-    right = right.child(badge_pill(st_lbl, st_bg, st_bdr, st_fg));
 
     let header_btn = row()
         .key(format!("schema-entity-{}", ent.id))
@@ -2080,27 +1639,17 @@ fn entity_card(
         .focusable(true)
         .cursor(Cursor::Pointer)
         .w_full()
-        .px(10.0)
+        .px(6.0)
         .py(8.0)
         .gap(8.0)
         .center_y()
         .justify_between()
-        .radius(8.0)
+        .radius(6.0)
         .fill(if expanded {
             rgba(p.sea_soft)
         } else {
-            rgba(p.sunk)
+            Color::TRANSPARENT
         })
-        .border(
-            1.0,
-            if ent.status == SchemaEntityStatus::Invalid {
-                with_alpha(p.coral, 0.58)
-            } else if expanded {
-                with_alpha(p.sea, if s.dark { 0.62 } else { 0.50 })
-            } else {
-                with_alpha(p.line, if s.dark { 0.22 } else { 0.14 })
-            },
-        )
         .hover_fill(rgba(p.sea_soft))
         .on_press(move |s: &mut State| {
             s.toggle_schema_entity(&ent_id);
@@ -2109,63 +1658,31 @@ fn entity_card(
         .child(right);
 
     let mut card_stack = col()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(4.0)
+        .key(format!("schema-entity-wrap-{}", ent.id))
+        .w_full()
+        .pl(indent)
         .child(header_btn);
 
     if expanded {
         let mut props_col = col()
             .key(format!("schema-entity-body-{}", ent.id))
             .w_full()
-            .px(10.0)
-            .py(8.0)
-            .gap(4.0)
-            .radius(8.0)
-            .fill(rgba(p.sunk))
-            .border(
-                1.0,
-                with_alpha(p.line_soft, if s.dark { 0.30 } else { 0.38 }),
-            );
-
+            .pl(26.0)
+            .pr(6.0)
+            .py(4.0);
         if ent.properties.is_empty() {
-            props_col = props_col.child(
-                text("No properties extracted on this entity.")
-                    .font(TY_MONO_SM)
-                    .color(with_alpha(p.muted, 0.76)),
-            );
+            props_col = props_col.child(quiet_line("No properties extracted on this entity.", p));
         } else {
-            let divider = with_alpha(p.line_soft, 0.35);
             for (pidx, prop) in ent.properties.iter().enumerate() {
                 if pidx > 0 {
-                    props_col = props_col.child(el().w_full().h(1.0).fill(divider));
+                    props_col = props_col.child(list_rule(p));
                 }
                 props_col = props_col.child(property_row(&ent.id, pidx, prop, p, vp));
             }
         }
         card_stack = card_stack.child(props_col);
     }
-
-    if ent.depth > 0 {
-        row()
-            .key(format!("schema-entity-wrap-{}", ent.id))
-            .w_full()
-            .pl(indent)
-            .gap(8.0)
-            .child(
-                el().w(2.5)
-                    .min_h(32.0)
-                    .radius(2.0)
-                    .fill(with_alpha(p.sea, if s.dark { 0.45 } else { 0.32 })),
-            )
-            .child(card_stack)
-    } else {
-        col()
-            .key(format!("schema-entity-wrap-{}", ent.id))
-            .w_full()
-            .child(card_stack)
-    }
+    card_stack
 }
 
 fn property_row(
@@ -2175,220 +1692,167 @@ fn property_row(
     p: InkwakePalette,
     vp: ViewportLayout,
 ) -> El {
-    let (kind_lbl, k_bg, k_fg) = match prop.value_kind {
-        SchemaValueKind::Url => ("URL", rgba(p.sea_soft), rgba(p.sea)),
-        SchemaValueKind::Date => ("DATE", rgba(p.gold_soft), rgba(p.warn)),
-        SchemaValueKind::Number => ("NUM", rgba(p.good_soft), rgba(p.good)),
-        SchemaValueKind::Bool => ("BOOL", rgba(p.panel), rgba(p.ink2)),
-        SchemaValueKind::EntityRef => ("REF", rgba(p.sea_soft), rgba(p.sea)),
-        SchemaValueKind::List => ("LIST", rgba(p.panel), rgba(p.ink2)),
-        SchemaValueKind::Text => ("TEXT", rgba(p.panel), with_alpha(p.muted, 0.80)),
+    let kind = match prop.value_kind {
+        SchemaValueKind::Url => "URL",
+        SchemaValueKind::Date => "DATE",
+        SchemaValueKind::Number => "NUM",
+        SchemaValueKind::Bool => "BOOL",
+        SchemaValueKind::EntityRef => "REF",
+        SchemaValueKind::List => "LIST",
+        SchemaValueKind::Text => "TEXT",
+    };
+    let (value_color, tag) = match prop.status {
+        SchemaPropStatus::Error => (p.coral, Some(("ERROR", p.coral, p.coral_soft))),
+        SchemaPropStatus::Warning => (p.warn, Some(("WARN", p.warn, p.warn_soft))),
+        SchemaPropStatus::Ok => (p.ink2, None),
+    };
+
+    let value = text(truncate_chars(&prop.value_preview, 180))
+        .font(TY_MONO_SM)
+        .color(rgba(value_color))
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0);
+    // A long URL has no spaces to wrap at, so a narrow window cuts it instead.
+    let value = if vp.is_compact() && !prop.value_preview.contains(' ') {
+        value.truncate()
+    } else {
+        value.wrap()
     };
 
     let mut r = row()
         .key(format!("schema-prop-{entity_id}-{pidx}"))
         .w_full()
-        .py(3.5)
+        .py(5.0)
         .gap(8.0)
         .center_y()
         .child(
             text(prop.name.clone())
-                .font(TY_MONO)
+                .font(TY_MONO_SM)
                 .color(rgba(p.ink))
                 .w(if vp.is_compact() { 112.0 } else { 156.0 })
                 .truncate(),
         )
         .child(
-            el().w(44.0)
-                .py(1.5)
-                .center()
-                .radius(4.0)
-                .fill(k_bg)
-                .border(1.0, with_alpha(p.line_soft, 0.35))
-                .child(text(kind_lbl).font(TY_EYEBROW).color(k_fg)),
+            text(kind)
+                .font(TY_EYEBROW)
+                .color(rgba(p.muted))
+                .w(40.0),
         )
         .child(
-            text(truncate_chars(&prop.value_preview, 180))
-                .font(TY_MONO_SM)
-                .color(match prop.status {
-                    SchemaPropStatus::Error => rgba(p.coral),
-                    SchemaPropStatus::Warning => rgba(p.warn),
-                    SchemaPropStatus::Ok => rgba(p.ink2),
-                })
-                .grow(1.0)
-                .shrink()
-                .wrap(),
+            value,
         );
-
-    match prop.status {
-        SchemaPropStatus::Error => {
-            r = r.child(eyebrow_badge(
-                "ERR",
-                rgba(p.coral_soft),
-                with_alpha(p.coral, 0.60),
-                rgba(p.coral),
-            ));
-        }
-        SchemaPropStatus::Warning => {
-            r = r.child(eyebrow_badge(
-                "WARN",
-                rgba(p.warn_soft),
-                with_alpha(p.warn, 0.55),
-                rgba(p.warn),
-            ));
-        }
-        SchemaPropStatus::Ok => {}
+    if let Some((label, tone, tone_soft)) = tag {
+        r = r.child(small_tag(label.to_owned(), tone, tone_soft));
     }
     r
 }
 
 /// Row 5 Left Card: Raw JSON-LD Script Blocks.
 fn json_ld_blocks_card(s: &State, sd: &StructuredDataAnalysis, p: InkwakePalette) -> El {
-    let mut list = col().w_full().gap(6.0);
+    let mut list = col().w_full().gap(1.0);
     if sd.json_ld_blocks.is_empty() {
-        list = list.child(
-            el().w_full()
-                .padding(11.0)
-                .radius(8.0)
-                .fill(rgba(p.sunk))
-                .child(
-                    text("No <script type=\"application/ld+json\"> blocks found.")
-                        .font(TY_MONO_SM)
-                        .color(with_alpha(p.muted, 0.78)),
-                ),
-        );
-    } else {
-        for block in &sd.json_ld_blocks {
-            let expanded = is_block_expanded(s, block);
-            let bidx = block.index;
-            let size_str = format_byte_size(block.raw_bytes);
+        list = list.child(quiet_line(
+            "No <script type=\"application/ld+json\"> blocks found.",
+            p,
+        ));
+    }
+    for (row_idx, block) in sd.json_ld_blocks.iter().enumerate() {
+        if row_idx > 0 {
+            list = list.child(list_rule(p));
+        }
+        let expanded = is_block_expanded(s, block);
+        let bidx = block.index;
+        let size_str = format_byte_size(block.raw_bytes);
+        let title = if block.root_types.is_empty() {
+            format!("Block {}", block.index + 1)
+        } else {
+            block.root_types.join(", ")
+        };
+        let meta = if block.parse_error.is_some() {
+            size_str
+        } else {
             let ctx_short = block
                 .context
                 .as_deref()
                 .map(short_context_label)
                 .unwrap_or_else(|| "no @context".to_owned());
+            format!(
+                "{size_str} · {ctx_short} · {} entit{}",
+                block.entity_count,
+                if block.entity_count == 1 { "y" } else { "ies" }
+            )
+        };
 
-            let summary = if block.parse_error.is_some() {
-                format!("Block #{} · {size_str}", block.index + 1)
+        let mut head = row()
+            .key(format!("schema-jsonld-block-{bidx}"))
+            .role("button")
+            .label(format!("Toggle JSON-LD block #{}", block.index + 1))
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .w_full()
+            .px(6.0)
+            .py(8.0)
+            .gap(8.0)
+            .center_y()
+            .radius(6.0)
+            .fill(if expanded {
+                rgba(p.sea_soft)
             } else {
-                format!(
-                    "Block #{} · {size_str} · @context {ctx_short} · {} entit{}",
-                    block.index + 1,
-                    block.entity_count,
-                    if block.entity_count == 1 { "y" } else { "ies" }
-                )
-            };
+                Color::TRANSPARENT
+            })
+            .hover_fill(rgba(p.sea_soft))
+            .on_press(move |s: &mut State| {
+                s.toggle_schema_block(bidx);
+            })
+            .child(icon_drawer_chevron(12.0, !expanded, rgba(p.muted)))
+            .child(
+                text(title)
+                    .font(TY_LABEL)
+                    .color(rgba(p.ink))
+                    .grow(1.0)
+                    .shrink()
+                    .truncate(),
+            )
+            .child(text(meta).font(TY_MONO_SM).color(rgba(p.muted)));
+        if block.parse_error.is_some() {
+            head = head.child(small_tag("PARSE ERROR".to_owned(), p.coral, p.coral_soft));
+        }
 
-            let mut head = row()
-                .key(format!("schema-jsonld-block-{bidx}"))
-                .role("button")
-                .label(format!("Toggle JSON-LD block #{}", block.index + 1))
-                .focusable(true)
-                .cursor(Cursor::Pointer)
+        let mut item = col()
+            .key(format!("schema-jsonld-wrap-{bidx}"))
+            .w_full()
+            .gap(6.0)
+            .child(head);
+
+        if expanded {
+            let mut code_box = col()
+                .key(format!("schema-jsonld-block-body-{bidx}"))
                 .w_full()
-                .px(10.0)
-                .py(7.5)
-                .gap(8.0)
-                .center_y()
-                .justify_between()
-                .radius(7.0)
-                .fill(if block.parse_error.is_some() {
-                    rgba(p.coral_soft)
-                } else if expanded {
-                    rgba(p.sea_soft)
-                } else {
-                    rgba(p.sunk)
-                })
-                .border(
-                    1.0,
-                    if block.parse_error.is_some() {
-                        with_alpha(p.coral, 0.62)
-                    } else {
-                        with_alpha(p.line, if s.dark { 0.24 } else { 0.14 })
-                    },
-                )
-                .hover_fill(rgba(p.sea_soft))
-                .on_press(move |s: &mut State| {
-                    s.toggle_schema_block(bidx);
-                })
-                .child(
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .child(
-                            text(if expanded { "v" } else { ">" })
-                                .font(TY_MONO_SM)
-                                .color(rgba(p.muted))
-                                .w(12.0),
-                        )
-                        .child(
-                            text(summary)
-                                .font(TY_MONO_SM)
-                                .color(rgba(p.ink))
-                                .grow(1.0)
-                                .shrink()
-                                .truncate(),
-                        ),
-                );
-
+                .padding(10.0)
+                .gap(5.0)
+                .radius(8.0)
+                .fill(rgba(p.sunk));
             if let Some(err) = &block.parse_error {
-                head = head.child(eyebrow_badge(
-                    format!("PARSE ERROR: {}", truncate_chars(err, 36)),
-                    rgba(p.panel),
-                    with_alpha(p.coral, 0.65),
-                    rgba(p.coral),
-                ));
-            } else if !block.root_types.is_empty() {
-                head = head.child(badge_pill(
-                    block.root_types.join(", "),
-                    rgba(p.panel),
-                    with_alpha(p.line_soft, 0.45),
-                    rgba(p.sea),
-                ));
-            }
-
-            let mut item = col()
-                .key(format!("schema-jsonld-wrap-{bidx}"))
-                .w_full()
-                .gap(4.0)
-                .child(head);
-
-            if expanded {
-                let mut code_box = col()
-                    .key(format!("schema-jsonld-block-body-{bidx}"))
-                    .w_full()
-                    .padding(10.0)
-                    .gap(5.0)
-                    .radius(7.0)
-                    .fill(rgba(p.sunk))
-                    .border(
-                        1.0,
-                        with_alpha(p.line_soft, if s.dark { 0.30 } else { 0.38 }),
-                    );
-                if let Some(err) = &block.parse_error {
-                    code_box = code_box.child(
-                        text(format!("Parse error: {err}"))
-                            .font(TY_MONO_SM)
-                            .color(rgba(p.coral))
-                            .w_full()
-                            .wrap(),
-                    );
-                }
                 code_box = code_box.child(
-                    text(block.raw_preview.clone())
+                    text(format!("Parse error: {err}"))
                         .font(TY_MONO_SM)
-                        .color(rgba(p.ink2))
+                        .color(rgba(p.coral))
                         .w_full()
                         .wrap(),
                 );
-                item = item.child(code_box);
             }
-
-            list = list.child(item);
+            code_box = code_box.child(
+                text(block.raw_preview.clone())
+                    .font(TY_MONO_SM)
+                    .color(rgba(p.ink2))
+                    .w_full()
+                    .wrap(),
+            );
+            item = item.child(code_box);
         }
+
+        list = list.child(item);
     }
 
     card_col("schema-jsonld-blocks-card", s.dark, p)
@@ -2412,7 +1876,7 @@ fn json_ld_blocks_card(s: &State, sd: &StructuredDataAnalysis, p: InkwakePalette
                     .color(if sd.syntax_error_count > 0 {
                         rgba(p.coral)
                     } else {
-                        with_alpha(p.muted, 0.78)
+                        rgba(p.muted)
                     }),
                 ),
         )
@@ -2460,14 +1924,14 @@ fn discovery_card(
             .child(
                 text(label)
                     .font(TY_EYEBROW)
-                    .color(with_alpha(p.muted, 0.80))
+                    .color(rgba(p.muted))
                     .w(84.0),
             )
             .child(
                 text(value)
                     .font(TY_MONO_SM)
                     .color(if dim {
-                        with_alpha(p.muted, 0.75)
+                        rgba(p.muted)
                     } else {
                         rgba(p.ink)
                     })
@@ -2483,7 +1947,7 @@ fn discovery_card(
             chips = chips.child(
                 text("default (index, follow)")
                     .font(TY_MONO_SM)
-                    .color(with_alpha(p.muted, 0.76)),
+                    .color(rgba(p.muted)),
             );
         } else {
             for (ridx, dir) in disc.robots_directives.iter().take(6).enumerate() {
@@ -2492,24 +1956,11 @@ fn discovery_card(
                     || lower.contains("nofollow")
                     || lower == "none";
                 chips = chips.child(
-                    badge_pill(
-                        dir.clone(),
-                        if blocking {
-                            rgba(p.coral_soft)
-                        } else {
-                            rgba(p.sunk)
-                        },
-                        if blocking {
-                            with_alpha(p.coral, 0.55)
-                        } else {
-                            with_alpha(p.line_soft, 0.42)
-                        },
-                        if blocking {
-                            rgba(p.coral)
-                        } else {
-                            rgba(p.ink2)
-                        },
-                    )
+                    if blocking {
+                        small_tag(dir.clone(), p.coral, p.coral_soft)
+                    } else {
+                        quiet_tag(dir.clone(), p.ink2, p)
+                    }
                     .key(format!("disc-robot-{ridx}")),
                 );
             }
@@ -2523,7 +1974,7 @@ fn discovery_card(
             .child(
                 text("ROBOTS")
                     .font(TY_EYEBROW)
-                    .color(with_alpha(p.muted, 0.80))
+                    .color(rgba(p.muted))
                     .w(84.0),
             )
             .child(chips)
@@ -2560,15 +2011,10 @@ fn discovery_card(
                     .child(
                         text(if display_idx == 0 { "FEEDS" } else { "" })
                             .font(TY_EYEBROW)
-                            .color(with_alpha(p.muted, 0.80))
+                            .color(rgba(p.muted))
                             .w(84.0),
                     )
-                    .child(eyebrow_badge(
-                        feed.kind.clone(),
-                        rgba(p.sea_soft),
-                        with_alpha(p.sea, 0.45),
-                        rgba(p.sea),
-                    ))
+                    .child(quiet_tag(feed.kind.clone(), p.ink2, p))
                     .child(
                         text(format!("{title_part}{}", feed.href))
                             .font(TY_MONO_SM)
@@ -2594,23 +2040,27 @@ fn discovery_card(
                 .child(
                     text(format!("HREFLANG ALTERNATES ({})", disc.hreflang_links.len()))
                         .font(TY_EYEBROW)
-                        .color(with_alpha(p.muted, 0.80)),
+                        .color(rgba(p.muted)),
                 )
                 .child(
                     text(if disc.hreflang_links.is_empty() {
                         "None".to_owned()
-                    } else if disc.has_x_default {
-                        "x-default OK".to_owned()
+                    } else if disc.hreflang_links.iter().any(|hl| !hl.is_valid_bcp47) {
+                            "Some codes are invalid".to_owned()
+                        } else if disc.has_x_default {
+                            "Codes valid · x-default set".to_owned()
                     } else {
                         "No x-default".to_owned()
                     })
                     .font(TY_MONO_SM)
                     .color(if missing_x_default {
                         rgba(p.warn)
+                    } else if disc.hreflang_links.iter().any(|hl| !hl.is_valid_bcp47) {
+                        rgba(p.coral)
                     } else if disc.has_x_default {
                         rgba(p.good)
                     } else {
-                        with_alpha(p.muted, 0.74)
+                        rgba(p.muted)
                     }),
                 ),
         );
@@ -2619,71 +2069,46 @@ fn discovery_card(
         hreflang_sec = hreflang_sec.child(
             text("No <link rel=\"alternate\" hreflang=\"...\"> links declared.")
                 .font(TY_MONO_SM)
-                .color(with_alpha(p.muted, 0.74)),
+                .color(rgba(p.muted)),
         );
     } else if matched_hreflangs.is_empty() {
         hreflang_sec = hreflang_sec.child(
             text("No hreflang alternates match the active column filters.")
                 .font(TY_MONO_SM)
-                .color(with_alpha(p.muted, 0.74)),
+                .color(rgba(p.muted)),
         );
     } else {
         let hl_limit = if spec.has_user_controls() { 24 } else { 12 };
-        for &hidx in matched_hreflangs.iter().take(hl_limit) {
+        for (display_idx, &hidx) in matched_hreflangs.iter().take(hl_limit).enumerate() {
+            if display_idx > 0 {
+                hreflang_sec = hreflang_sec.child(list_rule(p));
+            }
             let Some(hl) = disc.hreflang_links.get(hidx) else {
                 continue;
             };
-            let is_xdef = hl.lang.eq_ignore_ascii_case("x-default");
             let mut row_el = row()
                 .key(format!("disc-hreflang-{hidx}"))
                 .w_full()
-                .px(8.0)
-                .py(5.0)
-                .gap(6.0)
+                .py(6.0)
+                .gap(8.0)
                 .center_y()
-                .radius(6.0)
-                .fill(rgba(p.sunk))
-                .border(1.0, with_alpha(p.line_soft, 0.35))
-                .child(badge_pill(
-                    hl.lang.clone(),
-                    rgba(p.panel),
-                    with_alpha(p.line_soft, 0.45),
-                    rgba(p.ink),
-                ))
-                .child(eyebrow_badge(
-                    if hl.is_valid_bcp47 { "BCP47 OK" } else { "INVALID" },
-                    if hl.is_valid_bcp47 {
-                        rgba(p.good_soft)
-                    } else {
-                        rgba(p.coral_soft)
-                    },
-                    if hl.is_valid_bcp47 {
-                        with_alpha(p.good, 0.45)
-                    } else {
-                        with_alpha(p.coral, 0.60)
-                    },
-                    if hl.is_valid_bcp47 {
-                        rgba(p.good)
-                    } else {
-                        rgba(p.coral)
-                    },
-                ));
-
-            if hl.is_self {
-                row_el = row_el.child(eyebrow_badge(
-                    "SELF",
-                    rgba(p.sea_soft),
-                    with_alpha(p.sea, 0.45),
-                    rgba(p.sea),
+                .child(
+                    text(hl.lang.clone())
+                        .font(TY_LABEL)
+                        .color(rgba(p.ink))
+                        .w(76.0)
+                        .truncate(),
+                );
+            if !hl.is_valid_bcp47 {
+                row_el = row_el.child(small_tag(
+                    "INVALID CODE".to_owned(),
+                    p.coral,
+                    p.coral_soft,
                 ));
             }
-            if is_xdef {
-                row_el = row_el.child(eyebrow_badge(
-                    "X-DEFAULT",
-                    rgba(p.good_soft),
-                    with_alpha(p.good, 0.45),
-                    rgba(p.good),
-                ));
+
+            if hl.is_self {
+                row_el = row_el.child(quiet_tag("this page", p.ink2, p));
             }
 
             row_el = row_el.child(
@@ -2703,18 +2128,13 @@ fn discovery_card(
                     matched_hreflangs.len() - hl_limit
                 ))
                 .font(TY_MONO_SM)
-                .color(with_alpha(p.muted, 0.72)),
+                .color(rgba(p.muted)),
             );
         }
     }
 
     let header_pill = if missing_x_default {
-        badge_pill(
-            "Missing x-default",
-            rgba(p.warn_soft),
-            with_alpha(p.warn, 0.58),
-            rgba(p.warn),
-        )
+        small_tag("Missing x-default".to_owned(), p.warn, p.warn_soft)
     } else {
         text(if vp.is_compact() {
             "Meta".to_owned()
@@ -2722,7 +2142,7 @@ fn discovery_card(
             "BCP-47 & Feeds".to_owned()
         })
         .font(TY_MONO_SM)
-        .color(with_alpha(p.muted, 0.78))
+        .color(rgba(p.muted))
     };
 
     let controls_bar = table_ui::table_controls_bar(

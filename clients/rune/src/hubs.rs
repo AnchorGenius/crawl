@@ -15,7 +15,7 @@ use crate::theme::{
     TY_PAGE_TITLE, ViewportLayout, action_button, calm_heading, card_col, contract_meter,
     link_status_badge, pane_scroll_key, pill, rgba, status_badge, template_palette_rgba8,
     depth_badge, drill_chip, hub_strip, icon_arrow_right, icon_close, icon_drawer_chevron,
-    list_rule, small_tag, strip_cell, table_header_row, vscroll_keyed, with_alpha,
+    list_rule, section_tab, small_tag, strip_cell, table_header_row, vscroll_keyed, with_alpha,
 };
 use crate::mascot::{self, GeniusSlotId, GeniusState};
 use crate::{OutliersHubMode, State, TemplateSortCol, export_ui, panels, table_ui};
@@ -87,56 +87,13 @@ pub fn crawl_section_switcher(
         .any(|c| c.severity == IssueSeverity::Warning);
 
     let compact = vp.width < 880.0;
-    // Tier 3 reads as underlined text tabs, so it never competes with the boxed workspace tabs above.
     let nav_tab = |key: &'static str,
                    name: String,
                    count: Option<usize>,
                    active: bool,
                    accent: Rgba8,
                    warm: Option<Rgba8>| {
-        let label = match count {
-            Some(n) => format!("{name} ({n})"),
-            None => name.clone(),
-        };
-        let mut tab = row()
-            .key(key)
-            .role("button")
-            .label(label)
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .h(31.0)
-            .px(if compact { 6.0 } else { 10.0 })
-            .gap(if compact { 4.0 } else { 6.0 })
-            .center_y()
-            .border_sides(
-                [0.0, 0.0, 2.5, 0.0],
-                if active { rgba(accent) } else { Color::TRANSPARENT },
-            )
-            .hover_fill(with_alpha(p.sea, if s.dark { 0.14 } else { 0.08 }))
-            .child(
-                text(name)
-                    .font(TY_LABEL)
-                    .color(if active { rgba(p.ink) } else { rgba(p.ink2) })
-                    .truncate(),
-            );
-        if let Some(n) = count {
-            tab = tab.child(
-                el().px(if compact { 4.0 } else { 5.5 })
-                    .h(16.0)
-                    .center()
-                    .radius(999.0)
-                    .fill(match warm {
-                        Some(soft) => rgba(soft),
-                        None => with_alpha(p.line, if s.dark { 0.16 } else { 0.08 }),
-                    })
-                    .child(text(n.to_string()).font(TY_MONO_SM).color(if warm.is_some() {
-                        rgba(accent)
-                    } else {
-                        rgba(p.muted)
-                    })),
-            );
-        }
-        tab
+        section_tab(key, name, count, active, accent, warm, compact, p)
     };
 
     let (issues_accent, issues_soft) = if has_critical {

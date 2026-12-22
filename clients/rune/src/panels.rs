@@ -966,7 +966,7 @@ pub fn split_pane_header(
         .fill(if is_focused {
             rgba(p.sea_soft)
         } else {
-            with_alpha(p.panel, if dark { 0.60 } else { 0.75 })
+            rgba(if dark { p.sunk } else { p.panel })
         })
         .child(
             row()
@@ -1015,11 +1015,12 @@ pub fn split_pane_header(
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .px(5.0)
-                .py(1.0)
+                .h(18.0)
+                .center()
                 .radius(4.0)
                 .hover_fill(rgba(p.coral_soft))
                 .on_press(|s: &mut State| s.workspace.close_split())
-                .child(text("x").font(TY_MONO_SM).color(rgba(p.muted))),
+                .child(icon_close(10.0, rgba(p.muted))),
         );
     }
 
@@ -1033,161 +1034,107 @@ pub fn page_comparison_delta_bar(
     p: InkwakePalette,
     vp: ViewportLayout,
 ) -> El {
-    let chip = |lbl: &'static str, val: String, tone: Rgba8, bg: Rgba8| {
+    // One quiet figure per metric. Only the number carries a tone.
+    let figure = |lbl: &'static str, val: String, tone: Rgba8| {
         row()
-            .gap(4.0)
+            .gap(5.0)
             .center_y()
-            .px(7.0)
-            .py(2.5)
-            .radius(5.0)
-            .fill(rgba(bg))
             .child(text(lbl).font(TY_EYEBROW).color(rgba(p.muted)))
             .child(text(val).font(TY_MONO_SM).color(rgba(tone)))
     };
-
-    let (ttfb_tone, ttfb_bg) = if delta.ttfb_diff_ms < 0 {
-        (p.good, p.good_soft)
-    } else if delta.ttfb_diff_ms > 0 {
-        (p.coral, p.coral_soft)
-    } else {
-        (p.muted, p.sunk)
-    };
-    let (word_tone, word_bg) = if delta.word_diff > 0 {
-        (p.good, p.good_soft)
-    } else if delta.word_diff < 0 {
-        (p.warn, p.warn_soft)
-    } else {
-        (p.muted, p.sunk)
-    };
-    let (depth_tone, depth_bg) = if delta.depth_diff < 0 {
-        (p.good, p.good_soft)
-    } else if delta.depth_diff > 0 {
-        (p.warn, p.warn_soft)
-    } else {
-        (p.muted, p.sunk)
-    };
-    let (in_tone, in_bg) = if delta.inlinks_diff > 0 {
-        (p.good, p.good_soft)
-    } else if delta.inlinks_diff < 0 {
-        (p.warn, p.warn_soft)
-    } else {
-        (p.muted, p.sunk)
-    };
-    let (iss_tone, iss_bg) = if delta.issues_diff < 0 {
-        (p.good, p.good_soft)
-    } else if delta.issues_diff > 0 {
-        (p.coral, p.coral_soft)
-    } else {
-        (p.muted, p.sunk)
+    let tone = |diff: i64, more_is_good: bool, bad: Rgba8| {
+        if diff == 0 {
+            p.muted
+        } else if (diff > 0) == more_is_good {
+            p.good
+        } else {
+            bad
+        }
     };
 
-    let mut chips = row()
-        .gap(6.0)
+    let signed = |diff: i64| {
+        if diff == 0 {
+            "0".to_owned()
+        } else {
+            format!("{diff:+}")
+        }
+    };
+
+    let ttfb = delta.ttfb_diff_ms;
+    let words = delta.word_diff;
+    let depth = delta.depth_diff as i64;
+    let inlinks = delta.inlinks_diff as i64;
+    let issues = delta.issues_diff as i64;
+    let mut figures = row()
+        .gap(14.0)
         .center_y()
-        .child(chip(
-            "TTFB",
-            format!("{:+}ms", delta.ttfb_diff_ms),
-            ttfb_tone,
-            ttfb_bg,
-        ))
-        .child(chip(
-            "WORDS",
-            format!("{:+}w", delta.word_diff),
-            word_tone,
-            word_bg,
-        ))
-        .child(chip(
-            "DEPTH",
-            format!("{:+}", delta.depth_diff),
-            depth_tone,
-            depth_bg,
-        ))
-        .child(chip(
-            "INLINKS",
-            format!("{:+}", delta.inlinks_diff),
-            in_tone,
-            in_bg,
-        ))
-        .child(chip(
-            "ISSUES",
-            format!("{:+}", delta.issues_diff),
-            iss_tone,
-            iss_bg,
-        ));
+        .child(figure("TTFB", format!("{}ms", signed(ttfb)), tone(ttfb, false, p.coral)))
+        .child(figure("WORDS", signed(words), tone(words, true, p.warn)))
+        .child(figure("DEPTH", signed(depth), tone(depth, false, p.warn)))
+        .child(figure("INLINKS", signed(inlinks), tone(inlinks, true, p.warn)))
+        .child(figure("ISSUES", signed(issues), tone(issues, false, p.coral)));
 
     if delta.left_gsc_clicks.is_some() || delta.right_gsc_clicks.is_some() {
         let diff = delta.right_gsc_clicks.unwrap_or(0) as i64
             - delta.left_gsc_clicks.unwrap_or(0) as i64;
-        let (gt, gb) = if diff > 0 {
-            (p.good, p.good_soft)
-        } else if diff < 0 {
-            (p.warn, p.warn_soft)
-        } else {
-            (p.muted, p.sunk)
-        };
-        chips = chips.child(chip("GSC", format!("{diff:+} clk"), gt, gb));
+        figures = figures.child(figure("CLICKS", signed(diff), tone(diff, true, p.warn)));
     }
 
     let left_short = short_url_path(&delta.left_url);
     let right_short = short_url_path(&delta.right_url);
     let same_url_runs =
         delta.left_url == delta.right_url && delta.left_run_id != delta.right_run_id;
-    let compare_eyebrow = if same_url_runs {
-        format!(
-            "RUN DIFF (R #{} vs L #{})",
-            delta.right_run_id, delta.left_run_id
+    let (title, subject) = if same_url_runs {
+        (
+            format!("Run #{} against #{}", delta.right_run_id, delta.left_run_id),
+            left_short,
         )
     } else {
-        "COMPARE (R vs L)".to_owned()
-    };
-    let compare_subject = if same_url_runs {
-        left_short
-    } else {
-        format!("{left_short}  vs  {right_short}")
+        (
+            "Right against left".to_owned(),
+            format!("{right_short} against {left_short}"),
+        )
     };
 
-    let mut bar = row()
-        .key("page-comparison-delta")
-        .w_full()
-        .px(11.0)
-        .py(6.0)
-        .gap(10.0)
+    let mut lead = row()
+        .gap(8.0)
         .center_y()
-        .justify_between()
-        .radius(9.0)
-        .fill(rgba(p.panel))
-        .border(1.2, with_alpha(p.sea, if dark { 0.50 } else { 0.42 }))
-        .child(
-            row()
-                .gap(7.0)
-                .center_y()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .child(icon_split(12.0, rgba(p.sea)))
+        .child(text(title).font(TY_LABEL).color(rgba(p.ink)));
+    if vp.width >= 1220.0 {
+        lead = lead.child(
+            text(subject)
+                .font(TY_MONO_SM)
+                .color(rgba(p.muted))
                 .grow(1.0)
                 .shrink()
-                .min_w(0.0)
-                .child(glint_dot(p))
-                .child(text(compare_eyebrow).font(TY_EYEBROW).color(rgba(p.sea)))
-                .child(if vp.width >= 1220.0 {
-                    text(compare_subject)
-                        .font(TY_MONO_SM)
-                        .color(rgba(p.ink2))
-                        .grow(1.0)
-                        .shrink()
-                        .truncate()
-                } else {
-                    el().size(1.0, 1.0)
-                }),
-        )
-        .child(chips);
+                .truncate(),
+        );
+    }
 
+    let mut line = row()
+        .w_full()
+        .min_h(24.0)
+        .gap(14.0)
+        .center_y()
+        .child(lead)
+        .child(figures);
     if vp.width >= 1140.0 {
-        bar = bar.child(
-            action_button("delta-swap-btn", "Swap L/R", false, p)
-                .h(22.0)
+        line = line.child(
+            action_button("delta-swap-btn", "Swap sides", false, p)
+                .h(24.0)
                 .px(8.0)
                 .on_press(|s: &mut State| s.workspace.swap_panes()),
         );
     }
-    bar
+    card_col("page-comparison-delta", dark, p)
+        .w_full()
+        .px(12.0)
+        .py(6.0)
+        .child(line)
 }
 
 /// Prominent, welcoming Safe-Default Crawl Configuration Ribbon with tactile Inkwake speed pills.

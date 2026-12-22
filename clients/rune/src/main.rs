@@ -5460,8 +5460,8 @@ mod tests {
         assert!(rt.find("outlinks-probe-btn").is_some());
         assert_eq!(count_outlink_rows(&rt), expected_total);
         assert!(
-            has_rendered_text(&rt, "301 -> 200"),
-            "expected `301 -> 200` status badge on Outgoing Links view"
+            has_rendered_text(&rt, "301 \u{2192} 200"),
+            "expected `301 → 200` status badge on Outgoing Links view"
         );
         assert!(
             has_rendered_text(&rt, "404"),
@@ -5477,7 +5477,7 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.outlink_filter, OutlinkFilter::Redirects);
         assert_eq!(count_outlink_rows(&rt), expected_redirects);
-        assert!(has_rendered_text(&rt, "301 -> 200"));
+        assert!(has_rendered_text(&rt, "301 \u{2192} 200"));
 
         // Filter to 4xx/5xx Broken only
         let (bx, by) = rt
@@ -5489,7 +5489,7 @@ mod tests {
         assert_eq!(rt.state.outlink_filter, OutlinkFilter::Broken);
         assert_eq!(count_outlink_rows(&rt), expected_broken);
         assert!(has_rendered_text(&rt, "404"));
-        assert!(!has_rendered_text(&rt, "301 -> 200"));
+        assert!(!has_rendered_text(&rt, "301 \u{2192} 200"));
 
         // Reset back to All
         let (ax, ay) = rt.find("outlink-filter-all").expect("all filter pill");

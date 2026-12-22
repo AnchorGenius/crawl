@@ -32,9 +32,6 @@ pub const TY_HERO: TextStyle = TextStyle::new(28.0, 850.0)
 /// Launchpad headline: the single largest title on the Crawls screen.
 pub const TY_DISPLAY: TextStyle = TextStyle::new(24.0, 800.0).tracking(-0.5);
 pub const TY_PAGE_TITLE: TextStyle = TextStyle::new(20.0, 800.0).tracking(-0.35);
-pub const TY_URL_HERO: TextStyle = TextStyle::new(13.5, 600.0)
-    .mono()
-    .features("'tnum' 1");
 /// Editable URL field text (regular mono face, so typed addresses stay easy to scan).
 pub const TY_URL_INPUT: TextStyle = TextStyle::new(13.5, 500.0).mono();
 pub const TY_SERP_TITLE: TextStyle = TextStyle::new(15.5, 650.0);
@@ -621,11 +618,11 @@ pub fn list_rule(p: InkwakePalette) -> El {
     el().w_full().h(1.0).fill(with_alpha(p.line_soft, 0.22))
 }
 
-fn action_button_fg(primary: bool, p: InkwakePalette) -> Color {
+pub fn action_button_fg(primary: bool, p: InkwakePalette) -> Color {
     if primary { rgba(p.primary_fg) } else { rgba(p.ink2) }
 }
 
-fn action_button_shell(key: &'static str, label: &str, primary: bool, p: InkwakePalette) -> El {
+pub fn action_button_shell(key: &'static str, label: &str, primary: bool, p: InkwakePalette) -> El {
     let dark = is_dark_palette(p);
     let bg = if primary {
         rgba(p.primary_bg)
@@ -708,51 +705,87 @@ pub fn pill(
         )
 }
 
-/// Tier 1 Hero segmented tab pill (bold ink fill + `2px 2px 0` gold shadow, reserved for Page Detail primary tabs).
-pub fn hero_pill(key: impl Into<String>, label: &str, active: bool, p: InkwakePalette) -> El {
+/// Underlined text tab with an optional count, for the sections of a crawl and of a page.
+/// It reads as text, so it never competes with the boxed workspace tabs above.
+#[allow(clippy::too_many_arguments)]
+pub fn section_tab(
+    key: &'static str,
+    name: String,
+    count: Option<usize>,
+    active: bool,
+    accent: Rgba8,
+    warm: Option<Rgba8>,
+    compact: bool,
+    p: InkwakePalette,
+) -> El {
     let dark = is_dark_palette(p);
-    let k = key.into();
-    let mut b = el()
-        .key(k)
+    let label = match count {
+        Some(n) => format!("{name} ({n})"),
+        None => name.clone(),
+    };
+    let mut tab = row()
+        .key(key)
         .role("button")
         .label(label)
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .h(28.0)
-        .px(12.0)
-        .center()
-        .radius(999.0)
-        .fill(if active {
-            rgba(p.primary_bg)
-        } else {
-            rgba(p.panel)
-        })
-        .border(
-            if active { 1.5 } else { 1.0 },
-            if active {
-                primary_frame_color(dark, p)
-            } else {
-                with_alpha(p.line, if dark { 0.34 } else { 0.22 })
-            },
+        .h(31.0)
+        .px(if compact { 6.0 } else { 10.0 })
+        .gap(if compact { 4.0 } else { 6.0 })
+        .center_y()
+        .border_sides(
+            [0.0, 0.0, 2.5, 0.0],
+            if active { rgba(accent) } else { Color::TRANSPARENT },
         )
-        .hover_fill(if active {
-            rgba(p.primary_bg).brightness(1.1)
-        } else {
-            rgba(p.sunk)
-        })
+        .hover_fill(with_alpha(p.sea, if dark { 0.14 } else { 0.08 }))
         .child(
-            text(label)
+            text(name)
                 .font(TY_LABEL)
-                .color(if active {
-                    rgba(p.primary_fg)
-                } else {
-                    rgba(p.ink2)
-                }),
+                .color(if active { rgba(p.ink) } else { rgba(p.ink2) })
+                .truncate(),
         );
-    if active {
-        b = b.box_shadow(hard_shadow(2.0, 2.0, cta_shadow_color(dark, p)));
+    if let Some(n) = count {
+        tab = tab.child(
+            el().px(if compact { 4.0 } else { 5.5 })
+                .h(16.0)
+                .center()
+                .radius(999.0)
+                .fill(match warm {
+                    Some(soft) => rgba(soft),
+                    None => with_alpha(p.line, if dark { 0.16 } else { 0.08 }),
+                })
+                .child(text(n.to_string()).font(TY_MONO_SM).color(if warm.is_some() {
+                    rgba(accent)
+                } else {
+                    rgba(p.muted)
+                })),
+        );
     }
-    b
+    tab
+}
+
+/// Text link with a drawn arrow, for a jump to another section.
+pub fn jump_label(label: impl Into<String>, p: InkwakePalette) -> El {
+    row()
+        .gap(5.0)
+        .center_y()
+        .child(text(label.into()).font(TY_LABEL).color(rgba(p.sea)))
+        .child(icon_arrow_right(10.0, rgba(p.sea)))
+}
+
+/// Label with a drawn chevron, for content that opens in place.
+pub fn disclosure_label(label: &str, open: bool, p: InkwakePalette) -> El {
+    let fg = if open { rgba(p.sea) } else { rgba(p.ink2) };
+    row()
+        .gap(4.0)
+        .center_y()
+        .child(text(label).font(TY_LABEL).color(fg))
+        .child(icon_drawer_chevron(10.0, !open, fg))
+}
+
+/// Reports from the core use an ASCII arrow; the interface shows the real glyph.
+pub fn arrow_text(raw: &str) -> String {
+    raw.replace("->", "\u{2192}")
 }
 
 pub fn status_badge(code: u16, hops: usize, p: InkwakePalette) -> El {
@@ -794,11 +827,11 @@ pub fn link_status_badge(status: Option<&LinkStatusInfo>, p: InkwakePalette) -> 
             .child(
                 text("Unchecked")
                     .font(TY_MONO_SM)
-                    .color(with_alpha(p.muted, 0.78)),
+                    .color(rgba(p.muted)),
             );
     };
 
-    let base = st.short_label();
+    let base = arrow_text(&st.short_label());
     let label = if st.source == Some(LinkStatusSource::PreviousRun) {
         format!("{base} · prev")
     } else {
@@ -1020,6 +1053,11 @@ pub fn icon_arrow_up(size: f32, color: Color) -> El {
 }
 
 /// Crisp GPU stroke Breadcrumb Chevron separator (>).
+pub fn icon_chevron_left(size: f32, color: Color) -> El {
+    const LEFT: &[&[[f32; 2]]] = &[&[[10.0, 3.6], [5.6, 8.0], [10.0, 12.4]]];
+    stroke_glyph(size, color, 1.6, LEFT)
+}
+
 pub fn icon_chevron_right(size: f32, color: Color) -> El {
     canvas_with(move |bounds, _| {
         let s = bounds[0].min(bounds[1]) / 16.0;
