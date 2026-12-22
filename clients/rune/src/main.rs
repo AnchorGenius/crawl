@@ -3459,7 +3459,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(render_pane(s, p, PaneSlot::Primary, pane_vp, true))
                 .child(render_pane(s, p, PaneSlot::Secondary, pane_vp, true)),
         );
-        if let Some(drawer) = panels::scoped_ledger_drawer(s, p) {
+        if let Some(drawer) = panels::scoped_ledger_drawer(s, p, vp) {
             inner = inner.child(drawer);
         }
         let either_is_overview = matches!(
@@ -3500,7 +3500,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             inner = inner.child(banner);
         }
         inner = inner.child(render_pane(s, p, active_pane, single_vp, false));
-        if let Some(drawer) = panels::scoped_ledger_drawer(s, p) {
+        if let Some(drawer) = panels::scoped_ledger_drawer(s, p, vp) {
             inner = inner.child(drawer);
         }
         if matches!(

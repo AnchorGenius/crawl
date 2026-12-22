@@ -23,7 +23,8 @@ use crate::table_ui;
 use crate::theme::{
     LayoutTier, TY_CARD_TITLE, TY_DISPLAY, TY_EYEBROW, TY_LABEL, TY_MONO, TY_MONO_SM, TY_URL_INPUT,
     ViewportLayout, action_button, brand_emblem_tile, calm_heading, card_col, hard_shadow,
-    drill_chip, hero_card_col, icon_arrow_left, icon_arrow_right, icon_only_button, list_rule, ink_shadow_color, pane_scroll_key, pill, rgba, screentone_shape, section_heading, status_badge,
+    drill_chip, hero_card_col, hub_strip, icon_action_button, icon_arrow_left, icon_arrow_right, icon_arrow_up,
+    icon_check, icon_only_button, icon_split, list_rule, ink_shadow_color, small_tag, strip_cell, pane_scroll_key, pill, rgba, screentone_shape, section_heading, status_badge,
     template_palette_rgba8, vscroll_keyed, with_alpha,
 };
 use crate::{OpticalLens, OutlierTab, State};
@@ -2973,257 +2974,227 @@ pub fn template_cutaway_pane(
         .filter(|c| c.to_template == tpl.id)
         .collect();
 
-    let mut inbound_col = col()
-        .key("cutaway-inbound")
-        .padding(12.0)
-        .gap(8.0)
-        .radius(9.0)
-        .fill(rgba(p.sunk))
-        .border(1.0, with_alpha(p.line, if s.dark { 0.22 } else { 0.14 }))
-        .child(
-            text("INBOUND LINK CORRIDORS")
-                .font(TY_EYEBROW)
-                .color(rgba(p.muted)),
-        );
+    let dark = s.dark;
+    let pad = vp.card_pad();
+    let inbound_links: usize = inbound.iter().map(|c| c.link_count).sum();
+    let mut inbound_col = card_col("cutaway-inbound", dark, p)
+        .w_full()
+        .padding(pad)
+        .gap(6.0)
+        .child(cutaway_card_head(
+            "Inbound Link Corridors",
+            if inbound.is_empty() {
+                String::new()
+            } else {
+                count_noun(inbound_links, "link")
+            },
+            p,
+        ));
 
     if inbound.is_empty() {
         inbound_col = inbound_col.child(
             text("Direct entry or sitemap-only discovery (no cross-template inbound links recorded).")
-                .font(type_::LABEL)
+                .font(TY_LABEL)
                 .color(rgba(p.muted))
                 .w_full()
                 .wrap(),
         );
     } else {
+        let mut rows = col().w_full();
         for (idx, cor) in inbound.iter().enumerate() {
             let from_tid = cor.from_template.clone();
-            inbound_col = inbound_col.child(
-                col()
-                    .key(format!("in-cor-{idx}"))
-                    .role("button")
+            if idx > 0 {
+                rows = rows.child(list_rule(p));
+            }
+            rows = rows.child(
+                cutaway_row(format!("in-cor-{idx}"), p)
                     .label(format!("Inspect source template {}", cor.from_template))
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .w_full()
-                    .padding(8.0)
-                    .gap(2.0)
-                    .radius(6.0)
-                    .fill(rgba(p.panel))
-                    .border(1.0, with_alpha(p.line, if s.dark { 0.22 } else { 0.14 }))
-                    .hover_fill(rgba(p.sea_soft))
                     .on_press(move |s: &mut State| {
                         s.open_template_in_pane(pane, from_tid.clone(), OpenHint::Auto);
                     })
                     .child(
-                        row()
-                            .w_full()
-                            .justify_between()
-                            .child(
-                                text(cor.from_template.clone())
-                                    .font(TY_MONO_SM)
-                                    .color(rgba(p.ink))
-                                    .grow(1.0)
-                                    .shrink()
-                                    .truncate(),
-                            )
-                            .child(
-                                text(format!("{} links", cor.link_count))
-                                    .font(TY_MONO_SM)
-                                    .color(rgba(p.sea)),
-                            ),
+                        text(cor.from_template.clone())
+                            .font(TY_MONO)
+                            .color(rgba(p.ink))
+                            .w(0.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
                     )
                     .child(
-                        text(format!("Anchor: \"{}\"", cor.sample_anchor))
-                            .font(TY_MONO_SM)
+                        text(cor.sample_anchor.clone())
+                            .font(TY_LABEL)
                             .color(rgba(p.muted))
+                            .w(0.0)
+                            .grow(1.3)
+                            .min_w(0.0)
                             .truncate(),
-                    ),
+                    )
+                    .child(
+                        text(count_noun(cor.link_count, "link"))
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.ink2))
+                            .w(62.0),
+                    )
+                    .child(icon_arrow_right(10.0, rgba(p.sea))),
             );
         }
+        inbound_col = inbound_col.child(rows);
     }
 
-    let mut buckets_col = col()
-        .key("cutaway-buckets")
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(8.0)
-        .child(
-            text("ANOMALY BUCKETS (click any bucket to open scoped URL rows)")
-                .font(TY_EYEBROW)
-                .color(rgba(p.muted)),
-        );
+    let mut buckets_col = card_col("cutaway-buckets", dark, p)
+        .w_full()
+        .padding(pad)
+        .gap(6.0)
+        .child(cutaway_card_head(
+            "Anomaly Buckets",
+            "Select a row to list its URLs".to_owned(),
+            p,
+        ));
 
+    let mut bucket_rows = col().w_full();
     if tpl.anomaly_buckets.is_empty() {
-        buckets_col = buckets_col.child(
-            el().w_full()
-                .padding(12.0)
-                .radius(radius::SM)
-                .fill(rgba(p.good_soft))
+        bucket_rows = bucket_rows.child(
+            row()
+                .w_full()
+                .min_h(34.0)
+                .px(6.0)
+                .gap(8.0)
+                .center_y()
+                .child(icon_check(11.0, rgba(p.good)))
                 .child(
                     text("All pages in this template passed technical checks.")
                         .font(TY_LABEL)
                         .color(rgba(p.good)),
                 ),
         );
-    } else {
-        for (idx, b) in tpl.anomaly_buckets.iter().enumerate() {
-            let (bg, fg) = match b.severity {
-                IssueSeverity::Critical => (rgba(p.coral_soft), rgba(p.coral)),
-                IssueSeverity::Warning => (rgba(p.warn_soft), rgba(p.warn)),
-                IssueSeverity::Info => (rgba(p.sea_soft), rgba(p.sea)),
-            };
-            let tid = tpl.id.clone();
-            let code = b.code.clone();
-            buckets_col = buckets_col.child(
-                row()
-                    .key(format!("bucket-{idx}"))
-                    .role("button")
-                    .label(b.label.as_str())
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .w_full()
-                    .padding(10.0)
-                    .gap(10.0)
-                    .center_y()
-                    .justify_between()
-                    .radius(radius::SM)
-                    .fill(bg)
-                    .border(1.0, fg)
-                    .on_press(move |s: &mut State| {
-                        s.open_scoped_ledger(Some(tid.clone()), Some(code.clone()));
-                    })
-                    .child(
-                        col()
-                            .gap(2.0)
-                            .grow(1.0)
-                            .shrink()
-                            .child(text(b.label.clone()).font(TY_LABEL).color(rgba(p.ink)))
-                            .child(
-                                text(format!(
-                                    "{} URLs ({:.0}% of {}) · code: {}",
-                                    b.count, b.pct_of_template, tpl.label, b.code
-                                ))
-                                .font(TY_MONO_SM)
-                                .color(fg),
-                            ),
-                    )
-                    .child(text("Open rows ->").font(TY_MONO_SM).color(rgba(p.ink))),
-            );
+    }
+    for (idx, b) in tpl.anomaly_buckets.iter().enumerate() {
+        let (fg, bg) = match b.severity {
+            IssueSeverity::Critical => (p.coral, p.coral_soft),
+            IssueSeverity::Warning => (p.warn, p.warn_soft),
+            IssueSeverity::Info => (p.sea, p.sea_soft),
+        };
+        let tid = tpl.id.clone();
+        let code = b.code.clone();
+        if idx > 0 {
+            bucket_rows = bucket_rows.child(list_rule(p));
         }
+        bucket_rows = bucket_rows.child(
+            cutaway_row(format!("bucket-{idx}"), p)
+                .label(b.label.as_str())
+                .on_press(move |s: &mut State| {
+                    s.open_scoped_ledger(Some(tid.clone()), Some(code.clone()));
+                })
+                .child(el().size(8.0, 8.0).radius(4.0).fill(rgba(fg)))
+                .child(
+                    col()
+                        .gap(1.0)
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(text(b.label.clone()).font(TY_LABEL).color(rgba(p.ink)).truncate())
+                        .child(
+                            text(b.code.clone())
+                                .font(TY_MONO_SM)
+                                .color(rgba(p.muted))
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    text(format!("{:.0}%", b.pct_of_template))
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.muted)),
+                )
+                .child(small_tag(count_noun(b.count, "URL"), fg, bg))
+                .child(icon_arrow_right(10.0, rgba(p.sea))),
+        );
     }
 
     let healthy_count = tpl
         .total_pages
         .saturating_sub(tpl.critical_pages + tpl.warning_pages);
     let tid_all = tpl.id.clone();
-    buckets_col = buckets_col.child(
-        row()
-            .key("bucket-all-tpl")
-            .role("button")
+    bucket_rows = bucket_rows.child(list_rule(p)).child(
+        cutaway_row("bucket-all-tpl", p)
             .label("All template URLs")
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .w_full()
-            .padding(10.0)
-            .center_y()
-            .justify_between()
-            .radius(radius::SM)
-            .fill(rgba(p.sunk))
-            .border(1.0, with_alpha(p.line, if s.dark { 0.22 } else { 0.14 }))
             .on_press(move |s: &mut State| {
                 s.open_scoped_ledger(Some(tid_all.clone()), None);
             })
             .child(
-                text(format!(
-                    "All {} URLs in {} ({healthy_count} clean)",
-                    tpl.total_pages, tpl.label
-                ))
-                .font(TY_LABEL)
-                .color(rgba(p.ink)),
+                text(format!("All {} in {}", count_noun(tpl.total_pages, "URL"), tpl.label))
+                    .font(TY_LABEL)
+                    .color(rgba(p.sea))
+                    .w(0.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
             )
-            .child(text("Open rows ->").font(TY_MONO_SM).color(rgba(p.sea))),
+            .child(
+                text(format!("{healthy_count} clean"))
+                    .font(TY_MONO_SM)
+                    .color(rgba(if healthy_count == 0 { p.muted } else { p.good })),
+            )
+            .child(icon_arrow_right(10.0, rgba(p.sea))),
     );
+    buckets_col = buckets_col.child(bucket_rows);
 
-    if let Some(bp) = s
+    let content_card = s
         .template_blueprints
         .get(&tpl.id)
         .filter(|bp| bp.analyzed_pages > 0)
-    {
-        buckets_col = buckets_col.child(template_content_blueprint_card(s, bp, pane, p, vp));
-    }
-    if let Some(sbp) = s
+        .map(|bp| template_content_blueprint_card(s, bp, pane, p, vp));
+    let schema_card = s
         .template_schema_blueprints
         .get(&tpl.id)
         .filter(|sbp| sbp.pages_analyzed > 0)
-    {
-        buckets_col = buckets_col.child(template_schema_blueprint_card(s, sbp, pane, p, vp));
-    }
+        .map(|sbp| template_schema_blueprint_card(s, sbp, pane, p, vp));
 
     // Representative Pages in Template: direct drill-down from Level 1 (Template) -> Level 2 (Page Detail)
-    if !tpl.sample_pages.is_empty() {
-        let mut samples_list = col()
-            .key("cutaway-sample-pages")
-            .w_full()
-            .pt(4.0)
-            .gap(4.0)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .child(
-                        text("REPRESENTATIVE PAGES (click to open Page Detail)")
-                            .font(TY_EYEBROW)
-                            .color(rgba(p.muted)),
-                    )
-                    .child(
-                        text(format!("{} samples", tpl.sample_pages.len()))
-                            .font(TY_MONO_SM)
-                            .color(rgba(p.muted)),
-                    ),
-            );
+    let samples_card = (!tpl.sample_pages.is_empty()).then(|| {
+        let mut rows = col().w_full();
         for (idx, sp) in tpl.sample_pages.iter().take(8).enumerate() {
             let pid = sp.page_id;
             let short = short_url_path(&sp.url);
-            samples_list = samples_list.child(
-                row()
-                    .key(format!("tpl-sample-{idx}"))
-                    .role("button")
+            if idx > 0 {
+                rows = rows.child(list_rule(p));
+            }
+            rows = rows.child(
+                cutaway_row(format!("tpl-sample-{idx}"), p)
                     .label(format!("Inspect page {short}"))
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .w_full()
-                    .px(9.0)
-                    .py(6.5)
-                    .gap(8.0)
-                    .center_y()
-                    .radius(6.0)
-                    .fill(rgba(p.sunk))
-                    .border(1.0, with_alpha(p.line, if s.dark { 0.20 } else { 0.12 }))
-                    .hover_fill(rgba(p.sea_soft))
                     .on_press(move |s: &mut State| s.open_page_in_pane(pane, pid, OpenHint::Auto))
                     .child(status_badge(sp.status_code, sp.redirect_hops, p))
                     .child(
                         text(short)
-                            .font(TY_MONO_SM)
+                            .font(TY_MONO)
                             .color(rgba(p.ink))
+                            .w(0.0)
                             .grow(1.0)
-                            .shrink()
+                            .min_w(0.0)
                             .truncate(),
                     )
                     .child(
                         text(format!(
-                            "{} · D{} · {}ms · {}w",
-                            sp.role_tag, sp.depth, sp.response_time_ms, sp.word_count
+                            "D{} · {}ms · {}w",
+                            sp.depth, sp.response_time_ms, sp.word_count
                         ))
                         .font(TY_MONO_SM)
                         .color(rgba(p.muted)),
-                    ),
+                    )
+                    .child(icon_arrow_right(10.0, rgba(p.sea))),
             );
         }
-        buckets_col = buckets_col.child(samples_list);
-    }
+        card_col("cutaway-sample-pages", dark, p)
+            .w_full()
+            .padding(pad)
+            .gap(6.0)
+            .child(cutaway_card_head(
+                "Representative Pages",
+                count_noun(tpl.sample_pages.len(), "sample"),
+                p,
+            ))
+            .child(rows)
+    });
 
     let weir_pat = tpl.weir_pattern.clone();
     let first_sample_pid = tpl.sample_pages.first().map(|sp| sp.page_id);
@@ -3233,7 +3204,7 @@ pub fn template_cutaway_pane(
         && vp.width >= 820.0
     {
         right_actions = right_actions.child(
-            action_button("cutaway-open-split", "|| Master-Detail", false, p)
+            icon_action_button("cutaway-open-split", |c| icon_split(12.0, c), "Master-Detail", false, p)
                 .h(24.0)
                 .px(9.0)
                 .on_press(move |s: &mut State| s.open_page_in_pane(pane, spid, OpenHint::InSplit)),
@@ -3242,14 +3213,14 @@ pub fn template_cutaway_pane(
     right_actions = right_actions
         .child(export_ui::report_export_button(
             "cutaway-export-report",
-            "Export Report",
+            if vp.is_compact() { "Report" } else { "Export Report" },
             Some(ReportTarget::Template {
                 template_id: tpl.id.clone(),
             }),
             p,
         ))
         .child(
-            action_button("cutaway-weir", "Exclude (Weir)", false, p)
+            action_button("cutaway-weir", if vp.is_compact() { "Exclude" } else { "Exclude (Weir)" }, false, p)
                 .h(24.0)
                 .px(9.0)
                 .on_press(move |s: &mut State| s.drop_weir(weir_pat.clone())),
@@ -3257,97 +3228,175 @@ pub fn template_cutaway_pane(
 
     let path_bar = panels::structural_path_bar(s, route, None, pane, p, vp, right_actions);
 
-    let summary_hero = hero_card_col("cutaway-summary-hero", s.dark, p)
-        .w_full()
-        .padding(vp.card_pad())
-        .gap(4.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .gap(8.0)
-                .child(section_heading(format!("Template: {}", tpl.label), p))
-                .child(
-                    text(format!(
-                        "{} URLs ({:.0}% of site)",
-                        tpl.total_pages,
-                        tpl.share_of_site * 100.0
-                    ))
-                    .font(TY_MONO_SM)
-                    .color(rgba(p.sea)),
-                ),
-        )
-        .child(
-            text(format!(
-                "avg D{:.1} click depth · {}ms avg TTFB · {}w avg words · {} critical · {} warnings · {} unlinked",
-                tpl.avg_depth,
-                tpl.avg_response_ms,
-                tpl.avg_word_count,
-                tpl.critical_pages,
-                tpl.warning_pages,
-                tpl.unlinked_pages
-            ))
-            .font(TY_MONO_SM)
-            .color(rgba(p.muted))
-            .w_full()
-            .wrap(),
-        );
-
-    let cutaway_body = if vp.is_stacked() {
-        col()
-            .w_full()
-            .gap(10.0)
-            .child(buckets_col)
-            .child(inbound_col.w_full())
+    let issue_cell = if tpl.critical_pages > 0 {
+        (tpl.critical_pages, format!("critical · {} warnings", tpl.warning_pages), Some(p.coral))
+    } else if tpl.warning_pages > 0 {
+        (tpl.warning_pages, "warnings · 0 critical".to_owned(), Some(p.warn))
     } else {
-        row()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .gap(12.0)
-            .child(inbound_col.w(248.0).h_full())
-            .child(vscroll_keyed(
-                buckets_col.pr(4.0).grow(1.0).shrink().h_full().min_h(0.0),
-                pane_scroll_key("cutaway-buckets-scroll", pane),
-                p,
-            ))
+        (0, "critical or warnings".to_owned(), None)
     };
-
-    let detail_card = card_col("template-cutaway-pane", s.dark, p)
-        .w_full()
-        .padding(vp.card_pad())
-        .gap(10.0)
-        .child(cutaway_body);
+    let summary_strip = hub_strip(
+        "cutaway-summary-hero",
+        [
+            strip_cell(
+                "cutaway-kpi-template",
+                "TEMPLATE",
+                tpl.label.clone(),
+                format!(
+                    "{} · {:.0}% of site",
+                    count_noun(tpl.total_pages, "URL"),
+                    tpl.share_of_site * 100.0
+                ),
+                None,
+                p,
+            ),
+            strip_cell(
+                "cutaway-kpi-depth",
+                "AVG CLICK DEPTH",
+                format!("D{:.1}", tpl.avg_depth),
+                format!("{} unlinked", tpl.unlinked_pages),
+                None,
+                p,
+            ),
+            strip_cell(
+                "cutaway-kpi-ttfb",
+                "AVG TTFB",
+                format!("{}ms", tpl.avg_response_ms),
+                format!("{}w avg words", tpl.avg_word_count),
+                (tpl.avg_response_ms >= 400).then_some(p.warn),
+                p,
+            ),
+            strip_cell(
+                "cutaway-kpi-issues",
+                "PAGES WITH ISSUES",
+                issue_cell.0.to_string(),
+                issue_cell.1,
+                issue_cell.2,
+                p,
+            ),
+        ],
+        vp,
+        dark,
+        p,
+    );
 
     if vp.is_stacked() {
-        vscroll_keyed(
+        let mut body = col()
+            .key("template-cutaway-pane")
+            .w_full()
+            .gap(vp.gap())
+            .child(buckets_col);
+        for card in [content_card, schema_card].into_iter().flatten() {
+            body = body.child(card);
+        }
+        body = body.child(inbound_col);
+        if let Some(card) = samples_card {
+            body = body.child(card);
+        }
+        return vscroll_keyed(
             col()
                 .w_full()
                 .pr(6.0)
                 .pb(6.0)
                 .gap(vp.gap())
                 .child(path_bar)
-                .child(summary_hero)
-                .child(detail_card)
+                .child(summary_strip)
+                .child(body)
                 .w_full()
                 .grow(1.0)
                 .shrink()
                 .min_h(0.0),
             pane_scroll_key("template-cutaway-scroll", pane),
             p,
-        )
-    } else {
-        col()
-            .key("template-cutaway-shell")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .gap(vp.gap())
-            .child(path_bar)
-            .child(summary_hero)
-            .child(detail_card.grow(1.0).shrink().min_h(0.0))
+        );
     }
+
+    // Checks on the left, content and links on the right. Without schema data the corridors
+    // move left, so neither column runs empty.
+    let mut checks_col = col().w_full().pr(4.0).gap(vp.gap()).child(buckets_col);
+    let mut content_col = col().w_full().pr(4.0).gap(vp.gap());
+    if let Some(card) = content_card {
+        content_col = content_col.child(card);
+    }
+    if let Some(card) = schema_card {
+        checks_col = checks_col.child(card);
+        content_col = content_col.child(inbound_col);
+    } else {
+        checks_col = checks_col.child(inbound_col);
+    }
+    if let Some(card) = samples_card {
+        content_col = content_col.child(card);
+    }
+
+    col()
+        .key("template-cutaway-shell")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(vp.gap())
+        .child(path_bar)
+        .child(summary_strip)
+        .child(
+            row()
+                .key("template-cutaway-pane")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .gap(vp.gap())
+                .child(
+                    vscroll_keyed(
+                        checks_col.h_full().min_h(0.0),
+                        pane_scroll_key("cutaway-buckets-scroll", pane),
+                        p,
+                    )
+                    .w(0.0)
+                    .grow(1.0)
+                    .min_w(0.0),
+                )
+                .child(
+                    vscroll_keyed(
+                        content_col.h_full().min_h(0.0),
+                        pane_scroll_key("cutaway-content-scroll", pane),
+                        p,
+                    )
+                    .w(0.0)
+                    .grow(1.12)
+                    .min_w(0.0),
+                ),
+        )
+}
+
+/// Card heading with one quiet mono note on the right.
+fn cutaway_card_head(title: &'static str, note: String, p: InkwakePalette) -> El {
+    row()
+        .w_full()
+        .h(22.0)
+        .gap(8.0)
+        .center_y()
+        .child(calm_heading(title, p))
+        .child(text(note).font(TY_MONO_SM).color(rgba(p.muted)))
+}
+
+/// Pressable list row shared by the cutaway cards. Rows are split by hairlines, not boxes.
+fn cutaway_row(key: impl Into<String>, p: InkwakePalette) -> El {
+    row()
+        .key(key.into())
+        .role("button")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .min_h(31.0)
+        .px(6.0)
+        .py(4.0)
+        .gap(9.0)
+        .center_y()
+        .radius(6.0)
+        .hover_fill(rgba(p.sea_soft))
+}
+
+fn count_noun(n: usize, noun: &str) -> String {
+    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
 }
 
 /// Calm Tier-2 cross-page Template Content Blueprint card inside Template Cutaway.
@@ -3365,7 +3414,7 @@ fn template_content_blueprint_card(
     let summary_fg = if bp.median_signal_ratio_pct < 40 {
         rgba(p.warn)
     } else {
-        with_alpha(p.muted, 0.72)
+        rgba(p.muted)
     };
 
     let bp_title = format!("Content Blueprint · {}", bp.template_id);
@@ -3373,7 +3422,7 @@ fn template_content_blueprint_card(
     let bp_spec = s.table_view_spec("cutaway-content-bp");
     let bp_filtered = apply_table_view(&bp_sheet, bp_spec);
 
-    let export_bar = table_ui::table_controls_bar(
+    let export_bar = table_ui::table_controls(
         "exp-tpl-content",
         "cutaway-content-bp",
         bp_title.clone(),
@@ -3382,6 +3431,7 @@ fn template_content_blueprint_card(
             template_id: bp.template_id.clone(),
         },
         Vec::new(),
+        vp.is_side_by_side() || vp.is_compact(),
         s,
         p,
     );
@@ -3395,7 +3445,7 @@ fn template_content_blueprint_card(
                 .center_y()
                 .justify_between()
                 .gap(8.0)
-                .child(calm_heading("Template Content Blueprint", p))
+                .child(calm_heading("Content Blueprint", p))
                 .child(export_bar),
         )
         .child(
@@ -3418,9 +3468,10 @@ fn template_content_blueprint_card(
             .w_full()
             .gap(6.0)
             .child(
-                text("CONSENSUS H2 SKELETON")
+                text("CONSENSUS H2 SKELETON · PAGES WITH THE SECTION, AVG WORDS")
                     .font(TY_EYEBROW)
-                    .color(with_alpha(p.muted, 0.78)),
+                    .color(rgba(p.muted))
+                    .truncate(),
             );
 
         if let Some(strip) = table_ui::active_filters_strip(
@@ -3450,7 +3501,7 @@ fn template_content_blueprint_card(
                     ),
             );
         } else {
-            let bar_fill = with_alpha(p.ink2, if s.dark { 0.48 } else { 0.36 });
+            let bar_fill = rgba(p.sea);
             let row_limit = if bp_spec.has_user_controls() { 50 } else { 8 };
             for (display_idx, &h_idx) in bp_filtered
                 .matching_row_indices
@@ -3472,48 +3523,54 @@ fn template_content_blueprint_card(
                 let mut bar_row = row()
                     .key(format!("bp-consensus-{display_idx}"))
                     .w_full()
+                    .px(6.0)
+                    .min_h(20.0)
                     .gap(8.0)
                     .center_y()
                     .child(
-                        el().px(5.5)
-                            .py(1.5)
-                            .radius(4.0)
-                            .fill(rgba(p.sunk))
-                            .border(1.0, with_alpha(p.line_soft, 0.42))
-                            .child(
-                                text(lvl_tag)
-                                    .font(TY_MONO_SM)
-                                    .color(with_alpha(p.muted, 0.82)),
-                            ),
+                        text(lvl_tag)
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.muted))
+                            .w(if ch.level == 0 { 30.0 } else { 16.0 }),
                     )
                     .child(
                         text(ch.display_heading.clone())
                             .font(TY_LABEL)
                             .color(rgba(p.ink))
+                            .w(0.0)
                             .grow(1.0)
-                            .shrink()
+                            .min_w(0.0)
                             .truncate(),
-                    );
-
-                if vp.width >= 680.0 {
-                    bar_row = bar_row.child(
+                    )
+                    .child(
                         row()
-                            .w(96.0)
+                            .w(0.0)
+                            .grow(if vp.is_compact() { 0.5 } else { 1.0 })
                             .h(6.0)
                             .radius(3.0)
-                            .fill(rgba(p.sunk))
+                            .fill(with_alpha(p.line_soft, 0.35))
                             .child(el().grow(frac).h_full().radius(3.0).fill(bar_fill))
                             .child(el().grow((1.0 - frac).max(0.0)).h_full()),
+                    )
+                    .child(
+                        text(format!("{pct_clamped}%"))
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.ink2))
+                            .w(32.0),
+                    );
+                if !vp.is_compact() {
+                    bar_row = bar_row.child(
+                        text(format!("{}/{}", ch.present_pages, ch.total_pages))
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.muted))
+                            .w(48.0),
                     );
                 }
-
                 bar_row = bar_row.child(
-                    text(format!(
-                        "{}% ({}/{}) · avg {}w",
-                        pct_clamped, ch.present_pages, ch.total_pages, ch.avg_words
-                    ))
-                    .font(TY_MONO_SM)
-                    .color(with_alpha(p.muted, 0.78)),
+                    text(format!("{}w", ch.avg_words))
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.muted))
+                        .w(36.0),
                 );
 
                 skeleton = skeleton.child(bar_row);
@@ -3529,7 +3586,7 @@ fn template_content_blueprint_card(
         let co_spec = s.table_view_spec("cutaway-content-outliers");
         let co_filtered = apply_table_view(&co_sheet, co_spec);
 
-        let co_controls = table_ui::table_controls_bar(
+        let co_controls = table_ui::table_controls(
             "exp-cutaway-content-outliers",
             "cutaway-content-outliers",
             co_title.clone(),
@@ -3538,6 +3595,7 @@ fn template_content_blueprint_card(
                 template_id: bp.template_id.clone(),
             },
             Vec::new(),
+            vp.is_side_by_side() || vp.is_compact(),
             s,
             p,
         );
@@ -3556,7 +3614,7 @@ fn template_content_blueprint_card(
                     .child(
                         text("OUTLIER PAGES MISSING SECTIONS")
                             .font(TY_EYEBROW)
-                            .color(with_alpha(p.muted, 0.78))
+                            .color(rgba(p.muted))
                             .grow(1.0)
                             .shrink()
                             .min_w(0.0)
@@ -3605,56 +3663,40 @@ fn template_content_blueprint_card(
                 let pid = outlier.page_id;
                 let short = short_url_path(&outlier.url);
                 let missing_label = if outlier.missing_headings.is_empty() {
-                    format!("Thin ({}w)", outlier.body_words)
+                    "Thin body copy".to_owned()
                 } else {
                     format!("Missing: {}", outlier.missing_headings.join(", "))
                 };
 
+                if display_idx > 0 {
+                    outliers_col = outliers_col.child(list_rule(p));
+                }
                 outliers_col = outliers_col.child(
-                    row()
-                        .key(format!("bp-outlier-{display_idx}"))
-                        .role("button")
+                    cutaway_row(format!("bp-outlier-{display_idx}"), p)
                         .label(format!("Inspect outlier page {short}"))
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .w_full()
-                        .px(9.0)
-                        .py(6.5)
-                        .gap(8.0)
-                        .center_y()
-                        .radius(6.0)
-                        .fill(rgba(p.sunk))
-                        .border(1.0, with_alpha(p.line, if s.dark { 0.20 } else { 0.12 }))
-                        .hover_fill(rgba(p.sea_soft))
                         .on_press(move |s: &mut State| {
                             s.open_page_in_pane(pane, pid, OpenHint::Auto);
                         })
                         .child(
-                            text(short)
-                                .font(TY_MONO_SM)
-                                .color(rgba(p.ink))
+                            col()
+                                .gap(1.0)
+                                .w(0.0)
                                 .grow(1.0)
-                                .shrink()
-                                .truncate(),
+                                .min_w(0.0)
+                                .child(text(short).font(TY_MONO).color(rgba(p.ink)).truncate())
+                                .child(
+                                    text(missing_label)
+                                        .font(TY_LABEL)
+                                        .color(rgba(p.warn))
+                                        .truncate(),
+                                ),
                         )
                         .child(
                             text(format!("{}w", outlier.body_words))
                                 .font(TY_MONO_SM)
-                                .color(with_alpha(p.muted, 0.72)),
+                                .color(rgba(p.muted)),
                         )
-                        .child(
-                            el().px(7.0)
-                                .py(2.0)
-                                .radius(4.0)
-                                .fill(rgba(p.warn_soft))
-                                .border(1.0, with_alpha(p.warn, 0.55))
-                                .child(
-                                    text(missing_label)
-                                        .font(TY_MONO_SM)
-                                        .color(rgba(p.warn))
-                                        .truncate(),
-                                ),
-                        ),
+                        .child(icon_arrow_right(10.0, rgba(p.sea))),
                 );
             }
         }
@@ -3686,10 +3728,9 @@ fn template_schema_blueprint_card(
     };
 
     let summary_txt = format!(
-        "{}/{} with schema ({schema_pct}%) · {}/100 avg · OG {}/{} ({og_pct}%)",
+        "{}/{} with schema ({schema_pct}%) · OG {}/{} ({og_pct}%)",
         sbp.pages_with_schema,
         sbp.pages_analyzed,
-        sbp.avg_health_score,
         sbp.pages_with_og_card,
         sbp.pages_analyzed
     );
@@ -3721,7 +3762,7 @@ fn template_schema_blueprint_card(
                 .font(TY_MONO_SM)
                 .color(health_fg),
         )
-        .child(table_ui::table_controls_bar(
+        .child(table_ui::table_controls(
             "exp-tpl-schema",
             "cutaway-schema-bp",
             sbp_title.clone(),
@@ -3730,6 +3771,7 @@ fn template_schema_blueprint_card(
                 template_id: sbp.template_id.clone(),
             },
             Vec::new(),
+            vp.is_side_by_side() || vp.is_compact(),
             s,
             p,
         ));
@@ -3738,12 +3780,12 @@ fn template_schema_blueprint_card(
         col()
             .w_full()
             .gap(4.0)
-            .child(calm_heading("Template Schema & Rich Coverage", p))
+            .child(calm_heading("Schema & Rich Coverage", p))
             .child(right_badges)
             .child(
                 text(summary_txt)
                     .font(TY_MONO_SM)
-                    .color(with_alpha(p.muted, 0.78))
+                    .color(rgba(p.muted))
                     .w_full()
                     .wrap(),
             )
@@ -3757,13 +3799,13 @@ fn template_schema_blueprint_card(
                     .center_y()
                     .justify_between()
                     .gap(8.0)
-                    .child(calm_heading("Template Schema & Rich Coverage", p))
+                    .child(calm_heading("Schema & Rich Coverage", p))
                     .child(right_badges),
             )
             .child(
                 text(summary_txt)
                     .font(TY_MONO_SM)
-                    .color(with_alpha(p.muted, 0.78))
+                    .color(rgba(p.muted))
                     .w_full()
                     .truncate(),
             )
@@ -3783,7 +3825,7 @@ fn template_schema_blueprint_card(
             .child(
                 text("DETECTED SCHEMA TYPES")
                     .font(TY_EYEBROW)
-                    .color(with_alpha(p.muted, 0.78)),
+                    .color(rgba(p.muted)),
             );
 
         if let Some(strip) = table_ui::active_filters_strip(
@@ -3824,69 +3866,64 @@ fn template_schema_blueprint_card(
                     continue;
                 };
                 let frac = (tc.pages_present as f32 / analyzed as f32).clamp(0.04, 1.0);
-                let bar_color = if tc.pages_with_errors > 0 {
-                    rgba(p.coral)
-                } else if tc.pages_eligible > 0 && tc.pages_eligible >= tc.pages_present {
+                let bar_color = if tc.pages_eligible > 0 && tc.pages_eligible >= tc.pages_present {
                     rgba(p.good)
                 } else {
                     rgba(p.sea)
                 };
 
-                let mut stats_parts = vec![format!("{}/{} pages", tc.pages_present, sbp.pages_analyzed)];
+                let mut stats_parts = vec![format!("{}/{}", tc.pages_present, sbp.pages_analyzed)];
                 if tc.pages_eligible > 0 {
                     stats_parts.push(format!("{} eligible", tc.pages_eligible));
                 }
-                if tc.pages_with_errors > 0 {
-                    stats_parts.push(format!(
-                        "{} error{}",
-                        tc.pages_with_errors,
-                        if tc.pages_with_errors == 1 { "" } else { "s" }
-                    ));
-                }
-
-                let mut bar_row = row()
-                    .key(format!("sbp-type-{display_idx}"))
-                    .w_full()
+                let mut stats = row()
+                    .w(0.0)
+                    .grow(1.35)
+                    .min_w(0.0)
                     .gap(8.0)
                     .center_y()
                     .child(
-                        el().px(6.5)
-                            .py(2.0)
-                            .radius(4.0)
-                            .fill(rgba(p.sunk))
-                            .border(1.0, with_alpha(p.line_soft, 0.42))
-                            .child(
-                                text(tc.schema_type.clone())
-                                    .font(TY_MONO_SM)
-                                    .color(rgba(p.ink)),
-                            ),
-                    )
-                    .child(spacer());
-
-                if vp.width >= 680.0 {
-                    bar_row = bar_row.child(
-                        row()
-                            .w(104.0)
-                            .h(6.0)
-                            .radius(3.0)
-                            .fill(rgba(p.sunk))
-                            .child(el().grow(frac).h_full().radius(3.0).fill(bar_color))
-                            .child(el().grow((1.0 - frac).max(0.0)).h_full()),
+                        text(stats_parts.join(" · "))
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.muted))
+                            .shrink()
+                            .truncate(),
+                    );
+                if tc.pages_with_errors > 0 {
+                    stats = stats.child(
+                        text(count_noun(tc.pages_with_errors, "error"))
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.coral)),
                     );
                 }
 
-                let mut stats_el = text(stats_parts.join(" · "))
-                    .font(TY_MONO_SM)
-                    .color(if tc.pages_with_errors > 0 {
-                        rgba(p.coral)
-                    } else {
-                        with_alpha(p.muted, 0.80)
-                    })
-                    .truncate();
-                if vp.width >= 820.0 {
-                    stats_el = stats_el.w(232.0);
-                }
-                bar_row = bar_row.child(stats_el);
+                let bar_row = row()
+                    .key(format!("sbp-type-{display_idx}"))
+                    .w_full()
+                    .px(6.0)
+                    .min_h(20.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(tc.schema_type.clone())
+                            .font(TY_MONO)
+                            .color(rgba(p.ink))
+                            .w(0.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
+                    )
+                    .child(
+                        row()
+                            .w(0.0)
+                            .grow(0.6)
+                            .h(6.0)
+                            .radius(3.0)
+                            .fill(with_alpha(p.line_soft, 0.35))
+                            .child(el().grow(frac).h_full().radius(3.0).fill(bar_color))
+                            .child(el().grow((1.0 - frac).max(0.0)).h_full()),
+                    )
+                    .child(stats);
 
                 types_col = types_col.child(bar_row);
             }
@@ -3896,7 +3933,7 @@ fn template_schema_blueprint_card(
     }
 
     if !sbp.common_missing_fields.is_empty() {
-        let chips_per_row = if vp.width >= 960.0 { 4 } else { 2 };
+        let chips_per_row = if vp.width >= 1280.0 { 4 } else { 3 };
         let mut missing_col = col()
             .key("sbp-missing-fields")
             .w_full()
@@ -3904,7 +3941,7 @@ fn template_schema_blueprint_card(
             .child(
                 text("COMMON MISSING FIELDS")
                     .font(TY_EYEBROW)
-                    .color(with_alpha(p.muted, 0.78)),
+                    .color(rgba(p.muted)),
             );
 
         let top_missing: Vec<&(String, usize)> = sbp.common_missing_fields.iter().take(8).collect();
@@ -3943,7 +3980,7 @@ fn template_schema_blueprint_card(
         let so_spec = s.table_view_spec("cutaway-schema-outliers");
         let so_filtered = apply_table_view(&so_sheet, so_spec);
 
-        let so_controls = table_ui::table_controls_bar(
+        let so_controls = table_ui::table_controls(
             "exp-cutaway-schema-outliers",
             "cutaway-schema-outliers",
             so_title.clone(),
@@ -3952,6 +3989,7 @@ fn template_schema_blueprint_card(
                 template_id: sbp.template_id.clone(),
             },
             Vec::new(),
+            vp.is_side_by_side() || vp.is_compact(),
             s,
             p,
         );
@@ -3968,9 +4006,9 @@ fn template_schema_blueprint_card(
                     .justify_between()
                     .gap(8.0)
                     .child(
-                        text("SCHEMA OUTLIERS (click to open Schema & Rich tab)")
+                        text("SCHEMA OUTLIERS")
                             .font(TY_EYEBROW)
-                            .color(with_alpha(p.muted, 0.78))
+                            .color(rgba(p.muted))
                             .grow(1.0)
                             .shrink()
                             .min_w(0.0)
@@ -4020,70 +4058,37 @@ fn template_schema_blueprint_card(
                 let short = short_url_path(&outlier.url);
                 let is_severe = outlier.health_score < 55
                     || outlier.reason.to_ascii_lowercase().contains("syntax");
-                let (badge_bg, badge_bdr, badge_fg) = if is_severe {
-                    (
-                        rgba(p.coral_soft),
-                        with_alpha(p.coral, 0.58),
-                        rgba(p.coral),
-                    )
-                } else {
-                    (
-                        rgba(p.warn_soft),
-                        with_alpha(p.warn, 0.55),
-                        rgba(p.warn),
-                    )
-                };
+                let tone = if is_severe { p.coral } else { p.warn };
 
+                if display_idx > 0 {
+                    outliers_col = outliers_col.child(list_rule(p));
+                }
                 outliers_col = outliers_col.child(
-                    row()
-                        .key(format!("sbp-outlier-{display_idx}"))
-                        .role("button")
+                    cutaway_row(format!("sbp-outlier-{display_idx}"), p)
                         .label(format!("Inspect schema outlier {short}"))
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .w_full()
-                        .px(9.0)
-                        .py(6.5)
-                        .gap(8.0)
-                        .center_y()
-                        .radius(6.0)
-                        .fill(rgba(p.sunk))
-                        .border(1.0, with_alpha(p.line, if s.dark { 0.20 } else { 0.12 }))
-                        .hover_fill(rgba(p.sea_soft))
                         .on_press(move |s: &mut State| {
                             s.open_page_section_in_pane(pane, pid, PageSection::Schema, OpenHint::Auto);
                         })
                         .child(
-                            text(short)
-                                .font(TY_MONO_SM)
-                                .color(rgba(p.ink))
+                            col()
+                                .gap(1.0)
+                                .w(0.0)
                                 .grow(1.0)
-                                .shrink()
-                                .truncate(),
-                        )
-                        .child(
-                            text(format!("{}/100", outlier.health_score))
-                                .font(TY_MONO_SM)
-                                .color(badge_fg),
-                        )
-                        .child(
-                            el().px(7.0)
-                                .py(2.0)
-                                .radius(4.0)
-                                .fill(badge_bg)
-                                .border(1.0, badge_bdr)
+                                .min_w(0.0)
+                                .child(text(short).font(TY_MONO).color(rgba(p.ink)).truncate())
                                 .child(
                                     text(outlier.reason.clone())
-                                        .font(TY_MONO_SM)
-                                        .color(badge_fg)
+                                        .font(TY_LABEL)
+                                        .color(rgba(tone))
                                         .truncate(),
                                 ),
                         )
                         .child(
-                            text("Schema ->")
+                            text(format!("{}/100", outlier.health_score))
                                 .font(TY_MONO_SM)
-                                .color(rgba(p.sea)),
-                        ),
+                                .color(rgba(tone)),
+                        )
+                        .child(icon_arrow_right(10.0, rgba(p.sea))),
                 );
             }
         }
@@ -4125,7 +4130,7 @@ pub fn template_missing_pane(
                         .color(rgba(p.ink)),
                 )
                 .child(
-                    action_button("missing-go-up", "^ Up to Overview", true, p)
+                    icon_action_button("missing-go-up", |c| icon_arrow_up(12.0, c), "Up to Overview", true, p)
                         .on_press(move |s: &mut State| s.go_up_in_pane(pane)),
                 ),
         )

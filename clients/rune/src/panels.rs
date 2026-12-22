@@ -17,10 +17,10 @@ use crate::mascot::{self, GeniusSlotId};
 use crate::table_ui;
 use crate::theme::{
     LayoutTier, SCROLLBAR_GUTTER, TY_BRAND, TY_CARD_TITLE, TY_EYEBROW, TY_HERO, TY_LABEL,
-    TY_MONO_SM, ViewportLayout, action_button, brand_emblem_tile, calm_heading, card_col,
-    contract_meter, cta_shadow_color, drill_chip, glint_dot, hard_shadow, health_ring_gauge, hero_card_col,
+    TY_MONO, TY_MONO_SM, ViewportLayout, action_button, brand_emblem_tile, calm_heading, card_col,
+    contract_meter, cta_shadow_color, depth_badge, drill_chip, glint_dot, hard_shadow, health_ring_gauge, hero_card_col,
     icon_action_button, icon_arrow_left, icon_arrow_right, icon_arrow_up, icon_chevron_right,
-    icon_close, icon_drawer_chevron, icon_home, icon_only_button, icon_split, ink_shadow_color, pane_scroll_key, pill, rgba, screentone_shape, section_heading, status_badge,
+    icon_close, icon_drawer_chevron, icon_home, icon_only_button, icon_split, ink_shadow_color, pane_scroll_key, pill, rgba, screentone_shape, section_heading, small_tag, status_badge,
     verdict_tone_colors, vscroll, vscroll_keyed, with_alpha,
 };
 use crate::{OpticalLens, State, UnlockIntent};
@@ -96,7 +96,7 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
             plan_tier,
         } => (
             if vp.is_compact() {
-                format!("Cloud: {org_slug}")
+                "Cloud".to_owned()
             } else {
                 format!("Cloud: {org_slug} ({plan_tier})")
             },
@@ -890,6 +890,8 @@ pub fn structural_path_bar(
                     .radius(5.0)
                     .fill(Color::TRANSPARENT)
                     .hover_fill(rgba(p.sea_soft))
+                    .shrink()
+                    .min_w(0.0)
                     .on_press(move |s: &mut State| s.navigate_crumb_in_pane(pane, target.clone()))
                     .child(
                         text(display_lbl)
@@ -2680,10 +2682,12 @@ fn cloud_footer_card(s: &State, p: InkwakePalette) -> El {
 
 /// Zoom Level 3: Pull-Up Scoped Virtualized 100k+ Row Ledger (only mounts when expanded;
 /// when collapsed, its toggle lives cleanly inside the single unified `optical_bezel`).
-pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette) -> Option<El> {
+pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette, vp: ViewportLayout) -> Option<El> {
     if !s.ledger_open {
         return None;
     }
+    // Narrow windows keep status, URL and health. The other columns return from 760pt up.
+    let compact = vp.is_compact();
     let connected = !matches!(s.app.cloud_state(), CloudConnectionState::OfflineOss);
     let spec = s.table_view_spec("url-ledger");
     let use_filtered = spec.has_user_controls();
@@ -2751,16 +2755,10 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette) -> Option<El> {
     }
     let export_spec = export_spec.with_context_filters(context_filters);
 
-    let ledger_headline = if use_filtered {
-        format!(
-            "SCOPED LEDGER · {shown_count} of {} URLs · {scope_desc}",
-            s.slice.total_matching
-        )
+    let ledger_note = if use_filtered {
+        format!("{shown_count} of {} URLs · {scope_desc}", s.slice.total_matching)
     } else {
-        format!(
-            "SCOPED LEDGER · {} URLs · {scope_desc}",
-            s.slice.total_matching
-        )
+        format!("{} URLs · {scope_desc}", s.slice.total_matching)
     };
 
     let dock_header = row()
@@ -2779,10 +2777,13 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette) -> Option<El> {
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
+                .child(text("URL Ledger").font(TY_CARD_TITLE).color(rgba(p.ink)))
                 .child(
-                    text(ledger_headline)
-                        .font(type_::LABEL)
-                        .color(rgba(p.ink))
+                    text(ledger_note)
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.muted))
+                        .shrink()
+                        .min_w(0.0)
                         .truncate(),
                 ),
         )
@@ -2941,6 +2942,7 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette) -> Option<El> {
 
     let sort_header_cell = |key: &'static str,
                             lbl: &'static str,
+                            lbl_caps: &'static str,
                             col_id: SortColumn,
                             sheet_col: usize,
                             sheet_col_name: &'static str,
@@ -2949,11 +2951,6 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette) -> Option<El> {
         let (is_sorted, desc) = match &spec.sort {
             Some(ts) => (ts.column_index == sheet_col, ts.descending),
             None => (s.sort == col_id, s.descending),
-        };
-        let label_txt = if is_sorted {
-            format!("{lbl} {}", if desc { "v" } else { "^" })
-        } else {
-            lbl.to_owned()
         };
         let sort_btn = el()
             .key(key)
@@ -2971,16 +2968,11 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette) -> Option<El> {
                 }
                 st.toggle_sort(col_id);
             })
-            .child(
-                text(label_txt)
-                    .font(type_::LABEL)
-                    .color(if is_sorted {
-                        rgba(p.ink)
-                    } else {
-                        rgba(p.muted)
-                    })
-                    .truncate(),
-            );
+            .child(table_ui::sort_label(
+                lbl_caps,
+                is_sorted.then_some(desc),
+                rgba(if is_sorted { p.sea } else { p.muted }),
+            ));
         let mut cell = row()
             .gap(2.0)
             .center_y()
@@ -2996,13 +2988,11 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette) -> Option<El> {
         cell
     };
 
-    let title_sorted = spec.sort.as_ref().is_some_and(|ts| ts.column_index == 11);
-    let title_lbl = match &spec.sort {
-        Some(ts) if ts.column_index == 11 => {
-            format!("Title {}", if ts.descending { "v" } else { "^" })
-        }
-        _ => "Title".to_owned(),
-    };
+    let title_sorted = spec
+        .sort
+        .as_ref()
+        .filter(|ts| ts.column_index == 11)
+        .map(|ts| ts.descending);
     let title_header_cell = row()
         .gap(2.0)
         .center_y()
@@ -3022,32 +3012,28 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette) -> Option<El> {
                 .on_press(|st: &mut State| {
                     st.toggle_table_sort("url-ledger", 11, "Title", false);
                 })
-                .child(
-                    text(title_lbl)
-                        .font(type_::LABEL)
-                        .color(if title_sorted {
-                            rgba(p.ink)
-                        } else {
-                            rgba(p.muted)
-                        })
-                        .truncate(),
-                ),
+                .child(table_ui::sort_label(
+                    "TITLE",
+                    title_sorted,
+                    rgba(if title_sorted.is_some() { p.sea } else { p.muted }),
+                )),
         )
         .child(col_funnel_btn(11, "Title"));
 
     let mut header = row()
         .key("ledger-table-header")
         .w_full()
-        .h(26.0)
+        .h(28.0)
         .pl(10.0)
         .pr(10.0 + SCROLLBAR_GUTTER)
         .gap(10.0)
         .center_y()
         .fill(rgba(p.sunk))
-        .radius(5.0)
+        .radius(6.0)
         .child(sort_header_cell(
             "sort-Status",
             "Status",
+            "STATUS",
             SortColumn::Status,
             0,
             "Status",
@@ -3057,16 +3043,20 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette) -> Option<El> {
         .child(sort_header_cell(
             "sort-URL",
             "URL",
+            "URL",
             SortColumn::Url,
             1,
             "URL",
             None,
             Some(1.6),
-        ))
+        ));
+    if !compact {
+        header = header
         .child(title_header_cell)
         .child(sort_header_cell(
             "sort-Depth",
             "Depth",
+            "DEPTH",
             SortColumn::Depth,
             3,
             "Depth",
@@ -3076,18 +3066,21 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette) -> Option<El> {
         .child(sort_header_cell(
             "sort-Words",
             "Words",
+            "WORDS",
             SortColumn::WordCount,
             5,
             "Words",
             Some(66.0),
             None,
         ));
-    if connected {
-        header = header.child(text("Clicks").font(type_::LABEL).color(rgba(p.sea)).w(54.0));
+    }
+    if connected && !compact {
+        header = header.child(text("CLICKS").font(TY_EYEBROW).color(rgba(p.muted)).w(54.0));
     }
     header = header.child(sort_header_cell(
         "sort-Health",
         "Health",
+        "HEALTH",
         SortColumn::Issues,
         9,
         "Issues",
@@ -3151,7 +3144,7 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette) -> Option<El> {
                     };
                     let item = &s.slice.rows[row_idx.min(s.slice.rows.len() - 1)];
                     let selected = s.selected_page_id == Some(item.id);
-                    ledger_row(item, selected, connected, p)
+                    ledger_row(item, &ledger_url_label(s, &item.url), selected, connected, compact, p)
                 },
             )
             .virtual_rows_version(version);
@@ -3168,40 +3161,55 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette) -> Option<El> {
         )
     };
 
+    let search = text_input(&s.search_input, type_::BODY)
+        .single_line()
+        .key("search-input")
+        .label("Filter scoped URLs")
+        .placeholder("Filter URL or title...", rgba(p.muted))
+        .color(rgba(p.ink))
+        .h(26.0)
+        .px(9.0)
+        .py(4.5)
+        .radius(8.0)
+        .fill(rgba(p.paper))
+        .border(1.0, with_alpha(p.line, if s.dark { 0.34 } else { 0.22 }))
+        .focus_border(rgba(p.gold))
+        .on_edit(|s: &mut State| &mut s.search_input);
+    let ledger_toolbar = if compact {
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(row().w_full().child(dock_header))
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(ledger_controls)
+                    .child(search.w(0.0).grow(1.0).min_w(0.0)),
+            )
+    } else {
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(dock_header)
+            .child(ledger_controls)
+            .child(search.w(210.0))
+    };
+
     let mut panel = col()
         .key("scoped-ledger-panel")
         .w_full()
-        .h(if use_filtered { 246.0 } else { 215.0 })
-        .padding(8.0)
+        .h(if use_filtered { 254.0 } else { 222.0 } + if compact { 34.0 } else { 0.0 })
+        .px(12.0)
+        .pt(9.0)
+        .pb(8.0)
         .gap(6.0)
-        .radius(radius::MD)
+        .radius(12.0)
         .fill(rgba(p.panel))
-        .border(1.0, rgba(p.line))
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(dock_header)
-                .child(ledger_controls)
-                .child(
-                    text_input(&s.search_input, type_::BODY)
-                        .single_line()
-                        .key("search-input")
-                        .label("Filter scoped URLs")
-                        .placeholder("Filter URL or title...", rgba(p.muted))
-                        .color(rgba(p.ink))
-                        .w(210.0)
-                        .h(28.0)
-                        .px(8.0)
-                        .py(5.5)
-                        .radius(radius::SM)
-                        .fill(rgba(p.sunk))
-                        .border(1.0, rgba(p.line_soft))
-                        .focus_border(rgba(p.gold))
-                        .on_edit(|s: &mut State| &mut s.search_input),
-                ),
-        )
+        .border(1.2, with_alpha(p.line, if s.dark { 0.44 } else { 0.34 }))
+        .child(ledger_toolbar)
         .child(header);
 
     if use_filtered {
@@ -3235,15 +3243,30 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette) -> Option<El> {
     Some(panel.child(rows_area))
 }
 
-fn ledger_row(item: &PageRow, selected: bool, connected: bool, p: InkwakePalette) -> El {
+/// Path only for pages on the crawled host. Pages on another host keep the host in view.
+fn ledger_url_label(s: &State, url: &str) -> String {
+    let same_host = s
+        .active_run()
+        .is_some_and(|r| short_host_label(&r.start_url) == short_host_label(url));
+    if same_host { short_url_path(url) } else { url.to_owned() }
+}
+
+fn ledger_row(
+    item: &PageRow,
+    url_label: &str,
+    selected: bool,
+    connected: bool,
+    compact: bool,
+    p: InkwakePalette,
+) -> El {
     let id = item.id;
     let title = item.title.as_deref().unwrap_or("(no title)");
-    let issue_color = if item.critical_count > 0 {
-        rgba(p.coral)
+    let health = if item.critical_count > 0 {
+        small_tag(format!("{} iss", item.issues_count.max(item.critical_count)), p.coral, p.coral_soft)
     } else if item.issues_count > 0 {
-        rgba(p.warn)
+        small_tag(format!("{} iss", item.issues_count), p.warn, p.warn_soft)
     } else {
-        rgba(p.good)
+        text("OK").font(TY_MONO_SM).color(rgba(p.good))
     };
 
     let mut r = row()
@@ -3257,51 +3280,55 @@ fn ledger_row(item: &PageRow, selected: bool, connected: bool, p: InkwakePalette
         .px(10.0)
         .gap(10.0)
         .center_y()
-        .radius(5.0)
+        .radius(6.0)
         .fill(if selected {
-            rgba(p.gold_soft)
+            rgba(p.sea_soft)
         } else {
             Color::TRANSPARENT
         })
         .border(
             1.0,
             if selected {
-                rgba(p.gold)
+                rgba(p.sea)
             } else {
                 Color::TRANSPARENT
             },
         )
-        .hover_fill(rgba(p.sea_soft))
+        .hover_fill(rgba(if selected { p.sea_soft } else { p.sunk }))
         .on_press(move |s: &mut State| {
             let target_pane = s.workspace.focused_pane;
             s.open_page_in_pane(target_pane, id, OpenHint::Auto);
         })
         .child(el().w(70.0).child(status_badge(item.status_code, item.redirect_hops, p)))
         .child(
-            text(item.url.clone())
-                .font(type_::LABEL)
+            text(url_label.to_owned())
+                .font(TY_MONO)
                 .color(rgba(p.ink))
                 .grow(1.6)
                 .shrink()
                 .truncate(),
-        )
+        );
+    if compact {
+        return r.child(el().w(68.0).child(health));
+    }
+    r = r
         .child(
             text(title.to_owned())
-                .font(type_::LABEL)
+                .font(TY_LABEL)
                 .color(rgba(p.ink2))
                 .grow(1.0)
                 .shrink()
                 .truncate(),
         )
-        .child(
-            text(format!("d{}", item.depth))
-                .font(type_::LABEL)
-                .color(rgba(p.muted))
-                .w(60.0),
-        )
+        .child(el().w(60.0).child(depth_badge(
+            &format!("D{}", item.depth),
+            false,
+            item.depth >= 4,
+            p,
+        )))
         .child(
             text(format!("{}w", item.word_count))
-                .font(type_::LABEL)
+                .font(TY_MONO_SM)
                 .color(rgba(p.muted))
                 .w(66.0),
         );
@@ -3313,19 +3340,10 @@ fn ledger_row(item: &PageRow, selected: bool, connected: bool, p: InkwakePalette
             .and_then(|o| o.gsc_clicks_28d)
             .map(|c| c.to_string())
             .unwrap_or_else(|| "-".to_owned());
-        r = r.child(text(clicks).font(type_::LABEL).color(rgba(p.sea)).w(54.0));
+        r = r.child(text(clicks).font(TY_MONO_SM).color(rgba(p.sea)).w(54.0));
     }
 
-    r.child(
-        text(if item.issues_count == 0 {
-            "OK".to_owned()
-        } else {
-            format!("{} iss", item.issues_count)
-        })
-        .font(type_::LABEL)
-        .color(issue_color)
-        .w(68.0),
-    )
+    r.child(el().w(68.0).child(health))
 }
 
 /// Unified Bottom Command Bezel: adapts cleanly from 1 row to 2 rows below 880pt.

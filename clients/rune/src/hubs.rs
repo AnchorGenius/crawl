@@ -8,25 +8,20 @@ use crawl_app_api::{
     sheet_depth_bucket_pages, sheet_latency_histogram, sheet_link_corridors, sheet_outliers_pages,
     sheet_root_causes, sheet_templates, short_url_path, template_health_score,
 };
-use rune::tok::TextStyle;
 use rune::{Color, Cursor, El, col, el, row, spacer, text};
 
 use crate::theme::{
     SCROLLBAR_GUTTER, TY_BODY, TY_CARD_TITLE, TY_EYEBROW, TY_LABEL, TY_MONO, TY_MONO_SM,
     TY_PAGE_TITLE, ViewportLayout, action_button, calm_heading, card_col, contract_meter,
     link_status_badge, pane_scroll_key, pill, rgba, status_badge, template_palette_rgba8,
-    drill_chip, icon_arrow_right, icon_close, icon_drawer_chevron, list_rule, vscroll_keyed,
-    with_alpha,
+    depth_badge, drill_chip, hub_strip, icon_arrow_right, icon_close, icon_drawer_chevron,
+    list_rule, small_tag, strip_cell, table_header_row, vscroll_keyed, with_alpha,
 };
 use crate::mascot::{self, GeniusSlotId, GeniusState};
 use crate::{OutliersHubMode, State, TemplateSortCol, export_ui, panels, table_ui};
 
 const HUB_TICKET_EXPAND_KEY: usize = 900_001;
 const LATENCY_LABELS: [&str; 5] = ["<100ms", "100-200ms", "200-400ms", "400-800ms", "800ms+"];
-
-const TY_KPI_VAL: TextStyle = TextStyle::new(20.0, 800.0)
-    .tracking(-0.3)
-    .features("'tnum' 1");
 
 /// Slim horizontal section switcher displayed across crawl views (Overview, Hubs, Cutaway, Ledger)
 /// so the operator can jump between top-level crawl sections in a single click.
@@ -4602,74 +4597,6 @@ fn render_signals_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: Pa
 // Shared Hub UI Primitives
 // =============================================================================
 
-/// One figure inside a [`hub_strip`]: eyebrow, value and a short qualifier on the value's baseline.
-/// `tone` is reserved for figures that need attention; healthy figures stay in ink.
-fn strip_cell(
-    key: &'static str,
-    eyebrow: &'static str,
-    value: String,
-    sub: String,
-    tone: Option<Rgba8>,
-    p: InkwakePalette,
-) -> El {
-    col()
-        .key(key)
-        .w(0.0)
-        .grow(1.0)
-        .min_w(0.0)
-        .px(12.0)
-        .py(5.0)
-        .gap(1.0)
-        .radius(8.0)
-        .child(text(eyebrow).font(TY_EYEBROW).color(rgba(p.muted)).truncate())
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .items_baseline()
-                .child(
-                    text(value)
-                        .font(TY_KPI_VAL)
-                        .color(rgba(tone.unwrap_or(p.ink)))
-                        .truncate(),
-                )
-                .child(
-                    text(sub)
-                        .font(TY_MONO_SM)
-                        .color(rgba(p.muted))
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .truncate(),
-                ),
-        )
-}
-
-/// First band of the figure-led hubs: one calm card, four cells, hairline separators.
-fn hub_strip(key: &'static str, cells: [El; 4], vp: ViewportLayout, dark: bool, p: InkwakePalette) -> El {
-    let rule = || el().w(1.0).h(30.0).fill(with_alpha(p.line_soft, 0.35));
-    let card = card_col(key, dark, p).w_full().padding(4.0);
-    let [a, b, c, d] = cells;
-    if vp.width >= 780.0 {
-        return card.child(
-            row()
-                .w_full()
-                .center_y()
-                .child(a)
-                .child(rule())
-                .child(b)
-                .child(rule())
-                .child(c)
-                .child(rule())
-                .child(d),
-        );
-    }
-    card.gap(4.0)
-        .child(row().w_full().center_y().child(a).child(rule()).child(b))
-        .child(list_rule(p))
-        .child(row().w_full().center_y().child(c).child(rule()).child(d))
-}
-
 /// Filter tab with its count set apart in mono, so the label stays readable at a glance.
 #[allow(clippy::too_many_arguments)]
 fn count_tab(
@@ -4720,39 +4647,6 @@ fn count_tab(
         }));
     }
     tab
-}
-
-fn table_header_row(key: &'static str, p: InkwakePalette) -> El {
-    row()
-        .key(key)
-        .w_full()
-        .h(28.0)
-        .pl(10.0)
-        .pr(10.0 + SCROLLBAR_GUTTER)
-        .gap(8.0)
-        .center_y()
-        .radius(6.0)
-        .fill(rgba(p.sunk))
-}
-
-/// Click depth: plain figure up to D3, tinted tag once the page is deep or off the link graph.
-fn depth_badge(label: &str, is_shelf: bool, is_deep: bool, p: InkwakePalette) -> El {
-    if is_shelf {
-        small_tag(label.to_owned(), p.coral, p.coral_soft)
-    } else if is_deep {
-        small_tag(label.to_owned(), p.warn, p.warn_soft)
-    } else {
-        text(label.to_owned()).font(TY_MONO_SM).color(rgba(p.ink2))
-    }
-}
-
-fn small_tag(label: String, fg: Rgba8, bg: Rgba8) -> El {
-    el().px(6.0)
-        .py(2.0)
-        .radius(5.0)
-        .fill(rgba(bg))
-        .border(1.0, with_alpha(fg, 0.35))
-        .child(text(label).font(TY_MONO_SM).color(rgba(fg)).truncate())
 }
 
 fn severity_style(sev: IssueSeverity, p: InkwakePalette) -> (Rgba8, Rgba8, &'static str) {
