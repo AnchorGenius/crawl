@@ -15,7 +15,7 @@ use crate::State;
 use crate::export_ui;
 use crate::theme::{
     TY_BODY, TY_CARD_TITLE, TY_EYEBROW, TY_LABEL, TY_MONO_SM, ViewportLayout, action_button,
-    hard_shadow, ink_shadow_color, is_dark_palette, pill, rgba, vscroll_keyed, with_alpha,
+    hard_shadow, icon_drawer_chevron, ink_shadow_color, is_dark_palette, pill, rgba, vscroll_keyed, with_alpha,
 };
 
 /// Active Column Filter & Sort Modal state stored on `State` (at most one open at a time).
@@ -291,6 +291,20 @@ fn filter_trigger_btn(
     btn
 }
 
+/// Column label with a drawn sort chevron: down for descending, up for ascending, none when idle.
+pub fn sort_label(label: &'static str, sorted_desc: Option<bool>, fg: Color) -> El {
+    let mut lbl = row()
+        .gap(3.0)
+        .center_y()
+        .shrink()
+        .min_w(0.0)
+        .child(text(label).font(TY_EYEBROW).color(fg).shrink().truncate());
+    if let Some(desc) = sorted_desc {
+        lbl = lbl.child(icon_drawer_chevron(9.0, desc, fg));
+    }
+    lbl
+}
+
 /// Interactive sortable + per-column filterable table header cell.
 /// Clicking the column label cycles ascending/descending/default sort; clicking the inline
 /// funnel button opens the Column Filter & Cell-Value Picker directly on `col_idx`.
@@ -314,16 +328,11 @@ pub fn col_header_cell(
         .cloned()
         .unwrap_or_else(|| label.to_owned());
     let is_sorted = spec.sort.as_ref().is_some_and(|st| st.column_index == col_idx);
-    let sort_glyph = match &spec.sort {
-        Some(st) if st.column_index == col_idx => {
-            if st.descending {
-                " v"
-            } else {
-                " ^"
-            }
-        }
-        _ => "",
-    };
+    let sorted_desc = spec
+        .sort
+        .as_ref()
+        .filter(|st| st.column_index == col_idx)
+        .map(|st| st.descending);
     let is_filtered = spec.column_filter(col_idx).is_some();
 
     let col_name_sort = col_name.clone();
@@ -350,19 +359,13 @@ pub fn col_header_cell(
         .shrink()
         .min_w(0.0)
         .h(20.0)
-        .px(2.0)
         .center_y()
         .radius(4.0)
         .hover_fill(with_alpha(p.sea_soft, 0.75))
         .on_press(move |st: &mut State| {
             st.toggle_table_sort(table_key, col_idx, &col_name_sort, numeric_default_desc);
         })
-        .child(
-            text(format!("{label}{sort_glyph}"))
-                .font(TY_EYEBROW)
-                .color(sort_fg)
-                .truncate(),
-        );
+        .child(sort_label(label, sorted_desc, sort_fg));
 
     let filter_btn = el()
         .key(format!("{key_prefix}-filt-c{col_idx}"))
