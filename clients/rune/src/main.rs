@@ -41,7 +41,7 @@ use crawl_app_api::{
     StructuredDataAnalysis, TableViewSpec, TemplateContentBlueprint, TemplatePageOutlier,
     TemplateSchemaBlueprint, TemplateSectionConsensus, VerifyReport, WorkspaceRoute,
     WorkspaceState, apply_table_view, classify_url_template, detect_chrome_binary,
-    is_pdf_export_available, sheet_url_ledger, short_host_label,
+    is_pdf_export_available, sheet_url_ledger, short_host_label, ttfb_bucket_bounds,
 };
 use rune::{App, AppSpec, Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row, spacer};
 
@@ -309,6 +309,8 @@ pub struct State {
     pub ledger_open: bool,
     pub ledger_template_scope: Option<String>,
     pub ledger_issue_scope: Option<String>,
+    pub ledger_min_ttfb_ms: Option<u64>,
+    pub ledger_max_ttfb_ms: Option<u64>,
     pub filter: StatusFilter,
     pub sort: SortColumn,
     pub descending: bool,
@@ -453,6 +455,8 @@ impl State {
             ledger_open: false,
             ledger_template_scope: None,
             ledger_issue_scope: None,
+            ledger_min_ttfb_ms: None,
+            ledger_max_ttfb_ms: None,
             filter: StatusFilter::All,
             sort: SortColumn::Id,
             descending: false,
@@ -1120,6 +1124,8 @@ impl State {
             limit: LEDGER_EXPORT_LIMIT,
             template_id: self.ledger_template_scope.clone(),
             issue_code: self.ledger_issue_scope.clone(),
+            min_ttfb_ms: self.ledger_min_ttfb_ms,
+            max_ttfb_ms: self.ledger_max_ttfb_ms,
             ..PageQuery::default()
         };
         if let Ok(slice) = self.app.query_rows(run_id, &query) {
@@ -1244,6 +1250,8 @@ impl State {
         self.hub_signals_corridor_links.clear();
         self.ledger_template_scope = None;
         self.ledger_issue_scope = None;
+        self.ledger_min_ttfb_ms = None;
+        self.ledger_max_ttfb_ms = None;
         self.reset_table_views();
         self.bridge_sim = None;
         self.last_verify = None;
@@ -1259,6 +1267,8 @@ impl State {
         if let Some(cause) = self.sounding.root_causes.iter().find(|c| c.id == cause_id) {
             self.ledger_template_scope = Some(cause.template_id.clone());
             self.ledger_issue_scope = Some(cause.issue_code.clone());
+            self.ledger_min_ttfb_ms = None;
+            self.ledger_max_ttfb_ms = None;
             self.refresh_ledger();
         }
     }
@@ -1283,6 +1293,8 @@ impl State {
     fn sync_template_scope(&mut self, template_id: &str) {
         self.ledger_template_scope = Some(template_id.to_owned());
         self.ledger_issue_scope = None;
+        self.ledger_min_ttfb_ms = None;
+        self.ledger_max_ttfb_ms = None;
         if let Some(cause) = self
             .sounding
             .root_causes
@@ -1312,13 +1324,42 @@ impl State {
     pub fn open_scoped_ledger(&mut self, template_id: Option<String>, issue_code: Option<String>) {
         self.ledger_template_scope = template_id;
         self.ledger_issue_scope = issue_code;
+        self.ledger_min_ttfb_ms = None;
+        self.ledger_max_ttfb_ms = None;
         self.ledger_open = true;
         self.refresh_ledger();
+    }
+
+    pub fn open_ttfb_bucket_ledger(&mut self, bucket_idx: usize) {
+        let Some((min_ms, max_ms)) = ttfb_bucket_bounds(bucket_idx) else {
+            return;
+        };
+        self.ledger_template_scope = None;
+        self.ledger_issue_scope = None;
+        self.ledger_min_ttfb_ms = min_ms;
+        self.ledger_max_ttfb_ms = max_ms;
+        self.sort = SortColumn::ResponseTime;
+        self.descending = true;
+        self.ledger_open = true;
+        self.refresh_ledger();
+    }
+
+    pub fn active_ttfb_bucket(&self) -> Option<usize> {
+        if !self.ledger_open
+            || self.ledger_template_scope.is_some()
+            || self.ledger_issue_scope.is_some()
+        {
+            return None;
+        }
+        let current = (self.ledger_min_ttfb_ms, self.ledger_max_ttfb_ms);
+        (0..5).find(|&i| ttfb_bucket_bounds(i) == Some(current))
     }
 
     pub fn clear_ledger_scope(&mut self) {
         self.ledger_template_scope = None;
         self.ledger_issue_scope = None;
+        self.ledger_min_ttfb_ms = None;
+        self.ledger_max_ttfb_ms = None;
         self.refresh_ledger();
     }
 
@@ -6029,15 +6070,73 @@ mod tests {
             assert_eq!(rt.state.hub_arch_depth, None);
         }
 
+        // Site Summary TTFB bars filter the URL Ledger to that exact response-time bucket.
+        // In seeded_sounding: buckets are [5 (<100ms), 13 (100-199ms), 2 (200-399ms), 0, 0].
         let mut rt = runtime(State::seeded_sounding(false, false));
-        click(&mut rt, "ov-ttfb-bars");
-        assert!(matches!(
-            rt.state.workspace.focused_route(),
-            WorkspaceRoute::Hub {
-                hub: CrawlHub::Signals,
-                ..
+        let expected_buckets = rt.state.sounding.latency_histogram.buckets;
+        assert!(expected_buckets[0] > 0 && expected_buckets[1] > 0 && expected_buckets[2] > 0);
+        assert_eq!(expected_buckets[3], 0);
+        assert_eq!(expected_buckets[4], 0);
+
+        // Zero-count buckets on Site Summary are non-clickable and leave the ledger closed.
+        click(&mut rt, "ov-ttfb-bar-3");
+        assert!(!rt.state.ledger_open, "0-page TTFB bucket must not open ledger");
+        click(&mut rt, "ov-ttfb-bar-4");
+        assert!(!rt.state.ledger_open, "0-page TTFB bucket must not open ledger");
+
+        // Clicking a populated Site Summary TTFB bar opens the ledger scoped to that bucket.
+        click(&mut rt, "ov-ttfb-bar-1");
+        assert!(rt.state.ledger_open);
+        assert_eq!(rt.state.ledger_min_ttfb_ms, Some(100));
+        assert_eq!(rt.state.ledger_max_ttfb_ms, Some(199));
+        assert_eq!(rt.state.slice.total_matching, expected_buckets[1]);
+        assert!(
+            rt.state
+                .slice
+                .rows
+                .iter()
+                .all(|r| (100..=199).contains(&r.response_time_ms))
+        );
+
+        // Signals & Links TTFB rows open the exact same filtered ledger and ignore 0-page rows.
+        let mut signals_state = State::seeded_sounding(false, false);
+        signals_state.open_hub_in_pane(PaneSlot::Primary, CrawlHub::Signals, None, OpenHint::Auto);
+        let mut rt = runtime(signals_state);
+        click(&mut rt, "signals-ttfb-bucket-3");
+        assert!(!rt.state.ledger_open, "0-page Signals TTFB row must not be clickable");
+        click(&mut rt, "signals-ttfb-bucket-4");
+        assert!(!rt.state.ledger_open, "0-page Signals TTFB row must not be clickable");
+
+        for (bucket_idx, lo, hi) in [
+            (0usize, None, Some(99u64)),
+            (1usize, Some(100u64), Some(199u64)),
+            (2usize, Some(200u64), Some(399u64)),
+        ] {
+            click(&mut rt, &format!("signals-ttfb-bucket-{bucket_idx}"));
+            assert!(rt.state.ledger_open);
+            assert_eq!(rt.state.ledger_min_ttfb_ms, lo);
+            assert_eq!(rt.state.ledger_max_ttfb_ms, hi);
+            assert_eq!(rt.state.active_ttfb_bucket(), Some(bucket_idx));
+            assert_eq!(rt.state.slice.total_matching, expected_buckets[bucket_idx]);
+            for row in &rt.state.slice.rows {
+                if let Some(min_v) = lo {
+                    assert!(row.response_time_ms >= min_v);
+                }
+                if let Some(max_v) = hi {
+                    assert!(row.response_time_ms <= max_v);
+                }
             }
-        ));
+        }
+
+        // Clearing the ledger scope resets the TTFB bounds and restores all crawled URLs.
+        click(&mut rt, "ledger-clear-scope");
+        assert_eq!(rt.state.ledger_min_ttfb_ms, None);
+        assert_eq!(rt.state.ledger_max_ttfb_ms, None);
+        assert_eq!(rt.state.active_ttfb_bucket(), None);
+        assert_eq!(
+            rt.state.slice.total_matching,
+            rt.state.sounding.verdict.total_pages
+        );
     }
 
     #[test]

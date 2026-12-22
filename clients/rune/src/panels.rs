@@ -6,8 +6,8 @@ use crawl_app_api::{
     ActivityLevel, ChartExportKind, CloudConnectionState, CrawlHub, CrawlPreset, InkwakePalette,
     IssueSeverity, OpenBehavior, OpenHint, PageComparisonDelta, PageRow, PaneSlot, Rgba8,
     RootCause, SortColumn, StatusFilter, TableSortSpec, VerdictTone, WorkspaceRoute,
-    apply_table_view, format_relative_unix_ms, format_unix_ms_short, sheet_root_causes,
-    sheet_url_ledger, short_host_label, short_url_path,
+    apply_table_view, format_relative_unix_ms, format_ttfb_range, format_unix_ms_short,
+    sheet_root_causes, sheet_url_ledger, short_host_label, short_url_path,
 };
 use rune::tok::{radius, type_};
 use rune::{Color, Cursor, El, GrowthSpec, TextEdit, col, el, row, spacer, text, text_input};
@@ -2712,11 +2712,21 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
         s.slice.rows.len()
     };
 
-    let scope_desc = match (&s.ledger_template_scope, &s.ledger_issue_scope) {
-        (Some(tpl), Some(code)) => format!("{tpl} · {code}"),
-        (Some(tpl), None) => tpl.clone(),
-        (None, Some(code)) => format!("All templates · {code}"),
-        (None, None) => "All crawled URLs".to_owned(),
+    let ttfb_scope_label = format_ttfb_range(s.ledger_min_ttfb_ms, s.ledger_max_ttfb_ms);
+    let mut scope_parts: Vec<String> = Vec::new();
+    if let Some(tpl) = s.ledger_template_scope.as_ref() {
+        scope_parts.push(tpl.clone());
+    }
+    if let Some(code) = s.ledger_issue_scope.as_ref() {
+        scope_parts.push(code.clone());
+    }
+    if let Some(ttfb) = ttfb_scope_label.as_ref() {
+        scope_parts.push(format!("TTFB {ttfb}"));
+    }
+    let scope_desc = if scope_parts.is_empty() {
+        "All crawled URLs".to_owned()
+    } else {
+        scope_parts.join(" · ")
     };
     let modal_title = format!("Scoped URL Ledger ({scope_desc})");
 
@@ -2742,6 +2752,9 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
         StatusFilter::WithIssues => {
             context_filters.push(("Status Filter".to_owned(), "With Issues".to_owned()));
         }
+    }
+    if let Some(ttfb) = ttfb_scope_label {
+        context_filters.push(("TTFB Range".to_owned(), ttfb));
     }
     let ledger_search = s.search_input.text.trim();
     let ledger_search_opt = if ledger_search.is_empty() {
@@ -2806,14 +2819,20 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
             row()
                 .gap(6.0)
                 .center_y()
-                .child(if s.ledger_template_scope.is_some() || s.ledger_issue_scope.is_some() {
-                    action_button("ledger-clear-scope", "All Site URLs", false, p)
-                        .h(24.0)
-                        .px(8.0)
-                        .on_press(|s: &mut State| s.clear_ledger_scope())
-                } else {
-                    el().size(1.0, 1.0)
-                })
+                .child(
+                    if s.ledger_template_scope.is_some()
+                        || s.ledger_issue_scope.is_some()
+                        || s.ledger_min_ttfb_ms.is_some()
+                        || s.ledger_max_ttfb_ms.is_some()
+                    {
+                        action_button("ledger-clear-scope", "All Site URLs", false, p)
+                            .h(24.0)
+                            .px(8.0)
+                            .on_press(|s: &mut State| s.clear_ledger_scope())
+                    } else {
+                        el().size(1.0, 1.0)
+                    },
+                )
                 .child(
                     action_button("close-ledger-btn", "Hide", false, p)
                         .h(24.0)
@@ -2902,6 +2921,8 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
                 issue_scope: s.ledger_issue_scope.clone(),
                 status_filter: s.filter,
                 search: ledger_search_opt,
+                min_ttfb_ms: s.ledger_min_ttfb_ms,
+                max_ttfb_ms: s.ledger_max_ttfb_ms,
             },
             export_spec,
             p,
@@ -3076,6 +3097,16 @@ pub fn scoped_ledger_drawer(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
             3,
             "Depth",
             Some(60.0),
+            None,
+        ))
+        .child(sort_header_cell(
+            "sort-TTFB",
+            "TTFB",
+            "TTFB",
+            SortColumn::ResponseTime,
+            4,
+            "TTFB (ms)",
+            Some(64.0),
             None,
         ))
         .child(sort_header_cell(
@@ -3341,6 +3372,18 @@ fn ledger_row(
             item.depth >= 4,
             p,
         )))
+        .child(
+            text(format!("{}ms", item.response_time_ms))
+                .font(TY_MONO_SM)
+                .color(if item.response_time_ms >= 800 {
+                    rgba(p.coral)
+                } else if item.response_time_ms >= 400 {
+                    rgba(p.warn)
+                } else {
+                    rgba(p.muted)
+                })
+                .w(64.0),
+        )
         .child(
             text(format!("{}w", item.word_count))
                 .font(TY_MONO_SM)

@@ -122,6 +122,8 @@ impl ChartArg {
                 issue_scope: None,
                 status_filter: StatusFilter::All,
                 search: None,
+                min_ttfb_ms: None,
+                max_ttfb_ms: None,
             },
         })
     }

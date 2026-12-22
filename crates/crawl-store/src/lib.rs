@@ -151,6 +151,9 @@ pub struct PageQuery {
     /// Optional minimum response time / TTFB threshold in milliseconds (inclusive).
     #[serde(default)]
     pub min_ttfb_ms: Option<u64>,
+    /// Optional maximum response time / TTFB threshold in milliseconds (inclusive).
+    #[serde(default)]
+    pub max_ttfb_ms: Option<u64>,
     /// Optional maximum word count threshold (inclusive).
     #[serde(default)]
     pub max_word_count: Option<u32>,
@@ -879,6 +882,11 @@ impl CrawlStore {
         if let Some(min_ms) = query.min_ttfb_ms {
             clauses.push("p.response_time_ms >= ?".into());
             values.push(Value::Integer(min_ms.min(i64::MAX as u64) as i64));
+        }
+
+        if let Some(max_ms) = query.max_ttfb_ms {
+            clauses.push("p.response_time_ms <= ?".into());
+            values.push(Value::Integer(max_ms.min(i64::MAX as u64) as i64));
         }
 
         if let Some(max_words) = query.max_word_count {
@@ -2014,6 +2022,36 @@ fn csv_escape(s: &str) -> String {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
         s.to_owned()
+    }
+}
+
+/// Inclusive `(min_ms, max_ms)` bounds matching the 5 TTFB latency histogram buckets:
+/// `0` (`<100ms`), `1` (`100-200ms`), `2` (`200-400ms`), `3` (`400-800ms`), `4` (`800ms+`).
+#[must_use]
+pub fn ttfb_bucket_bounds(bucket_idx: usize) -> Option<(Option<u64>, Option<u64>)> {
+    match bucket_idx {
+        0 => Some((None, Some(99))),
+        1 => Some((Some(100), Some(199))),
+        2 => Some((Some(200), Some(399))),
+        3 => Some((Some(400), Some(799))),
+        4 => Some((Some(800), None)),
+        _ => None,
+    }
+}
+
+/// Human-readable label for a `(min_ttfb_ms, max_ttfb_ms)` response-time range filter.
+#[must_use]
+pub fn format_ttfb_range(min_ms: Option<u64>, max_ms: Option<u64>) -> Option<String> {
+    match (min_ms, max_ms) {
+        (None, Some(99)) => Some("<100ms".into()),
+        (Some(100), Some(199)) => Some("100-200ms".into()),
+        (Some(200), Some(399)) => Some("200-400ms".into()),
+        (Some(400), Some(799)) => Some("400-800ms".into()),
+        (Some(800), None) => Some("800ms+".into()),
+        (Some(min), Some(max)) => Some(format!("{min}-{max}ms")),
+        (Some(min), None) => Some(format!("{min}ms+")),
+        (None, Some(max)) => Some(format!("<={max}ms")),
+        (None, None) => None,
     }
 }
 
@@ -4014,5 +4052,59 @@ mod tests {
                 .collect();
             assert_eq!(pairs, expected);
         }
+    }
+
+    #[test]
+    fn query_pages_ttfb_range_matches_latency_histogram_buckets_exactly() {
+        let mut store = CrawlStore::open_in_memory().expect("open");
+        let run_id = store.create_run("https://ttfb.test/").expect("run");
+
+        // Cover every exact boundary: 0, 99 | 100, 199 | 200, 399 | 400, 799 | 800, 1200.
+        let samples = [
+            ("https://ttfb.test/p0", 0u64),
+            ("https://ttfb.test/p99", 99),
+            ("https://ttfb.test/p100", 100),
+            ("https://ttfb.test/p199", 199),
+            ("https://ttfb.test/p200", 200),
+            ("https://ttfb.test/p399", 399),
+            ("https://ttfb.test/p400", 400),
+            ("https://ttfb.test/p799", 799),
+            ("https://ttfb.test/p800", 800),
+            ("https://ttfb.test/p1200", 1200),
+        ];
+        for (url, ms) in samples {
+            let mut p = sample_page(url, 200, Some("Page"), vec![]);
+            p.response_time_ms = ms;
+            store.record_page(run_id, &p).expect("record");
+        }
+
+        let report = store.sounding_report(run_id, None).expect("sounding");
+        assert_eq!(report.latency_histogram.buckets, [2, 2, 2, 2, 2]);
+
+        for bucket_idx in 0..5 {
+            let (min_ttfb_ms, max_ttfb_ms) = ttfb_bucket_bounds(bucket_idx).expect("bounds");
+            let slice = store
+                .query_pages(
+                    run_id,
+                    &PageQuery {
+                        min_ttfb_ms,
+                        max_ttfb_ms,
+                        limit: 50,
+                        ..PageQuery::default()
+                    },
+                )
+                .expect("query");
+            assert_eq!(slice.total_matching, report.latency_histogram.buckets[bucket_idx]);
+            assert_eq!(slice.rows.len(), 2);
+            for row in &slice.rows {
+                if let Some(min_v) = min_ttfb_ms {
+                    assert!(row.response_time_ms >= min_v);
+                }
+                if let Some(max_v) = max_ttfb_ms {
+                    assert!(row.response_time_ms <= max_v);
+                }
+            }
+        }
+        assert_eq!(ttfb_bucket_bounds(5), None);
     }
 }

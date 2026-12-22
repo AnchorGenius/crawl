@@ -43,7 +43,8 @@ pub use crawl_store::{
     SamplePageSummary, SemanticBridge, SortColumn, SoundingReport, StatusChange, StatusFilter,
     TemplateColumn, TemplateContract, TitleChange, UrlOverlayRecord, VerdictSummary, VerdictTone,
     VerifyReport, VerifyUrlOutcome, WordDepthBreakdown, classify_url_template,
-    format_relative_unix_ms, format_unix_ms_short, human_issue_label,
+    format_relative_unix_ms, format_ttfb_range, format_unix_ms_short, human_issue_label,
+    ttfb_bucket_bounds,
 };
 pub use crawl_export::{
     CellValue, ColumnFilter, ColumnFilterOp, EMPTY_CELL_LABEL, ExportError, ExportFormat,
@@ -1308,6 +1309,8 @@ impl AppHandle {
                         issue_scope: None,
                         status_filter: StatusFilter::All,
                         search: None,
+                        min_ttfb_ms: None,
+                        max_ttfb_ms: None,
                     },
                 )?,
                 ReportTarget::Template { template_id } => self.build_chart_sheet(
@@ -1317,6 +1320,8 @@ impl AppHandle {
                         issue_scope: None,
                         status_filter: StatusFilter::All,
                         search: None,
+                        min_ttfb_ms: None,
+                        max_ttfb_ms: None,
                     },
                 )?,
                 ReportTarget::Page { page_id } => {

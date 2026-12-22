@@ -74,6 +74,10 @@ pub enum ChartExportKind {
         status_filter: StatusFilter,
         #[serde(default)]
         search: Option<String>,
+        #[serde(default)]
+        min_ttfb_ms: Option<u64>,
+        #[serde(default)]
+        max_ttfb_ms: Option<u64>,
     },
     TemplateContentBlueprint {
         template_id: String,
@@ -170,6 +174,8 @@ impl ChartExportKind {
                 template_scope,
                 issue_scope,
                 status_filter,
+                min_ttfb_ms,
+                max_ttfb_ms,
                 ..
             } => {
                 let mut parts = vec!["url-ledger".to_string()];
@@ -189,6 +195,9 @@ impl ChartExportKind {
                 }
                 if let Some(slug) = status_filter_slug(*status_filter) {
                     parts.push(slug.to_string());
+                }
+                if let Some(ttfb) = crawl_store::format_ttfb_range(*min_ttfb_ms, *max_ttfb_ms) {
+                    parts.push(format!("ttfb-{}", slugify_segment(&ttfb)));
                 }
                 parts.join("-")
             }
@@ -257,6 +266,8 @@ impl ChartExportKind {
                 issue_scope,
                 status_filter,
                 search,
+                min_ttfb_ms,
+                max_ttfb_ms,
             } => {
                 let mut scopes = Vec::new();
                 if let Some(tpl) = template_scope
@@ -275,6 +286,9 @@ impl ChartExportKind {
                 }
                 if let Some(lbl) = status_filter_label(*status_filter) {
                     scopes.push(lbl.to_string());
+                }
+                if let Some(ttfb) = crawl_store::format_ttfb_range(*min_ttfb_ms, *max_ttfb_ms) {
+                    scopes.push(format!("TTFB {ttfb}"));
                 }
                 if let Some(q) = search.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     scopes.push(format!("\"{q}\""));
@@ -561,6 +575,8 @@ pub fn build_chart_sheet(
             issue_scope,
             status_filter,
             search,
+            min_ttfb_ms,
+            max_ttfb_ms,
         } => {
             let slice = store.query_pages(
                 run_id,
@@ -569,6 +585,8 @@ pub fn build_chart_sheet(
                     filter: *status_filter,
                     template_id: template_scope.clone(),
                     issue_code: issue_scope.clone(),
+                    min_ttfb_ms: *min_ttfb_ms,
+                    max_ttfb_ms: *max_ttfb_ms,
                     limit: LEDGER_EXPORT_LIMIT,
                     ..Default::default()
                 },
@@ -1994,6 +2012,8 @@ pub fn sheet_url_ledger(
         issue_scope: issue_scope.map(str::to_string),
         status_filter: StatusFilter::All,
         search: None,
+        min_ttfb_ms: None,
+        max_ttfb_ms: None,
     }
     .display_label();
     let data = rows
@@ -3757,6 +3777,8 @@ mod tests {
                     issue_scope: None,
                     status_filter: StatusFilter::All,
                     search: None,
+                    min_ttfb_ms: None,
+                    max_ttfb_ms: None,
                 },
             )
             .expect("url ledger");
@@ -4557,6 +4579,8 @@ mod tests {
             issue_scope: None,
             status_filter: StatusFilter::All,
             search: None,
+            min_ttfb_ms: None,
+            max_ttfb_ms: None,
         };
         let full_sheet = app.build_chart_sheet(run_id, &kind).expect("full sheet");
         assert!(full_sheet.rows.len() >= 10);
@@ -4652,6 +4676,8 @@ mod tests {
                 issue_scope: None,
                 status_filter: StatusFilter::All,
                 search: None,
+                min_ttfb_ms: None,
+                max_ttfb_ms: None,
             }
         );
 
@@ -4675,6 +4701,8 @@ mod tests {
             issue_scope: None,
             status_filter: StatusFilter::Ok2xx,
             search: None,
+            min_ttfb_ms: None,
+            max_ttfb_ms: None,
         };
         assert_eq!(ok_kind.suggested_slug(), "url-ledger-2xx");
         let ok_sheet = app.build_chart_sheet(run_id, &ok_kind).expect("ok2xx sheet");
@@ -4695,6 +4723,8 @@ mod tests {
             issue_scope: None,
             status_filter: StatusFilter::Redirect3xx,
             search: None,
+            min_ttfb_ms: None,
+            max_ttfb_ms: None,
         };
         assert_eq!(redir_kind.suggested_slug(), "url-ledger-3xx");
         let redir_sheet = app
@@ -4722,6 +4752,8 @@ mod tests {
             issue_scope: None,
             status_filter: StatusFilter::Ok2xx,
             search: Some("Runner".to_string()),
+            min_ttfb_ms: None,
+            max_ttfb_ms: None,
         };
         let search_sheet = app
             .build_chart_sheet(run_id, &search_kind)
@@ -4741,6 +4773,37 @@ mod tests {
             urls_of(&search_sheet),
             search_sql.rows.into_iter().map(|r| r.url).collect::<Vec<_>>()
         );
+
+        // TTFB range scope exports only pages inside [min_ttfb_ms, max_ttfb_ms] and labels them.
+        let ttfb_kind = ChartExportKind::UrlLedger {
+            template_scope: None,
+            issue_scope: None,
+            status_filter: StatusFilter::All,
+            search: None,
+            min_ttfb_ms: Some(100),
+            max_ttfb_ms: Some(199),
+        };
+        assert_eq!(ttfb_kind.suggested_slug(), "url-ledger-ttfb-100-200ms");
+        assert_eq!(ttfb_kind.display_label(), "URL Ledger (TTFB 100-200ms)");
+        let ttfb_sheet = app
+            .build_chart_sheet(run_id, &ttfb_kind)
+            .expect("ttfb sheet");
+        let ttfb_sql = app
+            .query_rows(
+                run_id,
+                &PageQuery {
+                    min_ttfb_ms: Some(100),
+                    max_ttfb_ms: Some(199),
+                    limit: LEDGER_EXPORT_LIMIT,
+                    ..Default::default()
+                },
+            )
+            .expect("sql ttfb");
+        assert_eq!(
+            urls_of(&ttfb_sheet),
+            ttfb_sql.rows.into_iter().map(|r| r.url).collect::<Vec<_>>()
+        );
+        assert!(!ttfb_sheet.rows.is_empty());
         assert!(search_sheet.rows.len() >= 2);
 
         // Combine SQL search ("Runner") + TableViewSpec filter (spec.search = "waterproof") on export.

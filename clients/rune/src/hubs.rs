@@ -2673,6 +2673,8 @@ fn issue_cause_xray_detail(
                                     issue_scope: export_issue_scope,
                                     status_filter: StatusFilter::All,
                                     search: None,
+                                    min_ttfb_ms: None,
+                                    max_ttfb_ms: None,
                                 },
                                 cause_url_view,
                                 p,
@@ -3601,17 +3603,38 @@ fn render_signals_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pane: Pa
                 rgba(bucket_colors[i])
             };
 
+            let is_active = s.active_ttfb_bucket() == Some(i);
+            let mut bucket_row = row()
+                .key(format!("signals-ttfb-bucket-{i}"))
+                .w_full()
+                .h(17.0)
+                .px(4.0)
+                .gap(8.0)
+                .radius(5.0)
+                .center_y();
+            if cnt > 0 {
+                bucket_row = bucket_row
+                    .role("button")
+                    .label(format!("Inspect {} pages with TTFB {}", cnt, LATENCY_LABELS[i]))
+                    .focusable(true)
+                    .press_on_return()
+                    .cursor(Cursor::Pointer)
+                    .fill(if is_active {
+                        rgba(p.sea_soft)
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(rgba(if is_active { p.sea_soft } else { p.sunk }))
+                    .on_press(move |s: &mut State| {
+                        s.open_ttfb_bucket_ledger(i);
+                    });
+            }
             lat_bars = lat_bars.child(
-                row()
-                    .key(format!("signals-ttfb-bucket-{i}"))
-                    .w_full()
-                    .h(17.0)
-                    .gap(8.0)
-                    .center_y()
+                bucket_row
                     .child(
                         text(LATENCY_LABELS[i])
                             .font(TY_MONO_SM)
-                            .color(rgba(p.ink2))
+                            .color(rgba(if is_active { p.sea } else { p.ink2 }))
                             .w(72.0),
                     )
                     .child(

@@ -2626,16 +2626,29 @@ fn speed_and_corridors_card(
     let max_b = lat.buckets.iter().copied().max().unwrap_or(1).max(1) as f32;
     let is_dark_hist = s.dark;
     let bucket_colors = [p.good, p.sea, p.sea, p.warn, p.coral];
+    let ttfb_bucket_names = ["<100ms", "100-200ms", "200-400ms", "400-800ms", "800ms+"];
+    let active_ttfb_bucket = s.active_ttfb_bucket();
 
     let mut bucket_counts_row = row().w_full().gap(6.0);
     for (idx, &cnt) in lat.buckets.iter().enumerate() {
         let on = bucket_active[idx];
+        let mut cell = el().key(format!("ov-ttfb-cnt-{idx}")).w(0.0).grow(1.0).center().radius(4.0);
+        if cnt > 0 {
+            cell = cell
+                .cursor(Cursor::Pointer)
+                .hover_fill(with_alpha(p.sea, 0.10))
+                .on_press(move |s: &mut State| {
+                    s.open_ttfb_bucket_ledger(idx);
+                });
+        }
         bucket_counts_row = bucket_counts_row.child(
-            el().w(0.0).grow(1.0).center().child(
+            cell.child(
                 text(cnt.to_string())
                     .font(TY_MONO_SM)
                     .color(if !on {
                         with_alpha(p.muted, 0.35)
+                    } else if active_ttfb_bucket == Some(idx) {
+                        rgba(p.sea)
                     } else if cnt > 0 {
                         rgba(p.ink2)
                     } else {
@@ -2646,16 +2659,32 @@ fn speed_and_corridors_card(
     }
 
     let mut bucket_labels_row = row().w_full().gap(6.0);
-    for label in ["<100ms", "200", "400", "800", "800+"] {
+    for (idx, label) in ["<100ms", "200", "400", "800", "800+"].iter().enumerate() {
+        let cnt = lat.buckets[idx];
+        let mut cell = el().key(format!("ov-ttfb-lbl-{idx}")).w(0.0).grow(1.0).center().radius(4.0);
+        if cnt > 0 {
+            cell = cell
+                .cursor(Cursor::Pointer)
+                .hover_fill(with_alpha(p.sea, 0.10))
+                .on_press(move |s: &mut State| {
+                    s.open_ttfb_bucket_ledger(idx);
+                });
+        }
         bucket_labels_row = bucket_labels_row.child(
-            el().w(0.0)
-                .grow(1.0)
-                .center()
-                .child(text(label).font(TY_MONO_SM).color(rgba(p.muted))),
+            cell.child(
+                text(*label)
+                    .font(TY_MONO_SM)
+                    .color(rgba(if active_ttfb_bucket == Some(idx) {
+                        p.sea
+                    } else {
+                        p.muted
+                    })),
+            ),
         );
     }
 
-    let hist_canvas = canvas_with(move |size, _| {
+    let lat_for_canvas = lat.clone();
+    let mut hist_canvas = canvas_with(move |size, _| {
         let mut shape = Shape::new();
         let w = size[0];
         let h = size[1];
@@ -2671,7 +2700,7 @@ fn speed_and_corridors_card(
             LineCap::Butt,
             with_alpha(p.line_soft, 0.8),
         );
-        for (i, &cnt) in lat.buckets.iter().enumerate() {
+        for (i, &cnt) in lat_for_canvas.buckets.iter().enumerate() {
             let x = i as f32 * (bar_w + gap);
             let frac = (cnt as f32 / max_b).clamp(0.0, 1.0);
             let bh = if cnt == 0 {
@@ -2706,14 +2735,40 @@ fn speed_and_corridors_card(
         shape
     })
     .key("ov-ttfb-bars")
-    .cursor(Cursor::Pointer)
     .w_full()
     .h(26.0)
-    .radius(4.0)
-    .hover_fill(with_alpha(p.sea, 0.10))
-    .on_press(move |s: &mut State| {
-        s.open_hub_in_pane(pane, CrawlHub::Signals, None, OpenHint::Auto);
-    });
+    .gap(6.0);
+
+    for (i, &cnt) in lat.buckets.iter().enumerate() {
+        let mut hit = el()
+            .key(format!("ov-ttfb-bar-{i}"))
+            .w(0.0)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .h_full()
+            .radius(4.0);
+        if cnt > 0 {
+            let is_active = active_ttfb_bucket == Some(i);
+            hit = hit
+                .role("button")
+                .label(format!(
+                    "Inspect {} pages with TTFB {}",
+                    cnt, ttfb_bucket_names[i]
+                ))
+                .focusable(true)
+                .press_on_return()
+                .cursor(Cursor::Pointer)
+                .hover_fill(with_alpha(p.sea, 0.14))
+                .on_press(move |s: &mut State| {
+                    s.open_ttfb_bucket_ledger(i);
+                });
+            if is_active {
+                hit = hit.fill(with_alpha(p.sea, 0.14));
+            }
+        }
+        hist_canvas = hist_canvas.child(hit);
+    }
 
     let wb = &report.word_breakdown;
     let w_total = (wb.thin_under_300 + wb.standard_300_1000 + wb.long_over_1000).max(1) as f32;
