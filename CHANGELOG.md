@@ -2,6 +2,16 @@
 
 All notable changes to AnchorGenius Crawl are documented in this file.
 
+## [0.4.0] - 2026-12-22
+
+- **Full Rune Desktop Redesign (6-Wave Polish):** Redesigned every desktop view with calm typographic hierarchy, consistent hairline structure, drawn vector icons (arrows, chevrons, close, split, radio circles, and checkboxes), and fixed bundled JetBrains Mono font registration (`JetBrainsMonoNL NFM`).
+  - **Shell, Chrome & Launchpad:** Clean 3-tier header hierarchy (gold-keylined navy topbar, boxed workspace tabs, underlined section switcher), quiet chart grids, grounded Launchpad skyline bars, and responsive narrow-width tab overflow (`+N`) down to 420pt.
+  - **Site Summary & Live Crawl Stage:** Unified one-line card headers reclaiming height at 1220x740 with zero mid-row clipping, template-matched Click Depth and Sankey colors with left-edge warning stripes, Hydration wipe handle, failing-first X-Ray checks, connected checkmark Live Crawl stepper, and a compact running-crawl banner that preserves the 3-column dashboard.
+  - **Five Drill-Down Hubs, Template Cutaway & URL Ledger:** Unified 4-figure KPI header strip across all hubs and Template Cutaway, side-by-side Architecture Matrix and URL list with `Share of crawl` mini-bars, three sortable `SCHEMA`/`IMG ALT`/`TITLE` bar columns in Templates, single action row in Issues, inline TTFB bars in Outliers, column-aligned Link Corridors and Sample Links in Signals, two-column Cutaway bringing Schema Coverage above the fold, and hub-matched URL Ledger with relative paths and a sortable `TTFB` column.
+  - **6-Tab Page Detail, Split View & Shared Modal Kit:** Replaced nested boxes with hairline rows and single KPI strips across Digest, Content, Schema, Links, History, and Split View, matched Outgoing telemetry counts to the Outgoing Links list, unified all 5 dialogs onto shared `modal_card`/`choice_card`/`check_row` primitives, and removed internal jargon from user-facing labels.
+- **Clickable Chart Bars & Bounded TTFB Range Filtering:** Made Click Depth, Flow, Architecture `Share of crawl`, and TTFB latency bars clickable across Site Summary and hubs. Added inclusive `max_ttfb_ms` alongside `min_ttfb_ms` in `crawl-store` and `ChartExportKind::UrlLedger` so clicking any populated response-time bucket (`<100ms`, `100-200ms`, `200-400ms`, `400-800ms`, `800ms+`) opens and exports the exact matching URLs with `Filters Applied` provenance while leaving 0-page bars unclickable.
+- **Deterministic Sounding Sorts & Nix Packaging Fixes:** Added deterministic tie-break ordering across link corridors, anomaly buckets, depth flows, semantic bridges, and Launchpad silhouettes. Fixed `flake.nix` builds for both `ag-crawl` and `ag-crawl-rune` (`cargoRoot = "clients/rune"`, system `sqlite`/`zlib` inputs, staged upstream Rune shaders/assets under `importCargoLock`, and `/bin/sh` sandbox test scripts).
+
 ## [0.3.0] - 2026-12-18
 
 - **Logo A2 Brand Rollout:** Replaced the legacy sailboat emblem with the approved AnchorGenius Logo A2 (Cap & Eyes Stamp on `#F7F4EC` Paper tile, `#0B1F3A` ink) across the Rune desktop app bar, Launchpad, macOS `AppIcon.icns` bundle, Linux/Nix hicolor SVG and 512px PNG icons, Windows HiDPI multi-size `.ico` (16/24/32/48/64/128/256px) embedded via `build.rs`, and single-file HTML/PDF report watermarks.

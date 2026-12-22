@@ -2,7 +2,7 @@
 set -euo pipefail
 
 BIN_PATH="${1:?path to ag-crawl-rune binary required}"
-VERSION="${2:-0.3.0}"
+VERSION="${2:-0.4.0}"
 APP_DIR="dist/AnchorGenius Crawl.app"
 ICON_SRC="clients/rune/assets/app-icon-1024.png"
 
