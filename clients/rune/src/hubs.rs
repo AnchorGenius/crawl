@@ -87,13 +87,15 @@ pub fn crawl_section_switcher(
         .any(|c| c.severity == IssueSeverity::Warning);
 
     let compact = vp.width < 880.0;
+    let phone = vp.width < 520.0;
     let nav_tab = |key: &'static str,
                    name: String,
                    count: Option<usize>,
                    active: bool,
                    accent: Rgba8,
                    warm: Option<Rgba8>| {
-        section_tab(key, name, count, active, accent, warm, compact, p)
+        let tab = section_tab(key, name, count, active, accent, warm, compact, p);
+        if phone { tab.px(4.0) } else { tab }
     };
 
     let (issues_accent, issues_soft) = if has_critical {
@@ -180,7 +182,7 @@ pub fn crawl_section_switcher(
         .child(
             nav_tab(
                 "nav-sec-ledger",
-                "All URLs".to_owned(),
+                if phone { "URLs" } else { "All URLs" }.to_owned(),
                 Some(total_urls),
                 is_ledger,
                 p.gold,

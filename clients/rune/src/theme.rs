@@ -1176,3 +1176,142 @@ pub fn icon_link(size: f32, color: Color) -> El {
     })
     .size(size, size)
 }
+
+/// Shared dialog plate: every modal has the same rim, corner, spacing, and ink shadow.
+pub fn modal_card(key: &'static str, width: f32, compact: bool, dark: bool, p: InkwakePalette) -> El {
+    col()
+        .key(key)
+        .w(width)
+        .padding(if compact { 14.0 } else { 18.0 })
+        .gap(14.0)
+        .radius(12.0)
+        .fill(rgba(p.panel))
+        .border(1.5, if dark { rgba(p.line) } else { rgba(p.ink) })
+        .box_shadow(hard_shadow(4.0, 4.0, ink_shadow_color(dark, p)))
+}
+
+/// Dimmed full-window layer that centres one dialog.
+pub fn modal_backdrop(key: &'static str, card: El) -> El {
+    el().key(key)
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .fill(Color {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.52,
+        })
+        .child(card)
+}
+
+/// Drawn checkbox: a sea plate with a tick when on, an empty outline when off.
+pub fn check_box(on: bool, p: InkwakePalette) -> El {
+    let base = el().size(15.0, 15.0).radius(4.0).center();
+    if on {
+        base.fill(rgba(p.sea))
+            .border(1.0, rgba(p.sea))
+            .child(icon_check(11.0, rgba(p.panel)))
+    } else {
+        base.fill(rgba(p.panel)).border(1.0, with_alpha(p.muted, 0.70))
+    }
+}
+
+/// One option of a single choice: radio mark, title, one line of help, and an optional tag.
+pub fn choice_card(
+    key: impl Into<String>,
+    title: &str,
+    desc: &str,
+    tag: Option<(&str, Rgba8, Rgba8)>,
+    active: bool,
+    p: InkwakePalette,
+) -> El {
+    let radio = el()
+        .size(14.0, 14.0)
+        .radius(7.0)
+        .center()
+        .fill(rgba(p.panel))
+        .border(
+            1.5,
+            if active {
+                rgba(p.sea)
+            } else {
+                with_alpha(p.muted, 0.60)
+            },
+        );
+    let radio = if active {
+        radio.child(el().size(6.0, 6.0).radius(3.0).fill(rgba(p.sea)))
+    } else {
+        radio
+    };
+    let mut head = row().w_full().gap(7.0).center_y().child(radio).child(
+        text(title)
+            .font(TY_LABEL)
+            .color(rgba(p.ink))
+            .grow(1.0)
+            .shrink()
+            .truncate(),
+    );
+    if let Some((label, fg, bg)) = tag {
+        head = head.child(small_tag(label.to_owned(), fg, bg));
+    }
+    col()
+        .key(key.into())
+        .role("button")
+        .label(title)
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .padding(10.0)
+        .gap(4.0)
+        .radius(8.0)
+        .fill(if active {
+            rgba(p.sea_soft)
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            if active { 1.5 } else { 1.0 },
+            if active {
+                rgba(p.sea)
+            } else {
+                with_alpha(p.line_soft, 0.32)
+            },
+        )
+        .hover_fill(rgba(p.sea_soft))
+        .child(head)
+        .child(
+            text(desc)
+                .font(TY_MONO_SM)
+                .color(rgba(p.muted))
+                .w_full()
+                .wrap(),
+        )
+}
+
+/// On or off switch row: drawn checkbox and its label.
+pub fn check_row(key: &'static str, label: &str, on: bool, p: InkwakePalette) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(format!("{label}: {}", if on { "on" } else { "off" }))
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .h(28.0)
+        .px(6.0)
+        .gap(8.0)
+        .center_y()
+        .radius(6.0)
+        .hover_fill(rgba(p.sea_soft))
+        .child(check_box(on, p))
+        .child(
+            text(label)
+                .font(TY_LABEL)
+                .color(if on { rgba(p.ink) } else { rgba(p.muted) })
+                .shrink()
+                .truncate(),
+        )
+}

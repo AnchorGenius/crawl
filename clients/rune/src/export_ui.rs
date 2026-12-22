@@ -8,7 +8,8 @@ use crate::State;
 use crate::mascot::{self, GeniusSlotId, GeniusState};
 use crate::theme::{
     TY_CARD_TITLE, TY_EYEBROW, TY_LABEL, TY_MONO_SM, ViewportLayout, action_button,
-    brand_emblem_tile, hard_shadow, ink_shadow_color, is_dark_palette, pill, rgba, vscroll_keyed,
+    action_button_fg, action_button_shell, brand_emblem_tile, check_row, choice_card,
+    icon_arrow_right, is_dark_palette, modal_backdrop, modal_card, pill, rgba, vscroll_keyed,
     with_alpha,
 };
 
@@ -269,7 +270,6 @@ pub fn export_report_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
         Some(("Recommended", p.good, p.good_soft)),
         ExportFormat::Html,
         s.export_report_format == ExportFormat::Html,
-        dark,
         p,
     );
 
@@ -291,7 +291,6 @@ pub fn export_report_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
         pdf_badge,
         ExportFormat::Pdf,
         s.export_report_format == ExportFormat::Pdf,
-        dark,
         p,
     );
 
@@ -302,7 +301,6 @@ pub fn export_report_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
         None,
         ExportFormat::Xlsx,
         s.export_report_format == ExportFormat::Xlsx,
-        dark,
         p,
     );
 
@@ -313,7 +311,6 @@ pub fn export_report_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
         None,
         ExportFormat::Txt,
         s.export_report_format == ExportFormat::Txt,
-        dark,
         p,
     );
 
@@ -394,7 +391,6 @@ pub fn export_report_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
             "export-sec-arch",
             "Click Depth & Architecture",
             req.include_architecture,
-            dark,
             p,
             |s| s.export_report_req.include_architecture = !s.export_report_req.include_architecture,
         );
@@ -402,7 +398,6 @@ pub fn export_report_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
             "export-sec-templates",
             "Templates Matrix",
             req.include_templates,
-            dark,
             p,
             |s| s.export_report_req.include_templates = !s.export_report_req.include_templates,
         );
@@ -410,7 +405,6 @@ pub fn export_report_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
             "export-sec-issues",
             "Root Causes & Issues",
             req.include_issues,
-            dark,
             p,
             |s| s.export_report_req.include_issues = !s.export_report_req.include_issues,
         );
@@ -418,7 +412,6 @@ pub fn export_report_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
             "export-sec-outliers",
             "Outliers & Triage",
             req.include_outliers,
-            dark,
             p,
             |s| s.export_report_req.include_outliers = !s.export_report_req.include_outliers,
         );
@@ -426,7 +419,6 @@ pub fn export_report_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
             "export-sec-signals",
             "TTFB & Link Corridors",
             req.include_signals,
-            dark,
             p,
             |s| s.export_report_req.include_signals = !s.export_report_req.include_signals,
         );
@@ -434,7 +426,6 @@ pub fn export_report_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
             "export-sec-urls",
             "Cross-Filtered URLs Table",
             req.include_urls_table,
-            dark,
             p,
             |s| s.export_report_req.include_urls_table = !s.export_report_req.include_urls_table,
         );
@@ -487,38 +478,21 @@ pub fn export_report_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
     // Section 4: Branding & Watermark Strip
     let wm_on = s.export_report_watermark;
     let wm_label = if wm_on {
-        "[x] Small AnchorGenius watermark"
+        "Small AnchorGenius watermark"
     } else {
-        "[ ] Watermark off"
+        "Watermark off"
     };
     let branding_strip = col()
         .key("export-modal-sec-branding")
         .w_full()
-        .px(10.0)
-        .py(8.0)
-        .gap(5.0)
-        .radius(8.0)
-        .fill(rgba(p.sunk))
-        .border(1.0, with_alpha(p.line_soft, if dark { 0.34 } else { 0.42 }))
+        .gap(4.0)
+        .child(text("BRANDING & FOOTER").font(TY_EYEBROW).color(rgba(p.muted)))
         .child(
-            row()
+            check_row("export-toggle-watermark", wm_label, wm_on, p)
                 .w_full()
-                .center_y()
-                .justify_between()
-                .gap(8.0)
-                .child(
-                    text("BRANDING & FOOTER")
-                        .font(TY_EYEBROW)
-                        .color(rgba(p.muted)),
-                )
-                .child(
-                    pill("export-toggle-watermark", wm_label, wm_on, p.sea, p.sea_soft, p)
-                        .h(24.0)
-                        .press_on_return()
-                        .on_press(|s: &mut State| {
-                            s.export_report_watermark = !s.export_report_watermark;
-                        }),
-                ),
+                .on_press(|s: &mut State| {
+                    s.export_report_watermark = !s.export_report_watermark;
+                }),
         )
         .child(
             text("Footer badge: Generated with AnchorGenius Crawl · anchorgenius.com")
@@ -526,9 +500,10 @@ pub fn export_report_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
                 .color(if wm_on {
                     rgba(p.muted)
                 } else {
-                    with_alpha(p.muted, 0.50)
+                    with_alpha(p.muted, 0.60)
                 })
                 .w_full()
+                .pl(29.0)
                 .wrap(),
         );
 
@@ -544,9 +519,18 @@ pub fn export_report_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
     let mut footer_row = row().w_full().center_y().gap(8.0);
     if s.last_export_path.is_some() {
         footer_row = footer_row.child(
-            action_button("export-open-last-btn", "Open Last Export ->", false, p)
-                .h(28.0)
-                .px(10.0)
+            action_button_shell("export-open-last-btn", "Open Last Export", false, p)
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            text("Open Last Export")
+                                .font(TY_LABEL)
+                                .color(action_button_fg(false, p)),
+                        )
+                        .child(icon_arrow_right(11.0, action_button_fg(false, p))),
+                )
                 .on_press(|s: &mut State| s.open_last_export_externally()),
         );
     }
@@ -573,18 +557,10 @@ pub fn export_report_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
         .child(footer_row);
 
     let needs_scroll = vp.height < 640.0;
-    let mut card = col()
-        .key("export-report-modal")
+    let mut card = modal_card("export-report-modal", modal_w, compact, dark, p)
         .role("dialog")
         .label("Export Shareable Report")
         .modal(true, |s: &mut State| s.export_modal_open = false)
-        .w(modal_w)
-        .padding(if compact { 14.0 } else { 18.0 })
-        .gap(12.0)
-        .radius(12.0)
-        .fill(rgba(p.panel))
-        .border(1.5, if dark { rgba(p.line) } else { rgba(p.ink) })
-        .box_shadow(hard_shadow(4.0, 4.0, ink_shadow_color(dark, p)))
         .child(header);
 
     if needs_scroll {
@@ -600,16 +576,7 @@ pub fn export_report_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
         card = card.child(body).child(footer);
     }
 
-    el().key("export-modal-backdrop")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .center()
-        .fill(Color {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.52,
-        })
-        .child(card)
+    modal_backdrop("export-modal-backdrop", card)
 }
 
 fn active_run_subtitle(s: &State) -> String {
@@ -720,7 +687,6 @@ fn scope_pill(
     pill(key, label, active, p.sea, p.sea_soft, p).press_on_return()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn format_card(
     key: &'static str,
     title: &'static str,
@@ -728,121 +694,25 @@ fn format_card(
     badge: Option<(&'static str, crawl_app_api::Rgba8, crawl_app_api::Rgba8)>,
     fmt: ExportFormat,
     active: bool,
-    dark: bool,
     p: InkwakePalette,
 ) -> El {
-    let mut top = row()
-        .w_full()
-        .center_y()
-        .justify_between()
-        .gap(6.0)
-        .child(
-            text(title)
-                .font(TY_LABEL)
-                .color(rgba(p.ink))
-                .grow(1.0)
-                .shrink()
-                .truncate(),
-        );
-
-    if let Some((badge_text, fg, bg)) = badge {
-        top = top.child(
-            el().px(6.0)
-                .py(1.5)
-                .radius(999.0)
-                .fill(rgba(bg))
-                .border(1.0, with_alpha(fg, if dark { 0.72 } else { 0.55 }))
-                .child(text(badge_text).font(TY_MONO_SM).color(rgba(fg))),
-        );
-    }
-
-    col()
-        .key(key)
-        .role("button")
-        .label(title)
-        .focusable(true)
-        .press_on_return()
-        .cursor(Cursor::Pointer)
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .padding(10.0)
-        .gap(4.0)
-        .radius(8.0)
-        .fill(if active {
-            rgba(p.sea_soft)
-        } else {
-            rgba(p.sunk)
-        })
-        .border(
-            if active { 1.5 } else { 1.0 },
-            if active {
-                rgba(p.sea)
-            } else {
-                with_alpha(p.line, if dark { 0.24 } else { 0.14 })
-            },
-        )
-        .hover_fill(rgba(p.sea_soft))
-        .on_press(move |s: &mut State| {
-            s.export_report_format = fmt;
-        })
-        .child(top)
-        .child(
-            text(desc)
-                .font(TY_MONO_SM)
-                .color(rgba(p.muted))
-                .w_full()
-                .wrap(),
-        )
+    choice_card(key, title, desc, badge, active, p).on_press(move |s: &mut State| {
+        s.export_report_format = fmt;
+    })
 }
 
 fn section_toggle_chip(
     key: &'static str,
     label: &'static str,
     on: bool,
-    dark: bool,
     p: InkwakePalette,
     handler: fn(&mut State),
 ) -> El {
-    let chip_text = format!("{} {label}", if on { "[x]" } else { "[ ]" });
-    let aria = format!("{label}: {}", if on { "included" } else { "excluded" });
-    row()
-        .key(key)
-        .role("button")
-        .label(aria)
-        .focusable(true)
-        .press_on_return()
-        .cursor(Cursor::Pointer)
+    check_row(key, label, on, p)
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .h(28.0)
-        .px(10.0)
-        .center_y()
-        .radius(7.0)
-        .fill(if on {
-            rgba(p.sea_soft)
-        } else {
-            rgba(p.sunk)
-        })
-        .border(
-            1.0,
-            if on {
-                with_alpha(p.sea, if dark { 0.85 } else { 0.65 })
-            } else {
-                with_alpha(p.line, if dark { 0.22 } else { 0.14 })
-            },
-        )
-        .hover_fill(rgba(p.sea_soft))
         .on_press(handler)
-        .child(
-            text(chip_text)
-                .font(TY_LABEL)
-                .color(if on { rgba(p.ink) } else { rgba(p.muted) })
-                .grow(1.0)
-                .shrink()
-                .truncate(),
-        )
 }
 
 #[cfg(test)]
@@ -891,7 +761,7 @@ mod tests {
         assert!(rt.find("export-open-last-btn").is_some());
         assert!(has_text(&rt, "Export Shareable Report"));
         assert!(has_text(&rt, "Export HTML Report"));
-        assert!(has_text(&rt, "[x] Small AnchorGenius watermark"));
+        assert!(has_text(&rt, "Small AnchorGenius watermark"));
         assert!(has_text(
             &rt,
             "Footer badge: Generated with AnchorGenius Crawl · anchorgenius.com"
@@ -945,7 +815,7 @@ mod tests {
         // Watermark toggle flips state and text
         click(&mut rt, "export-toggle-watermark");
         assert!(!rt.state.export_report_watermark);
-        assert!(has_text(&rt, "[ ] Watermark off"));
+        assert!(has_text(&rt, "Watermark off"));
 
         // Scope switches hide Site section checkboxes on Template/Page scopes
         click(&mut rt, "export-scope-template");

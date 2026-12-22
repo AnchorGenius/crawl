@@ -15,7 +15,8 @@ use crate::State;
 use crate::export_ui;
 use crate::theme::{
     TY_BODY, TY_CARD_TITLE, TY_EYEBROW, TY_LABEL, TY_MONO_SM, ViewportLayout, action_button,
-    hard_shadow, icon_drawer_chevron, ink_shadow_color, is_dark_palette, pill, rgba, vscroll_keyed, with_alpha,
+    check_box, icon_close, icon_drawer_chevron, is_dark_palette, list_rule, modal_backdrop,
+    modal_card, pill, rgba, vscroll_keyed, with_alpha,
 };
 
 /// Active Column Filter & Sort Modal state stored on `State` (at most one open at a time).
@@ -467,9 +468,9 @@ pub fn active_filters_strip_lazy(
         .py(5.0)
         .gap(6.0)
         .center_y()
-        .radius(7.0)
+        .flex_wrap()
+        .radius(8.0)
         .fill(with_alpha(p.sea_soft, if dark { 0.55 } else { 0.65 }))
-        .border(1.0, with_alpha(p.sea, if dark { 0.45 } else { 0.35 }))
         .child(
             el().px(6.0)
                 .py(1.5)
@@ -496,7 +497,7 @@ pub fn active_filters_strip_lazy(
     }
 
     if let Some(sort) = &spec.sort {
-        let arrow = if sort.descending { "v" } else { "^" };
+        let arrow = if sort.descending { "\u{2193}" } else { "\u{2191}" };
         strip = strip.child(removable_chip(
             format!("{key_prefix}-chip-sort"),
             format!("Sort: {} {arrow}", sort.column_name),
@@ -569,17 +570,65 @@ fn removable_chip(
         .focusable(true)
         .press_on_return()
         .cursor(Cursor::Pointer)
+        .h(20.0)
         .px(7.0)
-        .py(2.0)
-        .gap(5.0)
+        .gap(6.0)
         .center_y()
-        .radius(999.0)
+        .radius(5.0)
         .fill(rgba(p.panel))
-        .border(1.0, with_alpha(p.line_soft, 0.55))
+        .border(1.0, with_alpha(p.line_soft, 0.45))
         .hover_fill(rgba(p.coral_soft))
         .on_press(on_remove)
-        .child(text(label).font(TY_MONO_SM).color(rgba(p.ink)).truncate())
-        .child(text("x").font(TY_EYEBROW).color(rgba(p.muted)))
+        .child(
+            text(label)
+                .font(TY_MONO_SM)
+                .color(rgba(p.ink))
+                .max_w(260.0)
+                .truncate(),
+        )
+        .child(icon_close(9.0, rgba(p.muted)))
+}
+
+/// One sort choice in the filter dialog: label plus the same drawn chevron as the table head.
+fn sort_choice(
+    key: &'static str,
+    label: &'static str,
+    descending: Option<bool>,
+    active: bool,
+    p: InkwakePalette,
+) -> El {
+    let fg = if active { rgba(p.ink) } else { rgba(p.muted) };
+    let mut chip = row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .h(24.0)
+        .px(9.0)
+        .gap(5.0)
+        .center_y()
+        .radius(6.0)
+        .fill(if active {
+            rgba(p.sea_soft)
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if active {
+                with_alpha(p.sea, 0.65)
+            } else {
+                with_alpha(p.line_soft, 0.32)
+            },
+        )
+        .hover_fill(rgba(p.sea_soft))
+        .child(text(label).font(TY_LABEL).color(fg));
+    if let Some(desc) = descending {
+        chip = chip.child(icon_drawer_chevron(10.0, desc, fg));
+    }
+    chip
 }
 
 /// Interactive Column Filter & Cell-Value Picker modal rendered as a top-level overlay.
@@ -638,7 +687,8 @@ pub fn column_filter_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
                                 modal.sheet.columns.len()
                             ))
                             .font(TY_MONO_SM)
-                            .color(rgba(p.sea)),
+                            .color(rgba(p.sea))
+                            .truncate(),
                         ),
                 ),
         )
@@ -662,7 +712,7 @@ pub fn column_filter_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
                         }),
                 )
                 .child(
-                    action_button("tfilter-close", "Done", true, p)
+                    action_button("tfilter-close", "Done", false, p)
                         .h(26.0)
                         .px(11.0)
                         .on_press(|st: &mut State| st.commit_and_close_table_filter_modal()),
@@ -716,34 +766,27 @@ pub fn column_filter_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
             let c_idx = r_idx * per_row + offset;
             let is_selected = c_idx == active_col;
             let has_filt = spec.column_filter(c_idx).is_some();
-            let sort_mark = match &spec.sort {
-                Some(st) if st.column_index == c_idx => {
-                    if st.descending {
-                        " v"
-                    } else {
-                        " ^"
-                    }
-                }
-                _ => "",
-            };
-            let filt_mark = if has_filt { " *" } else { "" };
-            let chip_lbl = format!("{col_label}{sort_mark}{filt_mark}");
+            let sorted_desc = spec
+                .sort
+                .as_ref()
+                .filter(|st| st.column_index == c_idx)
+                .map(|st| st.descending);
+            let in_use = has_filt || sorted_desc.is_some();
             let border_c = if is_selected {
                 rgba(p.sea)
-            } else if has_filt {
-                rgba(p.gold)
+            } else if in_use {
+                with_alpha(p.sea, 0.55)
             } else {
-                with_alpha(p.line_soft, 0.42)
+                with_alpha(p.line_soft, 0.28)
             };
             let bg_c = if is_selected {
                 rgba(p.sea_soft)
-            } else if has_filt {
-                rgba(p.gold_soft)
             } else {
-                rgba(p.sunk)
+                Color::TRANSPARENT
             };
-            r = r.child(
-                el().key(format!("tfilter-col-tab-{c_idx}"))
+            let mark_c = rgba(p.sea);
+            let mut chip = row()
+                .key(format!("tfilter-col-tab-{c_idx}"))
                     .role("button")
                     .label(format!("Select column {col_label}"))
                     .focusable(true)
@@ -752,25 +795,34 @@ pub fn column_filter_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
                     .grow(1.0)
                     .shrink()
                     .min_w(0.0)
-                    .h(25.0)
-                    .px(7.0)
-                    .center()
+                    .h(26.0)
+                    .px(8.0)
+                    .gap(5.0)
+                    .center_y()
                     .radius(6.0)
                     .fill(bg_c)
                     .border(if is_selected { 1.5 } else { 1.0 }, border_c)
                     .hover_fill(rgba(p.sea_soft))
                     .on_press(move |st: &mut State| st.select_table_filter_column(c_idx))
                     .child(
-                        text(chip_lbl)
+                        text(col_label.clone())
                             .font(TY_MONO_SM)
-                            .color(if is_selected || has_filt {
+                            .color(if is_selected || in_use {
                                 rgba(p.ink)
                             } else {
                                 rgba(p.ink2)
                             })
+                            .grow(1.0)
+                            .shrink()
                             .truncate(),
-                    ),
-            );
+                    );
+            if let Some(desc) = sorted_desc {
+                chip = chip.child(icon_drawer_chevron(10.0, desc, mark_c));
+            }
+            if has_filt {
+                chip = chip.child(icon_funnel(10.0, mark_c));
+            }
+            r = r.child(chip);
         }
         col_grid = col_grid.child(r);
     }
@@ -795,34 +847,27 @@ pub fn column_filter_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
         .w_full()
         .gap(6.0)
         .center_y()
-        .child(text("SORT COLUMN").font(TY_EYEBROW).color(rgba(p.muted)))
+        .child(text("SORT").font(TY_EYEBROW).color(rgba(p.muted)))
         .child(
-            pill("tfilter-sort-asc", "Ascending ^", sort_is_asc, p.sea, p.sea_soft, p)
-                .h(23.0)
-                .press_on_return()
+            sort_choice("tfilter-sort-asc", "Ascending", Some(false), sort_is_asc, p)
                 .on_press(move |st: &mut State| {
                     st.set_table_sort(&tk_asc, active_col, &cn_asc, false);
                 }),
         )
         .child(
-            pill("tfilter-sort-desc", "Descending v", sort_is_desc, p.sea, p.sea_soft, p)
-                .h(23.0)
-                .press_on_return()
+            sort_choice("tfilter-sort-desc", "Descending", Some(true), sort_is_desc, p)
                 .on_press(move |st: &mut State| {
                     st.set_table_sort(&tk_desc, active_col, &cn_desc, true);
                 }),
         )
         .child(
-            pill(
+            sort_choice(
                 "tfilter-sort-none",
                 "Default",
+                None,
                 !sort_is_asc && !sort_is_desc,
-                p.ink2,
-                p.sunk,
                 p,
             )
-            .h(23.0)
-            .press_on_return()
             .on_press(move |st: &mut State| {
                 st.clear_table_sort(&tk_def);
             }),
@@ -860,7 +905,7 @@ pub fn column_filter_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
                 .px(9.0)
                 .py(6.0)
                 .radius(6.0)
-                .fill(rgba(p.panel))
+                .fill(rgba(p.sunk))
                 .border(1.0, with_alpha(p.line_soft, 0.50))
                 .focus_border(rgba(p.sea))
                 .on_edit(|st: &mut State| {
@@ -913,19 +958,16 @@ pub fn column_filter_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
     let mut col_panel = col()
         .key("tfilter-col-panel")
         .w_full()
-        .padding(11.0)
         .gap(9.0)
-        .radius(9.0)
-        .fill(rgba(p.sunk))
-        .border(1.0, with_alpha(p.line_soft, if dark { 0.36 } else { 0.45 }))
+        .child(list_rule(p))
         .child(
             row()
                 .w_full()
                 .center_y()
                 .justify_between()
                 .child(
-                    text(format!("COLUMN: {}", active_col_name.to_uppercase()))
-                        .font(TY_EYEBROW)
+                    text(active_col_name.clone())
+                        .font(TY_CARD_TITLE)
                         .color(rgba(p.ink)),
                 )
                 .child(
@@ -966,7 +1008,7 @@ pub fn column_filter_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
                     .px(8.0)
                     .py(5.0)
                     .radius(6.0)
-                    .fill(rgba(p.panel))
+                    .fill(rgba(p.sunk))
                     .border(1.0, with_alpha(p.line_soft, 0.50))
                     .focus_border(rgba(p.sea))
                     .on_edit(|st: &mut State| {
@@ -994,7 +1036,7 @@ pub fn column_filter_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
                     .px(8.0)
                     .py(5.0)
                     .radius(6.0)
-                    .fill(rgba(p.panel))
+                    .fill(rgba(p.sunk))
                     .border(1.0, with_alpha(p.line_soft, 0.50))
                     .focus_border(rgba(p.sea))
                     .on_edit(|st: &mut State| {
@@ -1077,7 +1119,7 @@ pub fn column_filter_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
                 .px(8.0)
                 .py(3.5)
                 .radius(5.0)
-                .fill(rgba(p.panel))
+                .fill(rgba(p.sunk))
                 .border(1.0, with_alpha(p.line_soft, 0.45))
                 .focus_border(rgba(p.sea))
                 .on_edit(|st: &mut State| {
@@ -1090,7 +1132,7 @@ pub fn column_filter_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
         );
     }
 
-    let mut values_list = col().w_full().gap(3.0);
+    let mut values_list = col().w_full().gap(1.0);
     if visible_values.is_empty() {
         values_list = values_list.child(
             text("No cell values match that search.")
@@ -1114,6 +1156,9 @@ pub fn column_filter_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
             let cn_val = active_col_name.clone();
             let toggle_val = raw_val;
 
+            if v_idx > 0 {
+                values_list = values_list.child(list_rule(p));
+            }
             values_list = values_list.child(
                 row()
                     .key(format!("tfilter-val-{active_col}-{v_idx}"))
@@ -1132,16 +1177,8 @@ pub fn column_filter_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
                     .fill(if is_checked {
                         rgba(p.sea_soft)
                     } else {
-                        rgba(p.panel)
+                        Color::TRANSPARENT
                     })
-                    .border(
-                        1.0,
-                        if is_checked {
-                            rgba(p.sea)
-                        } else {
-                            with_alpha(p.line_soft, 0.30)
-                        },
-                    )
                     .hover_fill(rgba(p.sea_soft))
                     .on_press(move |st: &mut State| {
                         st.toggle_table_value_filter(&tk_val, active_col, &cn_val, &toggle_val);
@@ -1153,15 +1190,7 @@ pub fn column_filter_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
                             .grow(1.0)
                             .shrink()
                             .min_w(0.0)
-                            .child(
-                                text(if is_checked { "[x]" } else { "[ ]" })
-                                    .font(TY_MONO_SM)
-                                    .color(if is_checked {
-                                        rgba(p.sea)
-                                    } else {
-                                        rgba(p.muted)
-                                    }),
-                            )
+                            .child(check_box(is_checked, p))
                             .child(
                                 text(display_val)
                                     .font(TY_LABEL)
@@ -1184,8 +1213,11 @@ pub fn column_filter_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
         }
     }
 
+    // The value list gives up height first, so the dialog and its footer stay inside a short window.
+    let dialog_chrome_h = if vp.is_compact() { 530.0 } else { 484.0 };
+    let values_h = (vp.height - dialog_chrome_h).clamp(76.0, 176.0);
     let values_scroll = vscroll_keyed(
-        values_list.pr(4.0).w_full().h(176.0),
+        values_list.pr(4.0).w_full().h(values_h),
         "tfilter-values-scroll",
         p,
     );
@@ -1200,7 +1232,7 @@ pub fn column_filter_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
         .justify_between()
         .gap(8.0)
         .child(
-            text("Exports honor these filters and add a 'Filters Applied' sheet in XLSX (and filter provenance in CSV/TXT/JSON).")
+            text("Exports keep these filters. XLSX adds a Filters Applied sheet, and CSV, TXT, and JSON list the filters.")
                 .font(TY_MONO_SM)
                 .color(rgba(p.muted))
                 .grow(1.0)
@@ -1209,23 +1241,13 @@ pub fn column_filter_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
         )
         .child(
             action_button("tfilter-done-footer", "Apply & Close", true, p)
-                .h(28.0)
-                .px(12.0)
                 .on_press(|st: &mut State| st.commit_and_close_table_filter_modal()),
         );
 
-    let card = col()
-        .key("table-filter-modal-card")
+    let card = modal_card("table-filter-modal-card", modal_w, compact, dark, p)
         .role("dialog")
         .label(format!("Sort and filter {}", modal.title))
         .modal(true, |st: &mut State| st.table_filter_modal = None)
-        .w(modal_w)
-        .padding(if compact { 12.0 } else { 16.0 })
-        .gap(10.0)
-        .radius(12.0)
-        .fill(rgba(p.panel))
-        .border(1.5, if dark { rgba(p.line) } else { rgba(p.ink) })
-        .box_shadow(hard_shadow(4.0, 4.0, ink_shadow_color(dark, p)))
         .child(header)
         .child(search_bar)
         .child(
@@ -1238,16 +1260,5 @@ pub fn column_filter_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
         .child(col_panel)
         .child(footer);
 
-    Some(
-        el().key("table-filter-modal-backdrop")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .center()
-            .fill(Color {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.52,
-            })
-            .child(card),
-    )
+    Some(modal_backdrop("table-filter-modal-backdrop", card))
 }

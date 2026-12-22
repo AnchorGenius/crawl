@@ -16,11 +16,13 @@ use crate::export_ui;
 use crate::mascot::{self, GeniusSlotId};
 use crate::table_ui;
 use crate::theme::{
-    LayoutTier, SCROLLBAR_GUTTER, TY_BRAND, TY_CARD_TITLE, TY_EYEBROW, TY_HERO, TY_LABEL,
-    TY_MONO, TY_MONO_SM, ViewportLayout, action_button, brand_emblem_tile, calm_heading, card_col,
-    contract_meter, cta_shadow_color, depth_badge, drill_chip, glint_dot, hard_shadow, health_ring_gauge, hero_card_col,
-    icon_action_button, icon_arrow_left, icon_arrow_right, icon_arrow_up, icon_chevron_right,
-    icon_close, icon_drawer_chevron, icon_home, icon_only_button, icon_split, ink_shadow_color, pane_scroll_key, pill, rgba, screentone_shape, section_heading, small_tag, status_badge,
+    LayoutTier, SCROLLBAR_GUTTER, TY_BRAND, TY_CARD_TITLE, TY_EYEBROW, TY_HERO, TY_LABEL, TY_MONO,
+    TY_MONO_SM, ViewportLayout, action_button, brand_emblem_tile, calm_heading, card_col,
+    check_row, choice_card, contract_meter, cta_shadow_color, depth_badge, drill_chip, glint_dot,
+    hard_shadow, health_ring_gauge, hero_card_col, icon_action_button, icon_arrow_left,
+    icon_arrow_right, icon_arrow_up, icon_chevron_right, icon_close, icon_drawer_chevron,
+    icon_home, icon_only_button, icon_split, list_rule, modal_backdrop, modal_card,
+    pane_scroll_key, pill, rgba, screentone_shape, section_heading, small_tag, status_badge,
     verdict_tone_colors, vscroll, vscroll_keyed, with_alpha,
 };
 use crate::{OpticalLens, State, UnlockIntent};
@@ -63,7 +65,7 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
         a: 0.14,
     };
 
-    let nav_ctrl_btn = |key: &'static str, lbl: &str| {
+    let nav_ctrl_shell = |key: &'static str, lbl: &str| {
         el().key(key)
             .role("button")
             .label(lbl)
@@ -75,7 +77,9 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
             .radius(8.0)
             .border(1.0, btn_border)
             .hover_fill(btn_hover)
-            .child(text(lbl).font(TY_LABEL).color(rgba(cream)))
+    };
+    let nav_ctrl_btn = |key: &'static str, lbl: &str| {
+        nav_ctrl_shell(key, lbl).child(text(lbl).font(TY_LABEL).color(rgba(cream)))
     };
 
     let (cloud_label, cloud_bg, cloud_border, cloud_fg) = match s.app.cloud_state() {
@@ -177,12 +181,19 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
             let return_lbl = if vp.width >= 640.0 {
                 let host = short_host_label(&run.start_url);
                 center_hub = center_hub.child(el().w(1.0).h(18.0).fill(btn_border));
-                format!("Return to {host} · Run #{} ->", run.id)
+                format!("Return to {host} · Run #{}", run.id)
             } else {
-                format!("Run #{} ->", run.id)
+                format!("Run #{}", run.id)
             };
             center_hub = center_hub.child(
-                nav_ctrl_btn("return-active-crawl-btn", &return_lbl)
+                nav_ctrl_shell("return-active-crawl-btn", &return_lbl)
+                    .child(
+                        row()
+                            .gap(7.0)
+                            .center_y()
+                            .child(text(return_lbl.clone()).font(TY_LABEL).color(rgba(cream)))
+                            .child(icon_arrow_right(12.0, rgba(cream))),
+                    )
                     .fill(pill_bg)
                     .on_press(|s: &mut State| s.return_to_active_crawl()),
             );
@@ -559,15 +570,39 @@ pub fn workspace_tab_bar(
                 .fill(with_alpha(p.line, if s.dark { 0.28 } else { 0.18 })),
         );
 
-    let max_tabs_visible = if vp.width < 680.0 {
-        3
+    let max_tabs_visible = if vp.width < 520.0 {
+        1
+    } else if vp.width < 680.0 {
+        2
+    } else if vp.width < 900.0 {
+        4
     } else if vp.width < 1040.0 {
         5
     } else {
         8
     };
 
-    for tab in s.workspace.tabs.iter().take(max_tabs_visible) {
+    // The focused tab always stays in view: it takes the last slot when it sits further right.
+    let focused_tab_idx = {
+        let focused_id = match focused {
+            PaneSlot::Primary => Some(s.workspace.primary_tab_id),
+            PaneSlot::Secondary => s.workspace.secondary_tab_id,
+        };
+        s.workspace
+            .tabs
+            .iter()
+            .position(|t| Some(t.id) == focused_id)
+            .unwrap_or(0)
+    };
+    let shown_tabs = s.workspace.tabs.iter().enumerate().filter(|(idx, _)| {
+        if focused_tab_idx < max_tabs_visible {
+            *idx < max_tabs_visible
+        } else {
+            *idx + 1 < max_tabs_visible || *idx == focused_tab_idx
+        }
+    });
+
+    for (_, tab) in shown_tabs {
         let tid = tab.id;
         let in_primary = s.workspace.primary_tab_id == tid;
         let in_secondary = s.workspace.secondary_tab_id == Some(tid);
@@ -593,6 +628,7 @@ pub fn workspace_tab_bar(
 
         let mut tab_el = row()
             .key(format!("ws-tab-{tid}"))
+            .min_w(0.0)
             .h(24.0)
             .px(8.0)
             .gap(5.5)
@@ -647,13 +683,21 @@ pub fn workspace_tab_bar(
         let title_str = tab.route.tab_title();
         let max_w = if tab.pinned {
             90.0
+        } else if vp.width < 520.0 {
+            96.0
         } else if vp.width < 900.0 {
             125.0
         } else {
             175.0
         };
+        // Tabs give way before they run under the controls on the right; the focused one stays whole.
+        if !is_focused {
+            tab_el = tab_el.shrink();
+        }
         let label_btn = row()
             .key(format!("ws-tab-select-{tid}"))
+            .shrink()
+            .min_w(0.0)
             .role("button")
             .label(format!("Switch to tab {title_str}"))
             .focusable(true)
@@ -698,10 +742,24 @@ pub fn workspace_tab_bar(
     }
 
     if s.workspace.tabs.len() > max_tabs_visible {
+        let next_tab_id = s.workspace.tabs[(focused_tab_idx + 1) % s.workspace.tabs.len()].id;
         tab_strip = tab_strip.child(
-            text(format!("+{}", s.workspace.tabs.len() - max_tabs_visible))
-                .font(TY_MONO_SM)
-                .color(rgba(p.muted)),
+            el().key("ws-tab-more")
+                .role("button")
+                .label("Show the next tab")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .h(24.0)
+                .px(6.0)
+                .center()
+                .radius(6.0)
+                .hover_fill(rgba(p.panel))
+                .on_press(move |s: &mut State| s.select_tab(next_tab_id))
+                .child(
+                    text(format!("+{}", s.workspace.tabs.len() - max_tabs_visible))
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.muted)),
+                ),
         );
     }
 
@@ -715,10 +773,14 @@ pub fn workspace_tab_bar(
             Some(CrawlPreset::Unlimited) => "UNLIM",
             None => "CUSTOM",
         };
-        let chip_txt = format!(
-            "{mode_short} · {:.1}/s · {}p",
-            s.crawl_config.requests_per_second, s.crawl_config.max_pages
-        );
+        let chip_txt = if vp.width < 680.0 {
+            mode_short.to_owned()
+        } else {
+            format!(
+                "{mode_short} · {:.1}/s · {}p",
+                s.crawl_config.requests_per_second, s.crawl_config.max_pages
+            )
+        };
         right = right.child(
             el().key("compact-config-pill")
                 .role("button")
@@ -1198,22 +1260,28 @@ pub fn crawl_config_ribbon(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
     for (idx, pat) in s.crawl_config.exclude_patterns.iter().take(2).enumerate() {
         let pat_rm = pat.clone();
         left_side = left_side.child(
-            el().key(format!("ribbon-weir-{idx}"))
+            row()
+                .key(format!("ribbon-weir-{idx}"))
                 .role("button")
                 .label(format!("Remove weir {pat}"))
                 .focusable(true)
                 .cursor(Cursor::Pointer)
-                .px(8.0)
-                .py(2.0)
-                .radius(999.0)
+                .h(22.0)
+                .px(7.0)
+                .gap(6.0)
+                .center_y()
+                .radius(5.0)
                 .fill(rgba(p.warn_soft))
-                .border(1.5, rgba(p.warn))
+                .border(1.0, with_alpha(p.warn, 0.45))
                 .on_press(move |s: &mut State| s.remove_weir(&pat_rm))
                 .child(
-                    text(format!("Weir: {pat} x"))
+                    text(format!("Weir: {pat}"))
                         .font(TY_MONO_SM)
-                        .color(rgba(p.warn)),
-                ),
+                        .color(rgba(p.warn))
+                        .max_w(180.0)
+                        .truncate(),
+                )
+                .child(icon_close(9.0, rgba(p.warn))),
         );
     }
 
@@ -2618,7 +2686,7 @@ fn cloud_footer_card(s: &State, p: InkwakePalette) -> El {
                     .color(rgba(p.ink)),
             )
             .child(
-                text("Demand morph, Layer 2 bridges, and Cloud MCP active.")
+                text("Search demand, link bridges, and Cloud MCP are on.")
                     .font(type_::LABEL)
                     .color(rgba(p.ink2))
                     .w_full()
@@ -3448,44 +3516,37 @@ pub fn config_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                     .py(8.0)
                     .radius(radius::SM)
                     .fill(rgba(p.sunk))
-                    .border(1.0, rgba(p.line_soft))
-                    .focus_border(rgba(p.gold))
+                    .border(1.0, with_alpha(p.line_soft, 0.50))
+                    .focus_border(rgba(p.sea))
                     .on_edit(setter),
             )
     };
 
+    let active_preset = s.crawl_config.matching_preset();
     let preset_card = |preset: CrawlPreset, desc: &'static str| {
-        let active = s.crawl_config.matching_preset() == Some(preset);
-        col()
-            .key(format!("cfg-preset-{}", preset.short_label()))
-            .role("button")
-            .label(preset.label())
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .grow(1.0)
-            .padding(9.0)
-            .gap(2.0)
-            .radius(radius::SM)
-            .fill(if active { rgba(p.gold_soft) } else { rgba(p.sunk) })
-            .border(if active { 1.5 } else { 1.0 }, if active { rgba(p.gold) } else { rgba(p.line_soft) })
-            .on_press(move |s: &mut State| s.apply_preset(preset))
-            .child(text(preset.short_label()).font(type_::LABEL).color(rgba(p.ink)))
-            .child(text(desc).font(type_::LABEL).color(rgba(p.muted)))
-    };
-
-    let toggle_chip = |key: &'static str, lbl: &'static str, on: bool, handler: fn(&mut State)| {
-        pill(
-            key,
-            &format!("{lbl}: {}", if on { "ON" } else { "OFF" }),
-            on,
-            p.sea,
-            p.sea_soft,
+        choice_card(
+            format!("cfg-preset-{}", preset.short_label()),
+            preset.short_label(),
+            desc,
+            None,
+            active_preset == Some(preset),
             p,
         )
-        .on_press(handler)
+        .label(preset.label())
+        .on_press(move |s: &mut State| s.apply_preset(preset))
+    };
+    let toggle = |key: &'static str, lbl: &'static str, on: bool, handler: fn(&mut State)| {
+        check_row(key, lbl, on, p).on_press(handler)
     };
 
-    let modal_w = (vp.width - 32.0).clamp(320.0, 560.0);
+    // The tag names the profile that is really active, not always the safe one.
+    let (profile_txt, profile_fg, profile_bg) = match active_preset {
+        Some(CrawlPreset::Conservative) => ("Safe defaults active".to_owned(), p.good, p.good_soft),
+        Some(preset) => (format!("{} active", preset.short_label()), p.sea, p.sea_soft),
+        None => ("Custom limits active".to_owned(), p.sea, p.sea_soft),
+    };
+
+    let modal_w = (vp.width - 32.0).clamp(320.0, 640.0);
     let presets_el = if vp.is_compact() {
         col()
             .w_full()
@@ -3570,15 +3631,10 @@ pub fn config_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
             ))
     };
 
-    let card = col()
-        .key("config-modal-card")
-        .w(modal_w)
-        .padding(if vp.is_compact() { 14.0 } else { 20.0 })
-        .gap(12.0)
-        .radius(12.0)
-        .fill(rgba(p.panel))
-        .border(2.0, rgba(p.line))
-        .box_shadow(hard_shadow(4.0, 4.0, ink_shadow_color(s.dark, p)))
+    let card = modal_card("config-modal-card", modal_w, vp.is_compact(), s.dark, p)
+        .role("dialog")
+        .label("Crawl configuration and speed")
+        .modal(true, |s: &mut State| s.config_modal_open = false)
         .child(
             row()
                 .w_full()
@@ -3586,21 +3642,10 @@ pub fn config_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                 .justify_between()
                 .gap(8.0)
                 .child(section_heading("Crawl Configuration & Speed", p))
-                .child(
-                    el().px(8.0)
-                        .py(3.0)
-                        .radius(999.0)
-                        .fill(rgba(p.good_soft))
-                        .border(1.0, rgba(p.good))
-                        .child(
-                            text("Safe defaults active")
-                                .font(type_::LABEL)
-                                .color(rgba(p.good)),
-                        ),
-                ),
+                .child(small_tag(profile_txt, profile_fg, profile_bg)),
         )
         .child(
-            text("AnchorGenius Crawl starts conservative (1.5 req/s, 2 workers, 250 pages) so you never overload small servers or trip WAF limits. Pick a faster preset below when crawling your own infrastructure.")
+            text("AnchorGenius Crawl starts slow, so it never overloads a small server or trips a firewall. Pick a faster preset when you crawl your own site.")
                 .font(type_::LABEL)
                 .color(rgba(p.muted))
                 .w_full()
@@ -3612,19 +3657,19 @@ pub fn config_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
             row()
                 .w_full()
                 .gap(8.0)
-                .child(toggle_chip(
+                .child(toggle(
                     "cfg-robots-toggle",
                     "robots.txt",
                     s.crawl_config.respect_robots,
                     |s| s.crawl_config.respect_robots = !s.crawl_config.respect_robots,
                 ))
-                .child(toggle_chip(
+                .child(toggle(
                     "cfg-sitemaps-toggle",
                     "XML sitemaps",
                     s.crawl_config.discover_sitemaps,
                     |s| s.crawl_config.discover_sitemaps = !s.crawl_config.discover_sitemaps,
                 ))
-                .child(toggle_chip(
+                .child(toggle(
                     "cfg-js-toggle",
                     if s.chrome_available {
                         "Local Chrome JS"
@@ -3660,8 +3705,8 @@ pub fn config_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                         .py(8.0)
                         .radius(radius::SM)
                         .fill(rgba(p.sunk))
-                        .border(1.0, rgba(p.line_soft))
-                        .focus_border(rgba(p.gold))
+                        .border(1.0, with_alpha(p.line_soft, 0.50))
+                        .focus_border(rgba(p.sea))
                         .on_edit(|s: &mut State| &mut s.cfg_weir_input),
                 )
                 .child(
@@ -3692,16 +3737,7 @@ pub fn config_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                 ),
         );
 
-    el().key("config-modal-backdrop")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .center()
-        .fill(Color {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.52,
-        })
-        .child(card)
+    modal_backdrop("config-modal-backdrop", card)
 }
 
 pub fn connect_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
@@ -3727,8 +3763,8 @@ pub fn connect_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                     .py(9.0)
                     .radius(radius::SM)
                     .fill(rgba(p.sunk))
-                    .border(1.0, rgba(p.line_soft))
-                    .focus_border(rgba(p.gold))
+                    .border(1.0, with_alpha(p.line_soft, 0.50))
+                    .focus_border(rgba(p.sea))
                     .on_edit(setter),
             )
     };
@@ -3764,17 +3800,7 @@ pub fn connect_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                         .font(type_::TITLE)
                         .color(rgba(p.ink)),
                 )
-                .child(
-                    el().px(8.0)
-                        .py(3.0)
-                        .radius(999.0)
-                        .fill(rgba(p.gold_soft))
-                        .child(
-                            text("ADR-0033 · 0 fetch credits")
-                                .font(type_::LABEL)
-                                .color(rgba(p.ink)),
-                        ),
-                ),
+                .child(small_tag("0 fetch credits".to_owned(), p.ink2, p.sunk)),
         )
         .child(
             text(s.connect_intent.subtitle())
@@ -3795,15 +3821,34 @@ pub fn connect_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
     header_row = header_row.child(header_copy);
 
     let modal_w = (vp.width - 32.0).clamp(320.0, 560.0);
-    let card = col()
-        .key("connect-modal-card")
-        .w(modal_w)
-        .padding(if vp.is_compact() { 14.0 } else { 20.0 })
-        .gap(12.0)
-        .radius(12.0)
-        .fill(rgba(p.panel))
-        .border(2.0, rgba(p.line))
-        .box_shadow(hard_shadow(4.0, 4.0, ink_shadow_color(s.dark, p)))
+    let website_field = field(
+        "cloud-website",
+        "Website ID",
+        "1",
+        &s.cloud_website_input,
+        |s| &mut s.cloud_website_input,
+    );
+    let org_field = field(
+        "cloud-org",
+        "Organization Slug",
+        "example-shop",
+        &s.cloud_org_input,
+        |s| &mut s.cloud_org_input,
+    );
+    let scope_fields = if vp.is_compact() {
+        col().w_full().gap(12.0).child(website_field).child(org_field)
+    } else {
+        row()
+            .w_full()
+            .gap(10.0)
+            .child(col().w(120.0).child(website_field))
+            .child(col().grow(1.0).shrink().min_w(0.0).child(org_field))
+    };
+
+    let card = modal_card("connect-modal-card", modal_w, vp.is_compact(), s.dark, p)
+        .role("dialog")
+        .label("Connect AnchorGenius Cloud")
+        .modal(true, |s: &mut State| s.connect_modal_open = false)
         .child(header_row)
         .child(field(
             "cloud-url",
@@ -3812,20 +3857,7 @@ pub fn connect_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
             &s.cloud_url_input,
             |s| &mut s.cloud_url_input,
         ))
-        .child(field(
-            "cloud-website",
-            "Website ID",
-            "1",
-            &s.cloud_website_input,
-            |s| &mut s.cloud_website_input,
-        ))
-        .child(field(
-            "cloud-org",
-            "Organization Slug",
-            "example-shop",
-            &s.cloud_org_input,
-            |s| &mut s.cloud_org_input,
-        ))
+        .child(scope_fields)
         .child(field(
             "cloud-token",
             "API Bearer Token (archive:write)",
@@ -3849,16 +3881,7 @@ pub fn connect_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                 ),
         );
 
-    el().key("connect-modal-backdrop")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .center()
-        .fill(Color {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.52,
-        })
-        .child(card)
+    modal_backdrop("connect-modal-backdrop", card)
 }
 
 fn activity_level_color(level: ActivityLevel, p: InkwakePalette) -> Rgba8 {
@@ -4163,47 +4186,13 @@ pub fn settings_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
     let modal_w = (vp.width - 32.0).clamp(320.0, 500.0);
 
     let option_card = |key: &'static str, title: &'static str, desc: &'static str, active: bool| {
-        col()
-            .key(key)
-            .role("button")
-            .label(title)
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .padding(10.0)
-            .gap(3.0)
-            .radius(8.0)
-            .fill(if active { rgba(p.sea_soft) } else { rgba(p.sunk) })
-            .border(
-                if active { 1.5 } else { 1.0 },
-                if active {
-                    rgba(p.sea)
-                } else {
-                    with_alpha(p.line, if s.dark { 0.24 } else { 0.14 })
-                },
-            )
-            .hover_fill(rgba(p.sea_soft))
-            .child(text(title).font(TY_LABEL).color(rgba(p.ink)))
-            .child(
-                text(desc)
-                    .font(TY_MONO_SM)
-                    .color(rgba(p.muted))
-                    .w_full()
-                    .wrap(),
-            )
+        choice_card(key, title, desc, None, active, p)
     };
 
-    let card = col()
-        .key("settings-modal-card")
-        .w(modal_w)
-        .padding(if vp.is_compact() { 14.0 } else { 20.0 })
-        .gap(14.0)
-        .radius(12.0)
-        .fill(rgba(p.panel))
-        .border(2.0, rgba(p.line))
-        .box_shadow(hard_shadow(4.0, 4.0, ink_shadow_color(s.dark, p)))
+    let card = modal_card("settings-modal-card", modal_w, vp.is_compact(), s.dark, p)
+        .role("dialog")
+        .label("Settings and preferences")
+        .modal(true, |s: &mut State| s.settings_modal_open = false)
         .child(
             row()
                 .w_full()
@@ -4262,7 +4251,7 @@ pub fn settings_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                             option_card(
                                 "settings-policy-smart",
                                 "Smart Tabs & Master-Detail",
-                                "Opens deduplicated tabs; left-pane clicks update split right pane.",
+                                "One tab per page. In Split View, a click on the left updates the right pane.",
                                 s.workspace.open_behavior == OpenBehavior::SmartTabsAndMasterDetail,
                             )
                             .on_press(|s: &mut State| {
@@ -4273,7 +4262,7 @@ pub fn settings_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                             option_card(
                                 "settings-policy-inplace",
                                 "In-Place Single Pane",
-                                "Reuses current tab unless you explicitly open Split View.",
+                                "Keeps the current tab until you open Split View.",
                                 s.workspace.open_behavior == OpenBehavior::InPlace,
                             )
                             .on_press(|s: &mut State| {
@@ -4282,12 +4271,10 @@ pub fn settings_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                         ),
                 ),
         )
+        .child(list_rule(p))
         .child(
             row()
                 .w_full()
-                .padding(10.0)
-                .radius(8.0)
-                .fill(rgba(p.sunk))
                 .center_y()
                 .justify_between()
                 .gap(10.0)
@@ -4298,12 +4285,12 @@ pub fn settings_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                         .min_w(0.0)
                         .gap(2.0)
                         .child(
-                            text("Genius Watch Companion (W1)")
+                            text("Genius Watch Companion")
                                 .font(TY_LABEL)
                                 .color(rgba(p.ink)),
                         )
                         .child(
-                            text("Show framed sea-glass W1 Genius plates and watch hints on welcome, summary, and empty states.")
+                            text("Shows Genius and his hints on welcome, summary, and empty screens.")
                                 .font(TY_MONO_SM)
                                 .color(rgba(p.muted))
                                 .w_full()
@@ -4327,12 +4314,10 @@ pub fn settings_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                     }),
                 ),
         )
+        .child(list_rule(p))
         .child(
             row()
                 .w_full()
-                .padding(10.0)
-                .radius(8.0)
-                .fill(rgba(p.sunk))
                 .center_y()
                 .justify_between()
                 .gap(8.0)
@@ -4340,17 +4325,19 @@ pub fn settings_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                     col()
                         .grow(1.0)
                         .shrink()
+                        .min_w(0.0)
                         .gap(2.0)
                         .child(
-                            text("DEFAULT CRAWL PROFILE")
-                                .font(TY_EYEBROW)
-                                .color(rgba(p.muted)),
+                            text("Default Crawl Profile")
+                                .font(TY_LABEL)
+                                .color(rgba(p.ink)),
                         )
                         .child(
                             text(s.crawl_config.profile_summary())
                                 .font(TY_MONO_SM)
-                                .color(rgba(p.ink))
-                                .truncate(),
+                                .color(rgba(p.muted))
+                                .w_full()
+                                .wrap(),
                         ),
                 )
                 .child(
@@ -4373,14 +4360,5 @@ pub fn settings_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                 ),
         );
 
-    el().key("settings-modal-backdrop")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .center()
-        .fill(Color {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.52,
-        })
-        .child(card)
+    modal_backdrop("settings-modal-backdrop", card)
 }

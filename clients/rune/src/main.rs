@@ -240,9 +240,9 @@ impl UnlockIntent {
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            Self::General => "Uploads gzipped raw HTML snapshots, runs Layer 2 section parsing, and unlocks Demand morph and Cloud MCP.",
+            Self::General => "Uploads compressed raw HTML snapshots, reads their sections, and unlocks the Demand lens and Cloud MCP.",
             Self::GscClicks => "Connect your workspace to morph template widths by 28-day Search Console clicks and rank root causes by traffic at risk.",
-            Self::SemanticLinks => "Uploads gzipped raw HTML via ADR-0033 with zero fetch credits so AnchorGenius strips boilerplate and suggests editorial link bridges.",
+            Self::SemanticLinks => "Uploads compressed raw HTML with zero fetch credits so AnchorGenius strips boilerplate and suggests editorial link bridges.",
             Self::AskMcp => "Sync this crawl to AnchorGenius Cloud so Claude or ChatGPT can query live root causes, link corridors, and GSC truth via Cloud MCP.",
         }
     }
@@ -555,7 +555,7 @@ impl State {
             s.lens = OpticalLens::Demand;
             s.record_activity(
                 ActivityLevel::Success,
-                "Synced via ADR-0033 (0 fetch credits). Demand morph active.",
+                "Synced to AnchorGenius Cloud (0 fetch credits). Demand lens is on.",
                 Some("Workspace: example-shop (pro)".into()),
             );
         } else {
@@ -2779,7 +2779,7 @@ impl State {
                 self.connect_modal_open = false;
                 self.record_activity(
                     ActivityLevel::Working,
-                    format!("Syncing Run #{run_id} via ADR-0033..."),
+                    format!("Syncing Run #{run_id} to AnchorGenius Cloud..."),
                     None,
                 );
             }
@@ -2875,7 +2875,7 @@ impl State {
         s.live_clock_secs = 26.4;
         s.live_crawl.reset_for_run(
             run_id,
-            "https://www.meltwater.com/".into(),
+            "https://www.example-media.test/".into(),
             250,
             0.0,
         );
@@ -2889,15 +2889,15 @@ impl State {
             max_pages: 250,
         };
         s.live_crawl.phase_detail =
-            "Redirected to canonical host www.meltwater.com · Crawling D1/D2 pages.".into();
+            "Redirected to canonical host www.example-media.test · Crawling D1/D2 pages.".into();
         s.live_crawl.peek_preliminary = peeking;
         let samples = [
-            ("https://www.meltwater.com/en", Some(200), Some(142), None),
-            ("https://www.meltwater.com/en/products", Some(200), Some(198), None),
-            ("https://www.meltwater.com/en/blog", Some(200), Some(312), None),
-            ("https://www.meltwater.com/en/old-press", Some(301), Some(84), None),
-            ("https://www.meltwater.com/en/timeout-pdf", None, None, Some("request timed out".into())),
-            ("https://www.meltwater.com/en/pricing", Some(200), Some(165), None),
+            ("https://www.example-media.test/en", Some(200), Some(142), None),
+            ("https://www.example-media.test/en/products", Some(200), Some(198), None),
+            ("https://www.example-media.test/en/blog", Some(200), Some(312), None),
+            ("https://www.example-media.test/en/old-press", Some(301), Some(84), None),
+            ("https://www.example-media.test/en/timeout-pdf", None, None, Some("request timed out".into())),
+            ("https://www.example-media.test/en/pricing", Some(200), Some(165), None),
         ];
         for (idx, (url, code, ms, err)) in samples.into_iter().enumerate() {
             s.live_crawl.record_url_tick(
@@ -2912,7 +2912,7 @@ impl State {
             s.live_crawl.last_event_secs = 14.0;
         }
         s.status_line =
-            "Crawling 34/250 pages (1 failed, 128 queued) · https://www.meltwater.com/en/pricing"
+            "Crawling 34/250 pages (1 failed, 128 queued) · https://www.example-media.test/en/pricing"
                 .into();
         s
     }

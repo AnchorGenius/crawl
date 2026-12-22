@@ -1503,12 +1503,17 @@ fn depth_counts_row(
     let mut counts_row = row().w_full().px(12.0);
     for &(b, pages, clicks) in metrics {
         let share_pct = (pages as f32 / total_site_pages as f32) * 100.0;
-        let primary = if demand_mode {
+        let primary = if demand_mode && narrow && clicks >= 1000 {
+            format!("{:.1}k", clicks as f64 / 1000.0)
+        } else if demand_mode {
             format!("{clicks}c")
         } else {
             pages.to_string()
         };
-        let secondary = if demand_mode {
+        let secondary = if demand_mode && narrow {
+            // Clicks and pages do not fit side by side in a narrow column.
+            String::new()
+        } else if demand_mode {
             format!("{pages}p")
         } else if b == 5 && shelf_errors > 0 && shelf_errors == pages {
             "err".to_owned()
