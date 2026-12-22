@@ -5980,6 +5980,67 @@ mod tests {
     }
 
     #[test]
+    fn chart_bars_are_clickable_like_their_labels() {
+        let click = |rt: &mut Runtime<State>, key: &str| {
+            let (x, y) = rt
+                .find(key)
+                .unwrap_or_else(|| panic!("expected element with key `{key}`"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+        };
+        let runtime = |state: State| {
+            let mut rt = Runtime::new(
+                state,
+                view,
+                (1440.0, 800.0),
+                Env {
+                    system_dark: false,
+                    scale: 1.0,
+                },
+            );
+            rt.frame(0.0);
+            rt
+        };
+
+        // Structure columns and Flow columns open the Architecture Hub on their own depth.
+        for (state, key) in [
+            (State::seeded_sounding(false, false), "depth-bar-2"),
+            (State::seeded_flow(false), "depth-flow-bar-2"),
+        ] {
+            let mut rt = runtime(state);
+            click(&mut rt, key);
+            assert!(
+                matches!(
+                    rt.state.workspace.focused_route(),
+                    WorkspaceRoute::Hub {
+                        hub: CrawlHub::Architecture,
+                        focus: Some(f),
+                    } if f == "D2"
+                ),
+                "{key} must open the Architecture Hub on D2"
+            );
+            assert_eq!(rt.state.hub_arch_depth, Some(2));
+
+            // The small profile bars under the matrix filter by depth, and a second click clears it.
+            click(&mut rt, "arch-profile-bar-3");
+            assert_eq!(rt.state.hub_arch_depth, Some(3));
+            click(&mut rt, "arch-profile-bar-3");
+            assert_eq!(rt.state.hub_arch_depth, None);
+        }
+
+        let mut rt = runtime(State::seeded_sounding(false, false));
+        click(&mut rt, "ov-ttfb-bars");
+        assert!(matches!(
+            rt.state.workspace.focused_route(),
+            WorkspaceRoute::Hub {
+                hub: CrawlHub::Signals,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn export_report_modal_opens_from_top_bar_and_page_detail_with_scoped_targets() {
         let click = |rt: &mut Runtime<State>, key: &str| {
             let (x, y) = rt

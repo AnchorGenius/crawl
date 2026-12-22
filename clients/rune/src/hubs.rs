@@ -828,10 +828,23 @@ fn render_architecture_hub(s: &State, p: InkwakePalette, vp: ViewportLayout, pan
                 };
                 profile = profile.child(
                     col()
+                        .key(format!("arch-profile-bar-{d}"))
+                        .cursor(Cursor::Pointer)
                         .w(if d == 5 { shelf_w } else { cell_w })
                         .h_full()
                         .gap(3.0)
                         .justify_end()
+                        .radius(5.0)
+                        .hover_fill(with_alpha(p.sea, 0.10))
+                        .on_press(move |s: &mut State| {
+                            let next = if s.hub_arch_depth == Some(d) && s.hub_arch_template.is_none()
+                            {
+                                None
+                            } else {
+                                Some(d)
+                            };
+                            s.set_hub_arch_filter(next, None);
+                        })
                         .child(
                             row().w_full().justify_center().child(
                                 el().w(24.0)

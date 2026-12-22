@@ -1450,7 +1450,7 @@ fn stacked_depth_columns_body(
             p,
             vp,
         ))
-        .child(bars_canvas)
+        .child(with_depth_hit_columns(bars_canvas, "depth-bar", active_cols, pane, p))
         .child(depth_axis_row("depth-lbl", s, visible_tpl_indices, active_cols, pane, p))
 }
 
@@ -1568,6 +1568,41 @@ fn depth_counts_row(
         );
     }
     counts_row
+}
+
+/// Lays one click target over every drawn depth column, so a bar opens the same Architecture Hub
+/// view as the count above it and the label below it. Those two stay the keyboard stops.
+fn with_depth_hit_columns(
+    chart: El,
+    key_prefix: &str,
+    active_cols: &[usize],
+    pane: PaneSlot,
+    p: InkwakePalette,
+) -> El {
+    let mut chart = chart.px(12.0);
+    for &b in active_cols {
+        let focus = DEPTH_LABELS[b].to_owned();
+        chart = chart.child(
+            el().key(format!("{key_prefix}-{b}"))
+                .cursor(Cursor::Pointer)
+                .grow(1.0)
+                .w(0.0)
+                .shrink()
+                .min_w(0.0)
+                .h_full()
+                .radius(6.0)
+                .hover_fill(with_alpha(p.sea, 0.10))
+                .on_press(move |s: &mut State| {
+                    s.open_hub_in_pane(
+                        pane,
+                        CrawlHub::Architecture,
+                        Some(focus.clone()),
+                        OpenHint::Auto,
+                    );
+                }),
+        );
+    }
+    chart
 }
 
 /// Clickable depth labels under every column (each opens the Architecture Hub on that bucket).
@@ -1900,7 +1935,7 @@ fn sankey_flow_river_body(
             p,
             vp,
         ))
-        .child(river)
+        .child(with_depth_hit_columns(river, "depth-flow-bar", active_cols, pane, p))
         .child(depth_axis_row("depth-flow-lbl", s, visible_tpl_indices, active_cols, pane, p))
 }
 
@@ -2670,8 +2705,15 @@ fn speed_and_corridors_card(
         }
         shape
     })
+    .key("ov-ttfb-bars")
+    .cursor(Cursor::Pointer)
     .w_full()
-    .h(26.0);
+    .h(26.0)
+    .radius(4.0)
+    .hover_fill(with_alpha(p.sea, 0.10))
+    .on_press(move |s: &mut State| {
+        s.open_hub_in_pane(pane, CrawlHub::Signals, None, OpenHint::Auto);
+    });
 
     let wb = &report.word_breakdown;
     let w_total = (wb.thin_under_300 + wb.standard_300_1000 + wb.long_over_1000).max(1) as f32;
