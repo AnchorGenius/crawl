@@ -20,7 +20,7 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             ext: ""
-          - os: macos-latest
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             ext: ""
           - os: macos-15-intel
@@ -38,6 +38,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build release CLI
         run: cargo build --release --locked -p crawl-cli --target ${{ matrix.target }}
+      - name: Verify macOS CLI architecture
+        if: runner.os == 'macOS'
+        run: |
+          file "target/${{ matrix.target }}/release/ag-crawl"
+          if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
+            file "target/${{ matrix.target }}/release/ag-crawl" | grep -q "arm64"
+          fi
       - name: Package archive (Unix)
         if: runner.os != 'Windows'
         run: |
@@ -67,7 +74,7 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             artifact: raw-desktop-x86_64-unknown-linux-gnu
-          - os: macos-latest
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             artifact: desktop-aarch64-apple-darwin
           - os: windows-latest
@@ -101,6 +108,11 @@ jobs:
           workspaces: clients/rune -> clients/rune/target
       - name: Build release Rune client
         run: cargo build --release --locked --manifest-path clients/rune/Cargo.toml --target ${{ matrix.target }}
+      - name: Verify macOS arm64 binary architecture
+        if: runner.os == 'macOS'
+        run: |
+          file "clients/rune/target/${{ matrix.target }}/release/ag-crawl-rune"
+          file "clients/rune/target/${{ matrix.target }}/release/ag-crawl-rune" | grep -q "arm64"
       - name: Package macOS DMG
         if: runner.os == 'macOS'
         run: bash packaging/macos/bundle.sh "clients/rune/target/${{ matrix.target }}/release/ag-crawl-rune" "${{ steps.ver.outputs.version }}"
