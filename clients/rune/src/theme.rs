@@ -251,6 +251,16 @@ impl ViewportLayout {
         !self.is_side_by_side()
     }
 
+    /// Site Summary card headers fit on one line (title, controls, drill chip).
+    pub const fn bento_one_line(self) -> bool {
+        self.width >= 1190.0 || self.is_compact()
+    }
+
+    /// One-line headers this narrow show the Filter control as an icon only.
+    pub const fn bento_icon_filter(self) -> bool {
+        self.bento_one_line() && self.width < 1440.0
+    }
+
     pub const fn rail_width(self) -> f32 {
         match self.tier {
             LayoutTier::Wide => 364.0,
@@ -453,6 +463,54 @@ pub fn icon_action_button(
             .child(glyph(fg))
             .child(text(label).font(TY_LABEL).color(fg)),
     )
+}
+
+/// Square icon-only [`action_button`]. `label` is announced to assistive tech.
+pub fn icon_only_button(
+    key: &'static str,
+    glyph: impl FnOnce(Color) -> El,
+    label: &str,
+    p: InkwakePalette,
+) -> El {
+    action_button_shell(key, label, false, p)
+        .size(22.0, 22.0)
+        .px(0.0)
+        .radius(6.0)
+        .child(glyph(action_button_fg(false, p)))
+}
+
+/// Card header drill-through chip: short label plus a drawn arrow. An empty label leaves the arrow alone.
+pub fn drill_chip(
+    key: &'static str,
+    label: &str,
+    a11y: &str,
+    tone: Rgba8,
+    tone_soft: Rgba8,
+) -> El {
+    let mut chip = row()
+        .key(key)
+        .role("button")
+        .label(a11y)
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .h(22.0)
+        .px(if label.is_empty() { 5.0 } else { 7.5 })
+        .gap(5.0)
+        .center_y()
+        .radius(6.0)
+        .fill(rgba(tone_soft))
+        .border(1.0, with_alpha(tone, 0.35))
+        .hover_fill(with_alpha(tone, 0.22));
+    if !label.is_empty() {
+        chip = chip.child(text(label).font(TY_LABEL).color(rgba(tone)));
+    }
+    chip.child(icon_arrow_right(10.0, rgba(tone)))
+}
+
+/// Quiet hairline between list rows.
+pub fn list_rule(p: InkwakePalette) -> El {
+    el().w_full().h(1.0).fill(with_alpha(p.line_soft, 0.22))
 }
 
 fn action_button_fg(primary: bool, p: InkwakePalette) -> Color {
@@ -900,6 +958,12 @@ pub fn icon_drawer_chevron(size: f32, open: bool, color: Color) -> El {
     const UP: &[&[[f32; 2]]] = &[&[[3.6, 10.2], [8.0, 5.8], [12.4, 10.2]]];
     const DOWN: &[&[[f32; 2]]] = &[&[[3.6, 5.8], [8.0, 10.2], [12.4, 5.8]]];
     stroke_glyph(size, color, 1.8, if open { DOWN } else { UP })
+}
+
+/// Check mark for finished steps.
+pub fn icon_check(size: f32, color: Color) -> El {
+    const CHECK: &[&[[f32; 2]]] = &[&[[3.2, 8.4], [6.6, 11.8], [12.8, 4.6]]];
+    stroke_glyph(size, color, 2.2, CHECK)
 }
 
 /// Close cross for tabs.

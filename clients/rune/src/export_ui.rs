@@ -81,7 +81,7 @@ pub fn chart_export_bar_filtered(
             if is_filtered {
                 with_alpha(p.sea, if dark { 0.80 } else { 0.60 })
             } else {
-                with_alpha(p.line_soft, 0.45)
+                with_alpha(p.line_soft, 0.32)
             },
         );
     if is_filtered {

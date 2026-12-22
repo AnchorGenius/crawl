@@ -164,14 +164,32 @@ pub fn table_controls_bar(
     s: &State,
     p: InkwakePalette,
 ) -> El {
+    table_controls(key_prefix, table_key, title, sheet, kind, context_filters, false, s, p)
+}
+
+/// [`table_controls_bar`] for narrow card headers: with `icon_filter` the idle `Filter` control
+/// shows only its funnel. The label returns as soon as a filter or sort is active.
+#[allow(clippy::too_many_arguments)]
+pub fn table_controls(
+    key_prefix: &'static str,
+    table_key: &'static str,
+    title: impl Into<String>,
+    sheet: impl Into<Arc<ExportSheet>>,
+    kind: ChartExportKind,
+    context_filters: Vec<(String, String)>,
+    icon_filter: bool,
+    s: &State,
+    p: InkwakePalette,
+) -> El {
     let spec = s.table_view_spec(table_key);
     let merged_spec = spec.with_context_filters(context_filters);
-    let filter_btn = table_filter_trigger_btn(
+    let filter_btn = filter_trigger_btn(
         key_prefix,
         table_key,
         title.into(),
-        sheet.into(),
+        sheet,
         spec,
+        icon_filter,
         p,
     );
     let export_bar = export_ui::chart_export_bar_filtered(
@@ -195,6 +213,18 @@ pub fn table_filter_trigger_btn(
     title: String,
     sheet: impl Into<Arc<ExportSheet>>,
     spec: &TableViewSpec,
+    p: InkwakePalette,
+) -> El {
+    filter_trigger_btn(key_prefix, table_key, title, sheet, spec, false, p)
+}
+
+fn filter_trigger_btn(
+    key_prefix: &'static str,
+    table_key: &'static str,
+    title: String,
+    sheet: impl Into<Arc<ExportSheet>>,
+    spec: &TableViewSpec,
+    icon_only_when_idle: bool,
     p: InkwakePalette,
 ) -> El {
     let sheet_arc: Arc<ExportSheet> = sheet.into();
@@ -221,7 +251,7 @@ pub fn table_filter_trigger_btn(
     let border = if active {
         with_alpha(p.sea, if dark { 0.85 } else { 0.65 })
     } else {
-        with_alpha(p.line_soft, 0.45)
+        with_alpha(p.line_soft, 0.32)
     };
 
     let initial_col = spec
@@ -231,7 +261,7 @@ pub fn table_filter_trigger_btn(
         .or_else(|| spec.sort.as_ref().map(|s| s.column_index))
         .unwrap_or(0);
 
-    row()
+    let mut btn = row()
         .key(format!("{key_prefix}-filter-btn"))
         .role("button")
         .label(format!("Sort and filter {title}"))
@@ -254,8 +284,11 @@ pub fn table_filter_trigger_btn(
                 initial_col,
             );
         })
-        .child(icon_funnel(11.0, fg))
-        .child(text(label).font(TY_MONO_SM).color(fg))
+        .child(icon_funnel(11.0, fg));
+    if active || !icon_only_when_idle {
+        btn = btn.child(text(label).font(TY_MONO_SM).color(fg));
+    }
+    btn
 }
 
 /// Interactive sortable + per-column filterable table header cell.

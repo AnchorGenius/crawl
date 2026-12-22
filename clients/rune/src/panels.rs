@@ -18,9 +18,9 @@ use crate::table_ui;
 use crate::theme::{
     LayoutTier, SCROLLBAR_GUTTER, TY_BRAND, TY_CARD_TITLE, TY_EYEBROW, TY_HERO, TY_LABEL,
     TY_MONO_SM, ViewportLayout, action_button, brand_emblem_tile, calm_heading, card_col,
-    contract_meter, cta_shadow_color, glint_dot, hard_shadow, health_ring_gauge, hero_card_col,
+    contract_meter, cta_shadow_color, drill_chip, glint_dot, hard_shadow, health_ring_gauge, hero_card_col,
     icon_action_button, icon_arrow_left, icon_arrow_right, icon_arrow_up, icon_chevron_right,
-    icon_close, icon_drawer_chevron, icon_home, icon_split, ink_shadow_color, pane_scroll_key, pill, rgba, screentone_shape, section_heading, status_badge,
+    icon_close, icon_drawer_chevron, icon_home, icon_only_button, icon_split, ink_shadow_color, pane_scroll_key, pill, rgba, screentone_shape, section_heading, status_badge,
     verdict_tone_colors, vscroll, vscroll_keyed, with_alpha,
 };
 use crate::{OpticalLens, State, UnlockIntent};
@@ -359,7 +359,7 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
     } else {
         rgba(p.gold)
     };
-    let cta_fg = if s.running {
+    let cta_fg = if s.running && !s.dark {
         rgba(cream)
     } else {
         rgba(navy)
@@ -1423,7 +1423,8 @@ pub fn executive_scoreboard(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
                 .w_full()
                 .wrap(),
         );
-    if s.show_mascot {
+    // A three-line headline takes the hint's slot, so the sheet keeps one height on every site.
+    if s.show_mascot && (!vp.is_side_by_side() || v.headline.chars().count() <= 90) {
         verdict_copy = verdict_copy.child(
             text(watch_resolved.hint)
                 .font(TY_MONO_SM)
@@ -1435,7 +1436,7 @@ pub fn executive_scoreboard(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
 
     let mut verdict_zone = row()
         .key("kpi-health-card")
-        .grow(if vp.is_side_by_side() { 1.85 } else { 1.0 })
+        .grow(if vp.is_side_by_side() { 2.1 } else { 1.0 })
         .shrink()
         .min_w(0.0)
         .px(14.0)
@@ -1457,7 +1458,12 @@ pub fn executive_scoreboard(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
         verdict_zone = verdict_zone.child(plate.key("mascot-verdict"));
     }
 
-    let mut http_bar = row().w_full().h(4.0).radius(2.0).fill(rgba(p.sunk));
+    let mut http_bar = row()
+        .grow(1.0)
+        .h(6.0)
+        .radius(3.0)
+        .clip_rounded(3.0)
+        .fill(rgba(p.sunk));
     if v.status_2xx > 0 {
         http_bar = http_bar.child(
             el().grow(v.status_2xx as f32 / tp)
@@ -1485,7 +1491,7 @@ pub fn executive_scoreboard(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .px(13.0)
+        .px(12.0)
         .py(8.0)
         .gap(2.0)
         .justify_center()
@@ -1513,8 +1519,14 @@ pub fn executive_scoreboard(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
                         }),
                 ),
         )
-        .child(text(v.total_pages.to_string()).font(TY_HERO).color(rgba(p.ink)))
-        .child(http_bar)
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(text(v.total_pages.to_string()).font(TY_HERO).color(rgba(p.ink)))
+                .child(http_bar),
+        )
         .child(
             text(format!(
                 "{} templates · {} err",
@@ -1530,7 +1542,7 @@ pub fn executive_scoreboard(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .px(13.0)
+        .px(12.0)
         .py(8.0)
         .gap(2.0)
         .justify_center()
@@ -1575,7 +1587,7 @@ pub fn executive_scoreboard(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .px(13.0)
+        .px(12.0)
         .py(8.0)
         .gap(2.0)
         .justify_center()
@@ -1631,7 +1643,7 @@ pub fn executive_scoreboard(s: &State, p: InkwakePalette, vp: ViewportLayout) ->
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .px(13.0)
+        .px(12.0)
         .py(8.0)
         .gap(2.0)
         .justify_center()
@@ -1755,110 +1767,79 @@ pub fn verdict_proof_rail(s: &State, p: InkwakePalette, vp: ViewportLayout, pane
         .iter()
         .any(|c| c.severity != IssueSeverity::Info);
 
-    let hub_chip_lbl = if vp.tier == LayoutTier::Desktop {
-        if causes_spec.has_user_controls() {
-            "All ->"
-        } else {
-            "Issues ->"
-        }
+    // Beside the cards the header is one line: title, controls and a drill chip that carries the count.
+    let one_line = vp.is_side_by_side() && !causes_spec.has_user_controls();
+    let chip_lbl = if one_line { cause_count.to_string() } else { count_lbl.clone() };
+    let (chip_tone, chip_soft) = if has_urgent {
+        (p.coral, p.coral_soft)
     } else {
-        "Issues Hub ->"
+        (p.sea, p.sea_soft)
     };
-    let issues_hub_chip = el()
-        .key("card-open-hub-issues")
+    let issues_hub_chip = drill_chip(
+        "card-open-hub-issues",
+        &chip_lbl,
+        &format!("Open Issues Hub ({count_lbl})"),
+        chip_tone,
+        chip_soft,
+    )
+    .on_press(move |s: &mut State| {
+        s.open_hub_in_pane(pane, CrawlHub::Issues, None, OpenHint::Auto);
+    });
+    let heading = if one_line { "Root Causes" } else { "Root Causes & X-Ray" };
+    let title_btn = el()
+        .key("card-title-hub-issues")
         .role("button")
-        .label("Open Issues Hub")
+        .label("Open Issues & Root Causes Hub")
         .focusable(true)
-        .press_on_return()
         .cursor(Cursor::Pointer)
-        .h(22.0)
-        .px(7.5)
-        .center()
-        .radius(6.0)
-        .fill(rgba(p.sea_soft))
-        .border(1.0, with_alpha(p.sea, 0.45))
-        .hover_fill(with_alpha(p.sea, 0.22))
+        .px(4.0)
+        .py(1.5)
+        .radius(5.0)
+        .shrink()
+        .min_w(0.0)
+        .hover_fill(rgba(p.sea_soft))
         .on_press(move |s: &mut State| {
             s.open_hub_in_pane(pane, CrawlHub::Issues, None, OpenHint::Auto);
         })
-        .child(text(hub_chip_lbl).font(TY_MONO_SM).color(rgba(p.sea)));
-
-    let header = col()
+        .child(if has_urgent {
+            section_heading(heading, p)
+        } else {
+            calm_heading(heading, p)
+        });
+    let controls = table_ui::table_controls(
+        "exp-ov-causes",
+        "site-causes",
+        "Root Causes & X-Ray",
+        causes_sheet.clone(),
+        ChartExportKind::RootCauses,
+        Vec::new(),
+        one_line,
+        s,
+        p,
+    );
+    let head_row = row()
+        .key("rail-tabs")
         .w_full()
         .gap(6.0)
-        .child(
-            row()
-                .key("rail-tabs")
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .justify_between()
-                .child(
-                    el().key("card-title-hub-issues")
-                        .role("button")
-                        .label("Open Issues & Root Causes Hub")
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .px(4.0)
-                        .py(1.5)
-                        .radius(5.0)
-                        .hover_fill(rgba(p.sea_soft))
-                        .on_press(move |s: &mut State| {
-                            s.open_hub_in_pane(pane, CrawlHub::Issues, None, OpenHint::Auto);
-                        })
-                        .child(if has_urgent {
-                            section_heading("Root Causes & X-Ray", p)
-                        } else {
-                            calm_heading("Root Causes & X-Ray", p)
-                        }),
-                )
-                .child(
-                    el().px(7.0)
-                        .py(2.0)
-                        .radius(999.0)
-                        .fill(if has_urgent {
-                            rgba(p.coral_soft)
-                        } else {
-                            rgba(p.sunk)
-                        })
-                        .border(
-                            1.0,
-                            if has_urgent {
-                                with_alpha(p.coral, 0.55)
-                            } else {
-                                with_alpha(p.line, 0.22)
-                            },
-                        )
-                        .child(
-                            text(count_lbl)
-                                .font(TY_MONO_SM)
-                                .color(if has_urgent {
-                                    rgba(p.coral)
-                                } else {
-                                    rgba(p.muted)
-                                }),
-                        ),
-                ),
-        )
-        .child(
+        .center_y()
+        .justify_between()
+        .child(title_btn);
+    let header = if one_line {
+        head_row.child(
             row()
                 .key("rail-hub-actions")
-                .w_full()
-                .gap(6.0)
+                .gap(5.0)
                 .center_y()
-                .justify_between()
-                .child(table_ui::table_controls_bar(
-                    "exp-ov-causes",
-                    "site-causes",
-                    "Root Causes & X-Ray",
-                    causes_sheet.clone(),
-                    ChartExportKind::RootCauses,
-                    Vec::new(),
-                    s,
-                    p,
-                ))
+                .child(controls)
                 .child(issues_hub_chip),
-        );
+        )
+    } else {
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(head_row.child(issues_hub_chip))
+            .child(row().key("rail-hub-actions").w_full().child(controls))
+    };
 
     let active_strip = table_ui::active_filters_strip(
         "exp-ov-causes",
@@ -1871,9 +1852,11 @@ pub fn verdict_proof_rail(s: &State, p: InkwakePalette, vp: ViewportLayout, pane
         p,
     );
 
+    // Same inset as the cards beside it, so all headers share one line.
+    let pad = if vp.is_side_by_side() && vp.height < 720.0 { 10.0 } else { vp.card_pad() };
     let mut card = card_col("verdict-proof-rail", s.dark, p)
-        .padding(vp.card_pad())
-        .gap(10.0)
+        .padding(pad)
+        .gap(8.0)
         .child(header)
         .child(causes_and_xray_body(
             s,
@@ -1918,7 +1901,7 @@ fn causes_and_xray_body(
         })
         .or_else(|| causes.first());
 
-    let mut stack_col = col().key("cause-stack").w_full().gap(5.0);
+    let mut stack_col = col().key("cause-stack").w_full().gap(4.0);
     if let Some(strip) = active_strip {
         stack_col = stack_col.child(strip);
     }
@@ -1983,16 +1966,17 @@ fn causes_and_xray_body(
                         rgba(p.sea)
                     },
                     rgba(p.sunk),
-                    rgba(p.line_soft),
+                    with_alpha(p.line, if s.dark { 0.24 } else { 0.14 }),
                 )
             };
 
+            // The URL count lives on the second line, so only extra signals sit beside the title.
             let meta_right = if cause.gsc_clicks_at_risk > 0 {
-                format!("{} clk", cause.gsc_clicks_at_risk)
+                Some(format!("{} clk", cause.gsc_clicks_at_risk))
             } else if cause.is_regression {
-                "NEW".to_owned()
+                Some("NEW".to_owned())
             } else {
-                format!("{} URLs", cause.affected_urls)
+                None
             };
 
             let mut cause_el = col()
@@ -2003,7 +1987,7 @@ fn causes_and_xray_body(
                 .cursor(Cursor::Pointer)
                 .w_full()
                 .px(9.0)
-                .py(6.0)
+                .py(5.0)
                 .gap(2.0)
                 .radius(8.0)
                 .fill(card_bg)
@@ -2048,17 +2032,11 @@ fn causes_and_xray_body(
                                         .truncate(),
                                 ),
                         )
-                        .child(
-                            text(meta_right)
+                        .children(meta_right.map(|meta| {
+                            text(meta)
                                 .font(type_::LABEL)
-                                .color(if cause.is_regression {
-                                    rgba(p.coral)
-                                } else if cause.gsc_clicks_at_risk > 0 {
-                                    rgba(p.sea)
-                                } else {
-                                    rgba(p.muted)
-                                }),
-                        ),
+                                .color(if cause.is_regression { rgba(p.coral) } else { rgba(p.sea) })
+                        })),
                 )
                 .child(
                     text(format!(
@@ -2083,7 +2061,7 @@ fn causes_and_xray_body(
         let mut content = col()
             .w_full()
             .pr(4.0)
-            .gap(10.0)
+            .gap(6.0)
             .child(stack_col);
 
         if let Some(cause) = selected {
@@ -2098,7 +2076,7 @@ fn causes_and_xray_body(
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .gap(10.0)
+            .gap(8.0)
             .child(vscroll_keyed(
                 content.grow(1.0).shrink().min_h(0.0),
                 pane_scroll_key("xray-scroll-body", pane),
@@ -2255,14 +2233,14 @@ fn proof_bench_for_cause(
     };
 
     let xray_title = if is_sitewide {
-        format!("SITE X-RAY · All {} templates", s.sounding.templates.len())
+        format!("SITE X-RAY · {} templates", s.sounding.templates.len())
     } else {
         format!("TEMPLATE X-RAY · {}", cause.template_id)
     };
 
     let (scope_label, scope_color) = match cause.severity {
         IssueSeverity::Info => (
-            if is_sitewide { "Info · Sitewide" } else { "Info" },
+            "Info",
             rgba(p.sea),
         ),
         IssueSeverity::Warning => (
@@ -2286,8 +2264,9 @@ fn proof_bench_for_cause(
     let mut box_col = col()
         .key("proof-bench")
         .w_full()
-        .padding(10.0)
-        .gap(6.0)
+        .px(10.0)
+        .py(8.0)
+        .gap(4.0)
         .radius(9.0)
         .fill(rgba(p.sunk))
         .border(1.0, with_alpha(p.line, if s.dark { 0.24 } else { 0.14 }))
@@ -2315,38 +2294,21 @@ fn proof_bench_for_cause(
         .map(|t| t.sample_pages.as_slice())
         .unwrap_or(s.sounding.site_samples.as_slice());
 
-    box_col = box_col.child(
-        col()
-            .key("contract-meters")
-            .w_full()
-            .gap(2.5)
-            .child(contract_meter("m-title", "<title>", contract.title_ok_pct, p))
-            .child(contract_meter("m-h1", "<h1>", contract.h1_ok_pct, p))
-            .child(contract_meter(
-                "m-canon",
-                "<canonical>",
-                contract.canonical_ok_pct,
-                p,
-            ))
-            .child(contract_meter(
-                "m-index",
-                "Indexable",
-                contract.indexable_ok_pct,
-                p,
-            ))
-            .child(contract_meter(
-                "m-meta",
-                "Meta desc",
-                contract.meta_desc_ok_pct,
-                p,
-            ))
-            .child(contract_meter(
-                "m-alt",
-                "Images alt",
-                contract.alt_text_ok_pct,
-                p,
-            )),
-    );
+    // Failing checks lead, so the reason for the X-Ray is visible without scrolling.
+    let mut meters = [
+        ("m-title", "<title>", contract.title_ok_pct),
+        ("m-h1", "<h1>", contract.h1_ok_pct),
+        ("m-canon", "<canonical>", contract.canonical_ok_pct),
+        ("m-index", "Indexable", contract.indexable_ok_pct),
+        ("m-meta", "Meta desc", contract.meta_desc_ok_pct),
+        ("m-alt", "Images alt", contract.alt_text_ok_pct),
+    ];
+    meters.sort_by_key(|&(_, _, pct)| pct >= 95.0);
+    let mut meter_col = col().key("contract-meters").w_full().gap(1.0);
+    for (key, label, pct) in meters {
+        meter_col = meter_col.child(contract_meter(key, label, pct, p));
+    }
+    box_col = box_col.child(meter_col);
 
     // 120fps Sample Scrubber
     if !samples.is_empty() {
@@ -2382,18 +2344,14 @@ fn proof_bench_for_cause(
                             row()
                                 .gap(4.0)
                                 .child(
-                                    action_button("scrub-prev", "<", false, p)
-                                        .h(22.0)
-                                        .px(7.0)
+                                    icon_only_button("scrub-prev", |c| icon_arrow_left(11.0, c), "Previous sample", p)
                                         .on_press(move |s: &mut State| {
                                             s.sample_scrub_idx =
                                                 s.sample_scrub_idx.wrapping_add(count - 1) % count;
                                         }),
                                 )
                                 .child(
-                                    action_button("scrub-next", ">", false, p)
-                                        .h(22.0)
-                                        .px(7.0)
+                                    icon_only_button("scrub-next", |c| icon_arrow_right(11.0, c), "Next sample", p)
                                         .on_press(move |s: &mut State| {
                                             s.sample_scrub_idx = (s.sample_scrub_idx + 1) % count;
                                         }),
@@ -2713,7 +2671,9 @@ fn cloud_footer_card(s: &State, p: InkwakePalette) -> El {
             .child(
                 text("Demand morph, Layer 2 bridges, and Cloud MCP active.")
                     .font(type_::LABEL)
-                    .color(rgba(p.ink2)),
+                    .color(rgba(p.ink2))
+                    .w_full()
+                    .wrap(),
             ),
     }
 }

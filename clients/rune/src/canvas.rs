@@ -23,26 +23,13 @@ use crate::table_ui;
 use crate::theme::{
     LayoutTier, TY_CARD_TITLE, TY_DISPLAY, TY_EYEBROW, TY_LABEL, TY_MONO, TY_MONO_SM, TY_URL_INPUT,
     ViewportLayout, action_button, brand_emblem_tile, calm_heading, card_col, hard_shadow,
-    hero_card_col, icon_arrow_right, ink_shadow_color, pane_scroll_key, pill, rgba, screentone_shape, section_heading, status_badge,
+    drill_chip, hero_card_col, icon_arrow_left, icon_arrow_right, icon_only_button, list_rule, ink_shadow_color, pane_scroll_key, pill, rgba, screentone_shape, section_heading, status_badge,
     template_palette_rgba8, vscroll_keyed, with_alpha,
 };
 use crate::{OpticalLens, OutlierTab, State};
 
-fn hub_drill_chip(key: &'static str, label: &'static str, p: InkwakePalette) -> El {
-    el().key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .press_on_return()
-        .cursor(Cursor::Pointer)
-        .h(22.0)
-        .px(7.5)
-        .center()
-        .radius(6.0)
-        .fill(rgba(p.sea_soft))
-        .border(1.0, with_alpha(p.sea, 0.45))
-        .hover_fill(with_alpha(p.sea, 0.22))
-        .child(text(label).font(TY_MONO_SM).color(rgba(p.sea)))
+fn hub_drill_chip(key: &'static str, label: &str, a11y: &str, p: InkwakePalette) -> El {
+    drill_chip(key, label, a11y, p.sea, p.sea_soft)
 }
 
 fn rounded_rect_svg(x: f32, y: f32, w: f32, h: f32, r: f32) -> String {
@@ -777,7 +764,7 @@ fn sounding_horizon_view(
             row()
                 .key("bento-row-top")
                 .w_full()
-                .grow(1.12)
+                .grow(1.0)
                 .min_h(0.0)
                 .gap(g)
                 .child(depth_card)
@@ -823,18 +810,30 @@ fn depth_architecture_card(
         }
     });
 
+    let has_warn_marks = report
+        .templates
+        .iter()
+        .flat_map(|t| t.depth_cells.iter())
+        .any(|cell| {
+            cell.errors_4xx_5xx == 0 && (cell.redirects > 0 || cell.critical_or_warn > 0)
+        });
+
     let (card_title, card_sub) = match s.lens {
         OpticalLens::Structure => (
             "Click Depth & Architecture",
-            "True internal-link click depth from D0 · stacked by template",
+            if has_warn_marks {
+                "Internal-link depth by template · stripe = warnings"
+            } else {
+                "Internal-link depth from D0 by template"
+            },
         ),
         OpticalLens::Hydration => (
-            "Hydration Wipe (Raw HTML vs JS)",
+            "Hydration: Raw HTML vs JS",
             "Left = Raw HTTP HTML · Right = Local Chrome JS DOM",
         ),
         OpticalLens::Flow => (
             "Site Flow River (BFS Sankey)",
-            "Internal link flow from D0 -> D4+ · test a What-If Bridge",
+            "Internal link flow from D0 to D4+ · test a What-If Bridge",
         ),
         OpticalLens::Demand => (
             "Search Demand by Click Depth",
@@ -883,104 +882,59 @@ fn depth_architecture_card(
         })
         .child(section_heading(card_title, p));
 
-    let depth_controls = table_ui::table_controls_bar(
+    let depth_controls = table_ui::table_controls(
         "exp-ov-depth",
         "site-depth",
         "Click Depth & Architecture",
         depth_sheet.clone(),
         ChartExportKind::ClickDepth,
         Vec::new(),
+        vp.bento_icon_filter() || vp.width < 920.0,
         s,
         p,
     );
 
-    let explore_chip = hub_drill_chip("card-open-hub-arch", "Explore ->", p).on_press(
+    let explore_chip = hub_drill_chip(
+        "card-open-hub-arch",
+        if vp.bento_one_line() && !vp.is_compact() { "Explore" } else { "" },
+        "Open Architecture Hub",
+        p,
+    )
+    .on_press(
         move |s: &mut State| {
             s.open_hub_in_pane(pane, CrawlHub::Architecture, None, OpenHint::Auto);
         },
     );
 
-    let head = if vp.width >= 1360.0 {
-        row()
-            .key("sounding-canvas-head")
-            .w_full()
-            .center_y()
-            .justify_between()
-            .gap(8.0)
-            .child(
-                col()
-                    .gap(2.0)
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .child(row().w_full().child(title_btn))
-                    .child(
-                        text(card_sub)
-                            .font(TY_MONO_SM)
-                            .color(rgba(p.muted))
-                            .truncate(),
-                    ),
-            )
-            .child(
-                row()
-                    .gap(5.0)
-                    .center_y()
-                    .child(depth_controls)
-                    .child(explore_chip),
-            )
-    } else if vp.width >= 560.0 {
-        col()
-            .key("sounding-canvas-head")
-            .w_full()
-            .gap(4.0)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .gap(6.0)
-                    .child(title_btn)
-                    .child(explore_chip),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .gap(8.0)
-                    .child(
-                        text(card_sub)
-                            .font(TY_MONO_SM)
-                            .color(rgba(p.muted))
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
-                            .truncate(),
-                    )
-                    .child(depth_controls),
-            )
-    } else {
-        col()
-            .key("sounding-canvas-head")
-            .w_full()
-            .gap(4.0)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .gap(6.0)
-                    .child(title_btn)
-                    .child(explore_chip),
-            )
-            .child(
+    let head = col()
+        .key("sounding-canvas-head")
+        .w_full()
+        .gap(1.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(6.0)
+                .child(title_btn.shrink().min_w(0.0))
+                .child(
+                    row()
+                        .gap(5.0)
+                        .center_y()
+                        .child(depth_controls)
+                        .child(explore_chip),
+                ),
+        )
+        .child(
+            row().w_full().px(4.0).child(
                 text(card_sub)
                     .font(TY_MONO_SM)
                     .color(rgba(p.muted))
+                    .grow(1.0)
+                    .shrink()
                     .truncate(),
-            )
-            .child(depth_controls)
-    };
+            ),
+        );
 
     let mode_ctrl: Option<El> = if hydration_mode {
         Some(
@@ -989,22 +943,28 @@ fn depth_architecture_card(
                 .gap(4.0)
                 .center_y()
                 .child(
-                    action_button("wipe-left", "< Wipe", false, p)
-                        .h(22.0)
-                        .px(7.0)
+                    icon_only_button(
+                        "wipe-left",
+                        |c| icon_arrow_left(11.0, c),
+                        "Move wipe left",
+                        p,
+                    )
                         .on_press(|s: &mut State| {
                             s.hydration_wipe = (s.hydration_wipe - 0.12).clamp(0.15, 0.85);
                         }),
                 )
                 .child(
-                    text(format!("{:.0}%", s.hydration_wipe * 100.0))
+                    text(format!("Wipe {:.0}%", s.hydration_wipe * 100.0))
                         .font(TY_MONO_SM)
                         .color(rgba(p.sea)),
                 )
                 .child(
-                    action_button("wipe-right", "Wipe >", false, p)
-                        .h(22.0)
-                        .px(7.0)
+                    icon_only_button(
+                        "wipe-right",
+                        |c| icon_arrow_right(11.0, c),
+                        "Move wipe right",
+                        p,
+                    )
                         .on_press(|s: &mut State| {
                             s.hydration_wipe = (s.hydration_wipe + 0.12).clamp(0.15, 0.85);
                         }),
@@ -1034,7 +994,7 @@ fn depth_architecture_card(
 
     // Inline clickable Template Legend Strip (caps chips cleanly so legend never overflows narrow widths)
     let max_legend = if mode_ctrl.is_some() {
-        2
+        if vp.width >= 1190.0 { 3 } else { 2 }
     } else if vp.is_compact() || (vp.tier == LayoutTier::Medium && vp.width < 920.0) {
         3
     } else if vp.tier == LayoutTier::Desktop {
@@ -1066,7 +1026,7 @@ fn depth_architecture_card(
                 .py(2.5)
                 .radius(6.0)
                 .fill(rgba(p.sunk))
-                .border(1.0, with_alpha(p.line, 0.35))
+                .border(1.0, with_alpha(p.line, if s.dark { 0.24 } else { 0.14 }))
                 .hover_fill(rgba(p.sea_soft))
                 .on_press(move |s: &mut State| {
                     s.open_template_in_pane(pane, tid.clone(), OpenHint::Auto);
@@ -1133,11 +1093,13 @@ fn depth_architecture_card(
             s,
             &visible_tpl_indices,
             &active_cols,
+            total_site_pages,
             tpl_colors,
             gold_target.as_ref(),
             demand_mode,
             pane,
             p,
+            vp,
         )
     } else {
         stacked_depth_columns_body(
@@ -1164,7 +1126,7 @@ fn depth_architecture_card(
         .h_full()
         .min_h(0.0)
         .padding(if tight_v { 10.0 } else { vp.card_pad() })
-        .gap(if tight_v { 5.0 } else { 8.0 })
+        .gap(if tight_v { 6.0 } else { 8.0 })
         .child(head);
 
     if let Some(strip) = table_ui::active_filters_strip(
@@ -1196,7 +1158,7 @@ fn depth_architecture_card(
                 .border(1.0, rgba(p.gold))
                 .child(
                     text(format!(
-                        "What-If Bridge: {} -> {} lifts {} pages (D{:.1} -> D{:.1})",
+                        "What-If Bridge: {} to {} lifts {} pages (D{:.1} to D{:.1})",
                         sim.from_template,
                         sim.to_template,
                         sim.pages_lifted,
@@ -1263,6 +1225,7 @@ fn stacked_depth_columns_body(
     struct BarSeg {
         val: f32,
         color: crawl_app_api::Rgba8,
+        is_warn: bool,
         is_gold: bool,
     }
     let mut bar_stacks: Vec<(usize, f32, Vec<BarSeg>)> = Vec::with_capacity(active_cols.len());
@@ -1298,14 +1261,13 @@ fn stacked_depth_columns_body(
                 p.coral
             } else if is_unlinked_only {
                 unlinked_rgb
-            } else if is_warn {
-                p.warn
             } else {
                 tpl_colors[t_idx % tpl_colors.len()]
             };
             segs.push(BarSeg {
                 val: seg_v.max(1.0),
                 color,
+                is_warn: is_warn && !is_err,
                 is_gold,
             });
         }
@@ -1339,7 +1301,7 @@ fn stacked_depth_columns_body(
                 &format!("M {pad_x:.1} {y:.1} L {:.1} {y:.1}", w - pad_x),
                 if frac == 0.0 { 1.2 } else { 0.8 },
                 LineCap::Butt,
-                with_alpha(p.line_soft, if frac == 0.0 { 0.9 } else { 0.45 }),
+                with_alpha(p.line_soft, if frac == 0.0 { 0.9 } else { 0.22 }),
             );
         }
 
@@ -1394,6 +1356,9 @@ fn stacked_depth_columns_body(
                     },
                 );
                 shape = shape.fill_svg(&rect, rgba(seg.color));
+                if seg.is_warn {
+                    shape = warn_stripe(shape, [bx, y_top, actual_h], rad, is_dark_bar, p);
+                }
                 shape = shape.stroke_svg(
                     &rect,
                     1.3,
@@ -1442,15 +1407,19 @@ fn stacked_depth_columns_body(
         if hydration_mode {
             let cut_x = pad_x + (w - pad_x * 2.0) * wipe_pos;
             shape = shape.fill_svg(
-                &format!("M {cut_x:.1} 0 L {w:.1} 0 L {w:.1} {h:.1} L {cut_x:.1} {h:.1} Z"),
-                with_alpha(p.sea, 0.09),
+                &format!("M {cut_x:.1} 0 L {:.1} 0 L {:.1} {base_y:.1} L {cut_x:.1} {base_y:.1} Z", w - pad_x, w - pad_x),
+                with_alpha(p.sea, if is_dark_bar { 0.14 } else { 0.10 }),
             );
             shape = shape.stroke_svg(
-                &format!("M {cut_x:.1} 0 L {cut_x:.1} {h:.1}"),
-                2.2,
+                &format!("M {cut_x:.1} 0 L {cut_x:.1} {base_y:.1}"),
+                2.0,
                 LineCap::Butt,
                 rgba(p.sea),
             );
+            // Grip on the curtain line
+            let grip = rounded_rect_svg(cut_x - 4.0, base_y * 0.5 - 8.0, 8.0, 16.0, 4.0);
+            shape = shape.fill_svg(&grip, rgba(p.panel));
+            shape = shape.stroke_svg(&grip, 1.6, LineCap::Round, rgba(p.sea));
         }
 
         shape
@@ -1459,9 +1428,79 @@ fn stacked_depth_columns_body(
     .grow(1.0)
     .min_h(34.0);
 
-    // Top row of bold tabular counts cleanly centered above EVERY column
-    let mut top_counts = row().w_full().px(12.0);
-    for &(b, _, pages, clicks) in &col_metrics {
+    let counts: Vec<(usize, usize, u64)> = col_metrics
+        .iter()
+        .map(|&(b, _, pages, clicks)| (b, pages, clicks))
+        .collect();
+
+    col()
+        .key("depth-stacked-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(2.0)
+        .child(depth_counts_row(
+            s,
+            visible_tpl_indices,
+            &counts,
+            total_site_pages,
+            demand_mode,
+            pane,
+            p,
+            vp,
+        ))
+        .child(bars_canvas)
+        .child(depth_axis_row("depth-lbl", s, visible_tpl_indices, active_cols, pane, p))
+}
+
+/// Warning marker on a template-colored mark: a slim warn stripe with an ink edge, so the fill
+/// keeps matching the template legend. `mark` is `[x, y, height]`.
+fn warn_stripe(shape: Shape, mark: [f32; 3], rad: f32, dark: bool, p: InkwakePalette) -> Shape {
+    let [x, y, h] = mark;
+    let r = rad.min(h * 0.5);
+    let x1 = x + 5.0;
+    let stripe = format!(
+        "M {x1:.1} {y:.1} L {:.1} {y:.1} Q {x:.1} {y:.1} {x:.1} {:.1} L {x:.1} {:.1} Q {x:.1} {:.1} {:.1} {:.1} L {x1:.1} {:.1} Z",
+        x + r,
+        y + r,
+        y + h - r,
+        y + h,
+        x + r,
+        y + h,
+        y + h
+    );
+    shape.fill_svg(&stripe, rgba(p.warn)).stroke_svg(
+        &format!("M {x1:.1} {y:.1} L {x1:.1} {:.1}", y + h),
+        1.2,
+        LineCap::Butt,
+        rgba(if dark { p.paper } else { p.ink }),
+    )
+}
+
+fn shelf_error_count(s: &State, visible_tpl_indices: &[usize]) -> usize {
+    visible_tpl_indices
+        .iter()
+        .filter_map(|&idx| s.sounding.templates.get(idx))
+        .map(|t| t.depth_cells[5].errors_4xx_5xx)
+        .sum()
+}
+
+/// Page count and share centered above every depth column (`(bucket, pages, clicks)`).
+#[allow(clippy::too_many_arguments)]
+fn depth_counts_row(
+    s: &State,
+    visible_tpl_indices: &[usize],
+    metrics: &[(usize, usize, u64)],
+    total_site_pages: usize,
+    demand_mode: bool,
+    pane: PaneSlot,
+    p: InkwakePalette,
+    vp: ViewportLayout,
+) -> El {
+    let shelf_errors = shelf_error_count(s, visible_tpl_indices);
+    let narrow = vp.is_compact() || (vp.tier == LayoutTier::Medium && vp.width < 920.0);
+    let mut counts_row = row().w_full().px(12.0);
+    for &(b, pages, clicks) in metrics {
         let share_pct = (pages as f32 / total_site_pages as f32) * 100.0;
         let primary = if demand_mode {
             format!("{clicks}c")
@@ -1470,89 +1509,85 @@ fn stacked_depth_columns_body(
         };
         let secondary = if demand_mode {
             format!("{pages}p")
+        } else if b == 5 && shelf_errors > 0 && shelf_errors == pages {
+            "err".to_owned()
+        } else if b == 5 && shelf_errors > 0 {
+            format!("{shelf_errors} err")
+        } else if b == 5 && (narrow || pages > 99) {
+            "unl.".to_owned()
         } else if b == 5 {
-            let err_c: usize = visible_tpl_indices
-                .iter()
-                .filter_map(|&idx| report.templates.get(idx))
-                .map(|t| t.depth_cells[5].errors_4xx_5xx)
-                .sum();
-            if err_c > 0 {
-                format!("{err_c} err")
-            } else if vp.is_compact() || (vp.tier == LayoutTier::Medium && vp.width < 920.0) {
-                "unl.".to_owned()
-            } else {
-                "unlinked".to_owned()
-            }
+            "unlinked".to_owned()
         } else {
             format!("{share_pct:.0}%")
         };
-        let top_focus = DEPTH_LABELS[b].to_owned();
-        top_counts = top_counts.child(
-            col()
-                .key(format!("depth-top-{b}"))
+        let focus = DEPTH_LABELS[b].to_owned();
+        counts_row = counts_row.child(
+            el().key(format!("depth-top-{b}"))
                 .role("button")
                 .label(format!("Inspect {} in Architecture Hub", DEPTH_LABELS[b]))
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .grow(1.0)
+                .w(0.0)
                 .shrink()
                 .min_w(0.0)
                 .center()
-                .gap(0.0)
                 .radius(5.0)
                 .hover_fill(rgba(p.sunk))
                 .on_press(move |s: &mut State| {
                     s.open_hub_in_pane(
                         pane,
                         CrawlHub::Architecture,
-                        Some(top_focus.clone()),
+                        Some(focus.clone()),
                         OpenHint::Auto,
                     );
                 })
                 .child(
-                    text(primary)
-                        .font(TY_CARD_TITLE)
-                        .color(
-                            if b == 5
-                                && visible_tpl_indices
-                                    .iter()
-                                    .filter_map(|&idx| report.templates.get(idx))
-                                    .any(|t| t.depth_cells[5].errors_4xx_5xx > 0)
-                            {
+                    row()
+                        .gap(5.0)
+                        .center_y()
+                        .child(text(primary).font(TY_CARD_TITLE).color(
+                            if b == 5 && shelf_errors > 0 {
                                 rgba(p.coral)
                             } else {
                                 rgba(p.ink)
                             },
-                        ),
-                )
-                .child(
-                    text(secondary)
-                        .font(TY_MONO_SM)
-                        .color(if demand_mode { rgba(p.sea) } else { rgba(p.muted) }),
+                        ))
+                        .child(text(secondary).font(TY_MONO_SM).color(if demand_mode {
+                            rgba(p.sea)
+                        } else {
+                            rgba(p.muted)
+                        })),
                 ),
         );
     }
+    counts_row
+}
 
-    // Bottom interactive axis labels (click any depth column to open Architecture Hub focused on that bucket!)
-    let mut bottom_axis = row().w_full().px(12.0);
-    for &(b, _, _, _) in &col_metrics {
-        let depth_focus = DEPTH_LABELS[b].to_owned();
-        let is_shelf = b == 5;
-        let has_err = is_shelf
-            && visible_tpl_indices
-                .iter()
-                .filter_map(|&idx| report.templates.get(idx))
-                .any(|t| t.depth_cells[5].errors_4xx_5xx > 0);
-        bottom_axis = bottom_axis.child(
-            el().key(format!("depth-lbl-{b}"))
+/// Clickable depth labels under every column (each opens the Architecture Hub on that bucket).
+fn depth_axis_row(
+    key_prefix: &str,
+    s: &State,
+    visible_tpl_indices: &[usize],
+    active_cols: &[usize],
+    pane: PaneSlot,
+    p: InkwakePalette,
+) -> El {
+    let shelf_errors = shelf_error_count(s, visible_tpl_indices);
+    let mut axis = row().w_full().px(12.0);
+    for &b in active_cols {
+        let focus = DEPTH_LABELS[b].to_owned();
+        axis = axis.child(
+            el().key(format!("{key_prefix}-{b}"))
                 .role("button")
                 .label(format!("Inspect {} in Architecture Hub", DEPTH_LABELS[b]))
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .grow(1.0)
+                .w(0.0)
                 .shrink()
                 .min_w(0.0)
-                .py(1.5)
+                .py(1.0)
                 .center()
                 .radius(5.0)
                 .hover_fill(rgba(p.sunk))
@@ -1560,33 +1595,20 @@ fn stacked_depth_columns_body(
                     s.open_hub_in_pane(
                         pane,
                         CrawlHub::Architecture,
-                        Some(depth_focus.clone()),
+                        Some(focus.clone()),
                         OpenHint::Auto,
                     );
                 })
-                .child(
-                    text(DEPTH_LABELS[b])
-                        .font(TY_EYEBROW)
-                        .color(if has_err {
-                            rgba(p.coral)
-                        } else if is_shelf {
-                            rgba(p.ink2)
-                        } else {
-                            rgba(p.ink)
-                        }),
-                ),
+                .child(text(DEPTH_LABELS[b]).font(TY_EYEBROW).color(
+                    if b == 5 && shelf_errors > 0 {
+                        rgba(p.coral)
+                    } else {
+                        rgba(p.ink2)
+                    },
+                )),
         );
     }
-
-    col()
-        .key("depth-stacked-body")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(2.0)
-        .child(top_counts)
-        .child(bars_canvas)
-        .child(bottom_axis)
+    axis
 }
 
 /// Horizontal GPU Sankey Flow River rendered cleanly when `Flow` optical lens is selected.
@@ -1595,11 +1617,13 @@ fn sankey_flow_river_body(
     s: &State,
     visible_tpl_indices: &[usize],
     active_cols: &[usize],
+    total_site_pages: usize,
     tpl_colors: &[crawl_app_api::Rgba8],
     gold_target: Option<&(String, usize)>,
     demand_mode: bool,
     pane: PaneSlot,
     p: InkwakePalette,
+    vp: ViewportLayout,
 ) -> El {
     let report = &s.sounding;
     let tpl_id_to_idx: HashMap<String, usize> = report
@@ -1682,28 +1706,26 @@ fn sankey_flow_river_body(
         if w < 40.0 || h < 30.0 || active_cols_gpu.is_empty() {
             return shape;
         }
-        let pad_x = 18.0;
-        let pad_y = 10.0;
+        let pad_x = 12.0;
+        let pad_y = 6.0;
         let node_w = 14.0;
         let inner_h = (h - pad_y * 2.0).max(20.0);
-        let n_cols = active_cols_gpu.len();
-        let has_shelf = active_cols_gpu.last().copied() == Some(5) && n_cols > 1;
-        let shelf_extra = if has_shelf { 16.0 } else { 0.0 };
-        let usable_w = (w - pad_x * 2.0 - node_w - shelf_extra).max(20.0);
+        // Same equal slots as the count and axis rows, so nodes sit right between their labels.
+        let slot_w = (w - pad_x * 2.0) / active_cols_gpu.len() as f32;
+        let col_x = |c_idx: usize| pad_x + (c_idx as f32 + 0.5) * slot_w - node_w * 0.5;
 
-        let col_x = |c_idx: usize| -> f32 {
-            if n_cols == 1 {
-                pad_x + usable_w * 0.5
-            } else {
-                let frac = c_idx as f32 / (n_cols - 1) as f32;
-                let extra = if has_shelf && c_idx == n_cols - 1 {
-                    shelf_extra
-                } else {
-                    0.0
-                };
-                pad_x + frac * usable_w + extra
-            }
-        };
+        // Dashed separator before the detached SHELF column
+        if active_cols_gpu.len() > 1 && active_cols_gpu.last() == Some(&5) {
+            let sep_x = pad_x + (active_cols_gpu.len() - 1) as f32 * slot_w;
+            shape = shape.stroke_svg_styled(
+                &format!("M {sep_x:.1} {pad_y:.1} L {sep_x:.1} {:.1}", h - pad_y),
+                1.0,
+                &StrokeStyle::new()
+                    .with_cap(LineCap::Round)
+                    .with_dash_array([4.0, 4.0]),
+                with_alpha(p.line, 0.75),
+            );
+        }
 
         let col_totals: Vec<f32> = col_nodes
             .iter()
@@ -1735,14 +1757,16 @@ fn sankey_flow_river_body(
             let norm = if sum_h > avail_h && sum_h > 0.0 { avail_h / sum_h } else { 1.0 };
             let final_hs: Vec<f32> = raw_hs.iter().map(|&rh| (rh * norm).max(6.0)).collect();
             let stack_h: f32 = final_hs.iter().sum::<f32>() + gaps_t;
-            let mut y_cur = pad_y + ((inner_h - stack_h) * 0.5).max(0.0);
+            // Short cards squeeze busy columns, so nodes never run into the axis labels.
+            let fit = (inner_h / stack_h).min(1.0);
+            let mut y_cur = pad_y + ((inner_h - stack_h * fit) * 0.5).max(0.0);
 
             for (n, nh) in nodes.iter().zip(final_hs.iter()) {
                 let y0 = y_cur;
-                let y1 = y0 + nh;
+                let y1 = y0 + nh * fit;
                 rects.insert((n.tpl_idx, *b), Rect { x, y0, y1, spec: *n });
                 ordered.push(Rect { x, y0, y1, spec: *n });
-                y_cur = y1 + gap;
+                y_cur = y1 + gap * fit;
             }
         }
 
@@ -1788,17 +1812,18 @@ fn sankey_flow_river_body(
             crawl_app_api::Rgba8::rgb(0x8A, 0x82, 0x75)
         };
         for r in &ordered {
-            let ph = (r.y1 - r.y0).max(6.0);
+            let ph = (r.y1 - r.y0).max(4.0);
             let rgb = if r.spec.is_err {
                 p.coral
             } else if r.spec.is_unlinked_only {
                 unlinked_rgb
-            } else if r.spec.is_warn {
-                p.warn
             } else {
                 tpl_colors_gpu[r.spec.tpl_idx % tpl_colors_gpu.len()]
             };
             shape = shape.fill_svg(&rounded_rect_svg(r.x, r.y0, node_w, ph, 3.5), rgba(rgb));
+            if r.spec.is_warn && !r.spec.is_err {
+                shape = warn_stripe(shape, [r.x, r.y0, ph], 3.0, dark, p);
+            }
             if r.spec.is_gold {
                 shape = shape.stroke_svg(
                     &rounded_rect_svg(r.x - 2.5, r.y0 - 2.5, node_w + 5.0, ph + 5.0, 5.0),
@@ -1834,45 +1859,43 @@ fn sankey_flow_river_body(
     })
     .w_full()
     .grow(1.0)
-    .min_h(56.0);
+    .min_h(36.0);
 
-    let mut axis = row().w_full().px(14.0).justify_between();
-    for &b in active_cols {
-        let depth_focus = DEPTH_LABELS[b].to_owned();
-        axis = axis.child(
-            el().key(format!("depth-flow-lbl-{b}"))
-                .role("button")
-                .label(format!("Inspect {} in Architecture Hub", DEPTH_LABELS[b]))
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(5.0)
-                .py(2.0)
-                .radius(4.0)
-                .hover_fill(rgba(p.sunk))
-                .on_press(move |s: &mut State| {
-                    s.open_hub_in_pane(
-                        pane,
-                        CrawlHub::Architecture,
-                        Some(depth_focus.clone()),
-                        OpenHint::Auto,
-                    );
-                })
-                .child(
-                    text(DEPTH_LABELS[b])
-                        .font(TY_EYEBROW)
-                        .color(if b == 5 { rgba(p.ink2) } else { rgba(p.muted) }),
-                ),
-        );
-    }
+    let counts: Vec<(usize, usize, u64)> = active_cols
+        .iter()
+        .map(|&b| {
+            let cells = || {
+                visible_tpl_indices
+                    .iter()
+                    .filter_map(|&idx| report.templates.get(idx))
+                    .map(|t| &t.depth_cells[b])
+            };
+            (
+                b,
+                cells().map(|c| c.total).sum(),
+                cells().map(|c| c.gsc_clicks).sum(),
+            )
+        })
+        .collect();
 
     col()
         .key("sankey-flow-body")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(4.0)
+        .gap(2.0)
+        .child(depth_counts_row(
+            s,
+            visible_tpl_indices,
+            &counts,
+            total_site_pages,
+            demand_mode,
+            pane,
+            p,
+            vp,
+        ))
         .child(river)
-        .child(axis)
+        .child(depth_axis_row("depth-flow-lbl", s, visible_tpl_indices, active_cols, pane, p))
 }
 
 /// Build an 8-column `ExportSheet` from `SamplePageSummary` rows whose column indices `0..=7`
@@ -1939,8 +1962,7 @@ fn templates_breakdown_card(
         })
         .fold(1.0f32, f32::max);
 
-    let mut list = col().w_full().gap(2.0);
-    let divider = with_alpha(p.line_soft, 0.42);
+    let mut list = col().w_full().gap(1.0);
     let row_limit = if tpl_spec.has_user_controls() { 50 } else { 6 };
     if tpl_filtered.matching_row_indices.is_empty() && !report.templates.is_empty() {
         list = list.child(
@@ -1966,7 +1988,7 @@ fn templates_breakdown_card(
                 continue;
             };
             if display_idx > 0 {
-                list = list.child(el().w_full().h(1.0).fill(divider));
+                list = list.child(list_rule(p));
             }
             let tid = tpl.id.clone();
             let weir_pat = tpl.weir_pattern.clone();
@@ -2054,8 +2076,8 @@ fn templates_breakdown_card(
                     .cursor(Cursor::Pointer)
                     .w_full()
                     .px(6.0)
-                    .py(3.5)
-                    .gap(2.5)
+                    .py(5.5)
+                    .gap(2.0)
                     .radius(6.0)
                     .hover_fill(rgba(p.sunk))
                     .on_press(move |s: &mut State| {
@@ -2065,33 +2087,48 @@ fn templates_breakdown_card(
                     .child(
                         row()
                             .w_full()
-                            .h(5.0)
-                            .radius(2.5)
-                            .fill(with_alpha(p.line_soft, 0.42))
-                            .child(el().grow(fill_frac).h_full().radius(2.5).fill(rgba(bar_rgb)))
-                            .child(el().grow(empty_frac).h_full()),
-                    )
-                    .child(
-                        text(sub_meta)
-                            .font(TY_MONO_SM)
-                            .color(rgba(p.muted))
-                            .truncate(),
+                            .gap(10.0)
+                            .center_y()
+                            .child(
+                                text(sub_meta)
+                                    .font(TY_MONO_SM)
+                                    .color(rgba(p.muted))
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .truncate(),
+                            )
+                            .child(
+                                row()
+                                    .w(if vp.width >= 1440.0 || vp.is_compact() { 110.0 } else { 72.0 })
+                                    .h(5.0)
+                                    .radius(2.5)
+                                    .fill(with_alpha(p.line_soft, 0.22))
+                                    .child(
+                                        el().grow(fill_frac)
+                                            .h_full()
+                                            .radius(2.5)
+                                            .fill(rgba(bar_rgb)),
+                                    )
+                                    .child(el().grow(empty_frac).h_full()),
+                            ),
                     ),
             );
         }
     }
 
-    let tpl_controls_bar = table_ui::table_controls_bar(
+    let tpl_controls_bar = table_ui::table_controls(
         "exp-ov-templates",
         "site-templates",
         "Templates & Sections",
         tpl_sheet.clone(),
         ChartExportKind::Templates,
         Vec::new(),
+        vp.bento_icon_filter(),
         s,
         p,
     );
-    let tpl_all_chip = hub_drill_chip("card-open-hub-templates", "All ->", p).on_press(
+    let tpl_all_chip = hub_drill_chip("card-open-hub-templates", "All", "Open Templates Hub", p).on_press(
         move |s: &mut State| {
             s.open_hub_in_pane(pane, CrawlHub::Templates, None, OpenHint::Auto);
         },
@@ -2111,13 +2148,13 @@ fn templates_breakdown_card(
         })
         .child(calm_heading("Templates & Sections", p));
 
-    let tpl_header = if vp.width >= 1200.0 {
+    let tpl_header = if vp.bento_one_line() && !(tpl_spec.has_user_controls() && vp.bento_icon_filter()) {
         row()
             .w_full()
             .gap(6.0)
             .center_y()
             .justify_between()
-            .child(tpl_title_btn)
+            .child(tpl_title_btn.shrink().min_w(0.0))
             .child(
                 row()
                     .gap(5.0)
@@ -2243,7 +2280,7 @@ fn outliers_attention_card(
         })
         .child(calm_heading("Attention & Outliers", p));
 
-    let triage_chip = hub_drill_chip("card-open-hub-outliers", "Triage Hub ->", p).on_press(
+    let triage_chip = hub_drill_chip("card-open-hub-outliers", "Triage", "Open Triage Hub", p).on_press(
         move |s: &mut State| {
             s.open_hub_in_pane(
                 pane,
@@ -2254,13 +2291,14 @@ fn outliers_attention_card(
         },
     );
 
-    let outliers_controls = table_ui::table_controls_bar(
+    let outliers_controls = table_ui::table_controls(
         "exp-ov-outliers",
         "site-outliers",
         modal_title.clone(),
         outliers_sheet.clone(),
         outlier_kind,
         vec![("Outlier Tab".to_owned(), tab_label.to_owned())],
+        vp.bento_icon_filter(),
         s,
         p,
     );
@@ -2284,7 +2322,7 @@ fn outliers_attention_card(
             OutlierTab::Problems,
         ));
 
-    let header = if vp.width >= 1380.0 {
+    let header = if vp.bento_one_line() {
         col()
             .w_full()
             .gap(6.0)
@@ -2294,7 +2332,7 @@ fn outliers_attention_card(
                     .center_y()
                     .justify_between()
                     .gap(6.0)
-                    .child(title_btn)
+                    .child(title_btn.shrink().min_w(0.0))
                     .child(
                         row()
                             .gap(5.0)
@@ -2304,20 +2342,17 @@ fn outliers_attention_card(
                     ),
             )
             .child(tabs_row.w_full())
-    } else if vp.width >= 1120.0 && !outliers_spec.has_user_controls() {
-        col()
+    } else {
+        let head = row()
             .w_full()
-            .gap(5.0)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .gap(6.0)
-                    .child(title_btn)
-                    .child(triage_chip),
-            )
-            .child(
+            .center_y()
+            .justify_between()
+            .gap(6.0)
+            .child(title_btn)
+            .child(triage_chip);
+        let stack = col().w_full().gap(5.0).child(head);
+        if vp.width >= 1120.0 && !outliers_spec.has_user_controls() {
+            stack.child(
                 row()
                     .w_full()
                     .center_y()
@@ -2326,21 +2361,9 @@ fn outliers_attention_card(
                     .child(tabs_row)
                     .child(outliers_controls),
             )
-    } else {
-        col()
-            .w_full()
-            .gap(5.0)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .gap(6.0)
-                    .child(title_btn)
-                    .child(triage_chip),
-            )
-            .child(tabs_row.w_full())
-            .child(outliers_controls)
+        } else {
+            stack.child(tabs_row.w_full()).child(outliers_controls)
+        }
     };
 
     let max_ms = report
@@ -2350,7 +2373,6 @@ fn outliers_attention_card(
         .unwrap_or(1) as f32;
 
     let mut list = col().w_full().gap(1.0);
-    let divider = with_alpha(p.line_soft, 0.42);
     if items.is_empty() {
         list = list.child(
             el().w_full()
@@ -2388,7 +2410,7 @@ fn outliers_attention_card(
                 continue;
             };
             if display_idx > 0 {
-                list = list.child(el().w_full().h(1.0).fill(divider));
+                list = list.child(list_rule(p));
             }
             let pid = sp.page_id;
             let short_path = sp
@@ -2453,7 +2475,7 @@ fn outliers_attention_card(
                 .cursor(Cursor::Pointer)
                 .w_full()
                 .px(6.0)
-                .py(6.0)
+                .py(7.0)
                 .gap(9.0)
                 .center_y()
                 .radius(6.0)
@@ -2479,7 +2501,7 @@ fn outliers_attention_card(
                         .w(56.0)
                         .h(5.0)
                         .radius(2.5)
-                        .fill(with_alpha(p.line_soft, 0.45))
+                        .fill(with_alpha(p.line_soft, 0.22))
                         .child(el().grow(bar_frac).h_full().radius(2.5).fill(tag_fg))
                         .child(el().grow((1.0 - bar_frac).max(0.0)).h_full()),
                 );
@@ -2568,7 +2590,7 @@ fn speed_and_corridors_card(
     for (idx, &cnt) in lat.buckets.iter().enumerate() {
         let on = bucket_active[idx];
         bucket_counts_row = bucket_counts_row.child(
-            el().grow(1.0).center().child(
+            el().w(0.0).grow(1.0).center().child(
                 text(cnt.to_string())
                     .font(TY_MONO_SM)
                     .color(if !on {
@@ -2579,6 +2601,16 @@ fn speed_and_corridors_card(
                         rgba(p.muted)
                     }),
             ),
+        );
+    }
+
+    let mut bucket_labels_row = row().w_full().gap(6.0);
+    for label in ["<100ms", "200", "400", "800", "800+"] {
+        bucket_labels_row = bucket_labels_row.child(
+            el().w(0.0)
+                .grow(1.0)
+                .center()
+                .child(text(label).font(TY_MONO_SM).color(rgba(p.muted))),
         );
     }
 
@@ -2637,7 +2669,10 @@ fn speed_and_corridors_card(
 
     let wb = &report.word_breakdown;
     let w_total = (wb.thin_under_300 + wb.standard_300_1000 + wb.long_over_1000).max(1) as f32;
-    let mut word_bar = row().w_full().h(7.0).radius(3.5).fill(rgba(p.sunk));
+    let word_key = |label: String, tone: crawl_app_api::Rgba8| {
+        text(label).font(TY_MONO_SM).color(rgba(tone))
+    };
+    let mut word_bar = row().h(7.0).radius(3.5).clip_rounded(3.5).fill(rgba(p.sunk));
     if wb.thin_under_300 > 0 {
         word_bar = word_bar.child(
             el().grow(wb.thin_under_300 as f32 / w_total)
@@ -2661,7 +2696,6 @@ fn speed_and_corridors_card(
     }
 
     let mut corridors_list = col().w_full().gap(1.0);
-    let divider = with_alpha(p.line_soft, 0.42);
     if corridors_filtered.matching_row_indices.is_empty() && !report.corridors.is_empty() {
         corridors_list = corridors_list.child(
             el().key("corridors-filtered-empty")
@@ -2687,7 +2721,7 @@ fn speed_and_corridors_card(
                 continue;
             };
             if display_idx > 0 {
-                corridors_list = corridors_list.child(el().w_full().h(1.0).fill(divider));
+                corridors_list = corridors_list.child(list_rule(p));
             }
             let corridor_focus = format!("{} -> {}", cor.from_template, cor.to_template);
             corridors_list = corridors_list.child(
@@ -2714,12 +2748,28 @@ fn speed_and_corridors_card(
                         );
                     })
                     .child(
-                        text(format!("{} -> {}", cor.from_template, cor.to_template))
-                            .font(TY_MONO_SM)
-                            .color(rgba(p.ink))
+                        row()
+                            .gap(6.0)
+                            .center_y()
                             .grow(1.0)
                             .shrink()
-                            .truncate(),
+                            .min_w(0.0)
+                            .child(
+                                text(cor.from_template.clone())
+                                    .font(TY_MONO_SM)
+                                    .color(rgba(p.ink))
+                                    .shrink()
+                                    .truncate(),
+                            )
+                            .child(icon_arrow_right(9.0, rgba(p.muted)))
+                            .child(
+                                text(cor.to_template.clone())
+                                    .font(TY_MONO_SM)
+                                    .color(rgba(p.ink))
+                                    .grow(1.0)
+                                    .shrink()
+                                    .truncate(),
+                            ),
                     )
                     .child(
                         text(format!("{} links", cor.link_count))
@@ -2753,18 +2803,15 @@ fn speed_and_corridors_card(
         speed_body = speed_body.child(strip);
     }
 
-    let corridors_heading = if vp.width < 1340.0 {
-        format!("CORRIDORS ({})", corridors_filtered.matching_rows)
-    } else {
-        format!("TOP CORRIDORS ({})", corridors_filtered.matching_rows)
-    };
-    let corridors_controls = table_ui::table_controls_bar(
+    let corridors_heading = format!("TOP CORRIDORS ({})", corridors_filtered.matching_rows);
+    let corridors_controls = table_ui::table_controls(
         "exp-site-corridors",
         "site-corridors",
         "Top Internal Link Corridors",
         corridors_sheet.clone(),
         ChartExportKind::LinkCorridors,
         Vec::new(),
+        vp.bento_icon_filter() || vp.tier == LayoutTier::Medium,
         s,
         p,
     );
@@ -2772,61 +2819,19 @@ fn speed_and_corridors_card(
     speed_body = speed_body
         .child(bucket_counts_row)
         .child(hist_canvas)
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .child(
-                    el().grow(1.0)
-                        .center()
-                        .child(text("<100").font(TY_MONO_SM).color(rgba(p.muted)).truncate()),
-                )
-                .child(
-                    el().grow(1.0)
-                        .center()
-                        .child(text("200").font(TY_MONO_SM).color(rgba(p.muted)).truncate()),
-                )
-                .child(
-                    el().grow(1.0)
-                        .center()
-                        .child(text("400").font(TY_MONO_SM).color(rgba(p.muted)).truncate()),
-                )
-                .child(
-                    el().grow(1.0)
-                        .center()
-                        .child(text("800").font(TY_MONO_SM).color(rgba(p.muted)).truncate()),
-                )
-                .child(
-                    el().grow(1.0)
-                        .center()
-                        .child(text("800+").font(TY_MONO_SM).color(rgba(p.muted)).truncate()),
-                ),
-        )
+        .child(bucket_labels_row)
         .child(
             row()
                 .w_full()
                 .pt(2.0)
-                .gap(6.0)
+                .gap(8.0)
                 .center_y()
-                .justify_between()
-                .child(
-                    text("CONTENT DEPTH")
-                        .font(TY_EYEBROW)
-                        .color(rgba(p.muted))
-                        .grow(1.0)
-                        .shrink()
-                        .truncate(),
-                )
-                .child(
-                    text(format!(
-                        "Thin {} · Std {} · 1k+ {}",
-                        wb.thin_under_300, wb.standard_300_1000, wb.long_over_1000
-                    ))
-                    .font(TY_MONO_SM)
-                    .color(rgba(p.ink2)),
-                ),
+                .child(text("CONTENT DEPTH").font(TY_EYEBROW).color(rgba(p.muted)))
+                .child(word_bar.grow(1.0).shrink().min_w(24.0))
+                .child(word_key(format!("Thin {}", wb.thin_under_300), p.warn))
+                .child(word_key(format!("Std {}", wb.standard_300_1000), p.sea))
+                .child(word_key(format!("1k+ {}", wb.long_over_1000), p.good)),
         )
-        .child(word_bar)
         .child(
             row()
                 .w_full()
@@ -2860,10 +2865,80 @@ fn speed_and_corridors_card(
     }
     speed_body = speed_body.child(corridors_list);
 
-    let signals_hub_label = if vp.width < 1300.0 {
-        "Signals ->"
+    let title_btn = el()
+        .key("card-title-hub-signals")
+        .role("button")
+        .label("Open Performance & Link Graph Hub")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .px(4.0)
+        .py(1.5)
+        .radius(5.0)
+        .hover_fill(rgba(p.sea_soft))
+        .on_press(move |s: &mut State| {
+            s.open_hub_in_pane(pane, CrawlHub::Signals, None, OpenHint::Auto);
+        })
+        .child(calm_heading("TTFB & Link Signals", p));
+    let signals_controls = table_ui::table_controls(
+        "exp-ov-signals",
+        "site-signals",
+        "TTFB Latency Distribution",
+        signals_sheet,
+        ChartExportKind::LatencyHistogram,
+        Vec::new(),
+        vp.bento_icon_filter(),
+        s,
+        p,
+    );
+    let signals_chip = hub_drill_chip("card-open-hub-signals", "All", "Open Signals Hub", p)
+        .on_press(move |s: &mut State| {
+            s.open_hub_in_pane(pane, CrawlHub::Signals, None, OpenHint::Auto);
+        });
+    let header = if vp.bento_one_line()
+        && !(signals_spec.has_user_controls() && vp.bento_icon_filter())
+    {
+        row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .justify_between()
+            .child(title_btn.shrink().min_w(0.0))
+            .child(
+                row()
+                    .gap(5.0)
+                    .center_y()
+                    .child(signals_controls)
+                    .child(signals_chip),
+            )
     } else {
-        "Signals Hub ->"
+        col()
+            .w_full()
+            .gap(4.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .justify_between()
+                    .child(title_btn)
+                    .child(
+                        text(format!(
+                            "p50 {} · p95 {}ms",
+                            report.latency_histogram.p50_ms, report.latency_histogram.p95_ms
+                        ))
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.sea)),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .justify_between()
+                    .child(signals_controls)
+                    .child(signals_chip),
+            )
     };
 
     card_col("telemetry-speed-card", s.dark, p)
@@ -2874,75 +2949,7 @@ fn speed_and_corridors_card(
         .min_h(0.0)
         .padding(if tight_v { 10.0 } else { vp.card_pad() })
         .gap(if tight_v { 5.0 } else { 6.0 })
-        .child(
-            col()
-                .w_full()
-                .gap(4.0)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .center_y()
-                        .justify_between()
-                        .child(
-                            el().key("card-title-hub-signals")
-                                .role("button")
-                                .label("Open Performance & Link Graph Hub")
-                                .focusable(true)
-                                .cursor(Cursor::Pointer)
-                                .px(4.0)
-                                .py(1.5)
-                                .radius(5.0)
-                                .hover_fill(rgba(p.sea_soft))
-                                .on_press(move |s: &mut State| {
-                                    s.open_hub_in_pane(
-                                        pane,
-                                        CrawlHub::Signals,
-                                        None,
-                                        OpenHint::Auto,
-                                    );
-                                })
-                                .child(calm_heading("TTFB & Link Signals", p)),
-                        )
-                        .child(
-                            text(format!(
-                                "p50 {} · p95 {}ms",
-                                report.latency_histogram.p50_ms, report.latency_histogram.p95_ms
-                            ))
-                            .font(TY_MONO_SM)
-                            .color(rgba(p.sea)),
-                        ),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .center_y()
-                        .justify_between()
-                        .child(table_ui::table_controls_bar(
-                            "exp-ov-signals",
-                            "site-signals",
-                            "TTFB Latency Distribution",
-                            signals_sheet,
-                            ChartExportKind::LatencyHistogram,
-                            Vec::new(),
-                            s,
-                            p,
-                        ))
-                        .child(
-                            hub_drill_chip("card-open-hub-signals", signals_hub_label, p).on_press(
-                                move |s: &mut State| {
-                                    s.open_hub_in_pane(
-                                        pane,
-                                        CrawlHub::Signals,
-                                        None,
-                                        OpenHint::Auto,
-                                    );
-                                },
-                            ),
-                        ),
-                ),
-        )
+        .child(header)
         .child(vscroll_keyed(
             speed_body.grow(1.0).shrink().min_h(0.0),
             pane_scroll_key("corridors-list-scroll", pane),

@@ -12,8 +12,8 @@ use rune::{Color, Cursor, El, col, el, row, spacer, text};
 use crate::mascot::{self, GeniusSlotId, GeniusState};
 use crate::theme::{
     TY_BODY, TY_CARD_TITLE, TY_EYEBROW, TY_HERO, TY_LABEL, TY_MONO, TY_MONO_SM, ViewportLayout,
-    action_button, card_col, hero_card_col, is_dark_palette, rgba, status_badge, vscroll_keyed,
-    with_alpha,
+    action_button, card_col, hero_card_col, icon_arrow_right, icon_check, is_dark_palette, list_rule,
+    rgba, status_badge, vscroll_keyed, with_alpha,
 };
 use crate::State;
 
@@ -205,6 +205,8 @@ pub fn live_crawl_progress_banner(s: &State, p: InkwakePalette, vp: ViewportLayo
     let live = &s.live_crawl;
     let dark = is_dark_palette(p);
     let compact = vp.width < 760.0;
+    // Wide windows keep the banner to one line, with the bar between the status and the buttons.
+    let one_line = vp.width >= 1120.0;
     let elapsed = format_elapsed_mmss(live.elapsed_secs(s.live_clock_secs));
     let frac = live.progress_fraction();
     let pct_lbl = frac
@@ -215,10 +217,20 @@ pub fn live_crawl_progress_banner(s: &State, p: InkwakePalette, vp: ViewportLayo
 
     let bar = progress_bar_el("live-banner-bar", frac, s.live_clock_secs, 6.0, p);
 
-    let left = row()
+    let mut status = text(format!(
+        "Run #{run_id} · {host} · {}/{} pages ({pct_lbl}) · {} queued · {elapsed}",
+        live.pages_crawled, live.max_pages, live.queued_urls
+    ))
+    .font(TY_MONO_SM)
+    .color(rgba(p.ink))
+    .shrink()
+    .truncate();
+    if !one_line {
+        status = status.grow(1.0);
+    }
+    let mut left = row()
         .gap(8.0)
         .center_y()
-        .grow(1.0)
         .shrink()
         .min_w(0.0)
         .child(
@@ -239,17 +251,10 @@ pub fn live_crawl_progress_banner(s: &State, p: InkwakePalette, vp: ViewportLayo
                         .color(rgba(p.sea)),
                 ),
         )
-        .child(
-            text(format!(
-                "Run #{run_id} · {host} · {}/{} pages ({pct_lbl}) · {} queued · {elapsed}",
-                live.pages_crawled, live.max_pages, live.queued_urls
-            ))
-            .font(TY_MONO_SM)
-            .color(rgba(p.ink))
-            .grow(1.0)
-            .shrink()
-            .truncate(),
-        );
+        .child(status);
+    if !one_line {
+        left = left.grow(1.0);
+    }
 
     let actions = row()
         .gap(6.0)
@@ -280,6 +285,28 @@ pub fn live_crawl_progress_banner(s: &State, p: InkwakePalette, vp: ViewportLayo
                 .child(text("Stop").font(TY_LABEL).color(rgba(p.coral))),
         );
 
+    let banner = col()
+        .key("live-crawl-banner")
+        .w_full()
+        .px(12.0)
+        .radius(9.0)
+        .fill(with_alpha(p.sea_soft, if dark { 0.45 } else { 0.55 }))
+        .border(1.0, with_alpha(p.sea, if dark { 0.60 } else { 0.45 }));
+
+    if one_line {
+        return Some(
+            banner.py(5.0).child(
+                row()
+                    .w_full()
+                    .gap(12.0)
+                    .center_y()
+                    .child(left)
+                    .child(el().grow(1.0).min_w(80.0).child(bar))
+                    .child(actions),
+            ),
+        );
+    }
+
     let top_row = if compact {
         col().w_full().gap(6.0).child(left).child(actions)
     } else {
@@ -291,20 +318,7 @@ pub fn live_crawl_progress_banner(s: &State, p: InkwakePalette, vp: ViewportLayo
             .child(left)
             .child(actions)
     };
-
-    Some(
-        col()
-            .key("live-crawl-banner")
-            .w_full()
-            .px(12.0)
-            .py(7.0)
-            .gap(6.0)
-            .radius(9.0)
-            .fill(with_alpha(p.sea_soft, if dark { 0.45 } else { 0.55 }))
-            .border(1.0, with_alpha(p.sea, if dark { 0.60 } else { 0.45 }))
-            .child(top_row)
-            .child(bar),
-    )
+    Some(banner.py(7.0).gap(6.0).child(top_row).child(bar))
 }
 
 /// Full-stage dedicated loading / processing view shown while a crawl is actively running and the
@@ -360,19 +374,25 @@ pub fn live_crawl_processing_view(s: &State, p: InkwakePalette, vp: ViewportLayo
 
     let can_peek = live.pages_crawled > 0;
     let peek_label = if can_peek {
-        format!("Inspect Preliminary Data ({} pages) ->", live.pages_crawled)
+        format!(
+            "Inspect Preliminary Data ({} {})",
+            live.pages_crawled,
+            if live.pages_crawled == 1 { "page" } else { "pages" }
+        )
     } else {
         "Waiting for first crawled page...".to_owned()
     };
 
-    let mut peek_btn = el()
+    let peek_fg = if can_peek { rgba(p.sea) } else { rgba(p.muted) };
+    let mut peek_btn = row()
         .key("live-crawl-peek-btn")
         .role("button")
         .label(peek_label.as_str())
         .focusable(can_peek)
         .h(32.0)
         .px(13.0)
-        .center()
+        .gap(7.0)
+        .center_y()
         .radius(8.0)
         .fill(if can_peek {
             rgba(p.panel)
@@ -387,13 +407,10 @@ pub fn live_crawl_processing_view(s: &State, p: InkwakePalette, vp: ViewportLayo
                 with_alpha(p.line_soft, 0.40)
             },
         )
-        .child(
-            text(peek_label)
-                .font(TY_LABEL)
-                .color(if can_peek { rgba(p.sea) } else { rgba(p.muted) }),
-        );
+        .child(text(peek_label).font(TY_LABEL).color(peek_fg));
     if can_peek {
         peek_btn = peek_btn
+            .child(icon_arrow_right(12.0, peek_fg))
             .press_on_return()
             .cursor(Cursor::Pointer)
             .hover_fill(rgba(p.sea_soft))
@@ -425,14 +442,30 @@ pub fn live_crawl_processing_view(s: &State, p: InkwakePalette, vp: ViewportLayo
         .px(11.0)
         .on_press(|st: &mut State| st.open_config_modal());
 
-    let actions = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(peek_btn)
-        .child(cfg_btn)
-        .child(spacer())
-        .child(stop_btn);
+    let actions = if compact {
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(row().w_full().child(peek_btn))
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(cfg_btn)
+                    .child(spacer())
+                    .child(stop_btn),
+            )
+    } else {
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(peek_btn)
+            .child(cfg_btn)
+            .child(spacer())
+            .child(stop_btn)
+    };
 
     let mut hero_copy = col()
         .grow(1.0)
@@ -500,7 +533,8 @@ pub fn live_crawl_processing_view(s: &State, p: InkwakePalette, vp: ViewportLayo
             p,
         ));
 
-    if idle_secs >= 6.0 {
+    let waiting = idle_secs >= 6.0;
+    if waiting {
         hero_copy = hero_copy.child(
             row()
                 .key("live-crawl-wait-notice")
@@ -531,14 +565,17 @@ pub fn live_crawl_processing_view(s: &State, p: InkwakePalette, vp: ViewportLayo
         );
     }
 
-    hero_copy = hero_copy
-        .child(
-            text("Preliminary site metrics stay tucked away until the crawl settles (or until you opt in above), so you never read half-built architecture.")
-                .font(TY_MONO_SM)
+    // One note at a time: the wait notice matters more than the standing explanation.
+    if !waiting {
+        hero_copy = hero_copy.child(
+            text("Site metrics stay hidden until the crawl settles, so you never read a half-built map.")
+                .font(TY_LABEL)
                 .color(rgba(p.muted))
+                .w_full()
                 .wrap(),
-        )
-        .child(actions);
+        );
+    }
+    hero_copy = hero_copy.child(actions);
 
     let hero_inner = if !compact
         && let Some((_resolved, plate)) = mascot::slot_plate_if_enabled(
@@ -560,7 +597,7 @@ pub fn live_crawl_processing_view(s: &State, p: InkwakePalette, vp: ViewportLayo
 
     let hero_card = hero_card_col("live-crawl-hero", dark, p)
         .w_full()
-        .padding(if compact { 14.0 } else { 18.0 })
+        .padding(if compact { 14.0 } else { 16.0 })
         .child(hero_inner);
 
     // 4-step lifecycle stepper matching actual CrawlEngine + AppHandle phases 1:1.
@@ -572,114 +609,86 @@ pub fn live_crawl_processing_view(s: &State, p: InkwakePalette, vp: ViewportLayo
         ("4", "Link Checks", "Bounded HEAD & sounding"),
     ];
 
-    let step_tile = |(idx, (num, title, sub)): (usize, (&str, &str, &str))| {
+    let last_step = steps.len() - 1;
+    let step_cell = |idx: usize| {
+        let (num, title, sub) = steps[idx];
         let is_done = idx < active_step;
         let is_cur = idx == active_step;
-        let (badge_txt, badge_fg, badge_bg, border_col) = if is_done {
-            (
-                "DONE",
-                rgba(p.good),
-                rgba(p.good_soft),
-                with_alpha(p.good, 0.45),
-            )
+        let state = if is_done {
+            "done"
         } else if is_cur {
-            (
-                "ACTIVE",
-                rgba(p.sea),
-                rgba(p.sea_soft),
-                rgba(p.sea),
-            )
+            "active"
         } else {
-            (
-                "NEXT",
-                rgba(p.muted),
-                rgba(p.sunk),
-                with_alpha(p.line_soft, 0.35),
-            )
+            "next"
         };
-        let fill = if is_cur {
-            with_alpha(p.sea_soft, if dark { 0.38 } else { 0.45 })
+        let mut node = el().size(20.0, 20.0).radius(10.0).center();
+        node = if is_done {
+            node.fill(rgba(p.good)).child(icon_check(11.0, rgba(p.panel)))
+        } else if is_cur {
+            node.fill(rgba(p.sea))
+                .child(text(num).font(TY_EYEBROW).color(rgba(p.panel)))
         } else {
-            rgba(p.panel)
+            node.border(1.0, with_alpha(p.line, if dark { 0.40 } else { 0.28 }))
+                .child(text(num).font(TY_EYEBROW).color(rgba(p.muted)))
         };
+        let mut head = row().w_full().gap(8.0).center_y().child(node).child(
+            text(title)
+                .font(TY_LABEL)
+                .color(if is_cur {
+                    rgba(p.sea)
+                } else if is_done {
+                    rgba(p.ink)
+                } else {
+                    rgba(p.muted)
+                })
+                .shrink()
+                .truncate(),
+        );
+        // Connector to the next step: solid once this step is done.
+        if idx < last_step && !(compact && idx % 2 == 1) {
+            head = head.child(el().grow(1.0).min_w(8.0).h(2.0).radius(1.0).fill(if is_done {
+                rgba(p.good)
+            } else {
+                with_alpha(p.line_soft, 0.28)
+            }));
+        }
         col()
             .key(format!("live-step-{idx}"))
+            .label(format!("Step {num}, {title}: {state}"))
+            .w(0.0)
             .grow(1.0)
-            .shrink()
             .min_w(0.0)
-            .padding(10.0)
-            .gap(4.0)
-            .radius(8.0)
-            .fill(fill)
-            .border(if is_cur { 1.5 } else { 1.0 }, border_col)
+            .gap(3.0)
+            .child(head)
             .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .gap(6.0)
-                    .child(
-                        text(format!("{num}. {title}"))
-                            .font(TY_LABEL)
-                            .color(if is_cur || is_done {
-                                rgba(p.ink)
-                            } else {
-                                rgba(p.muted)
-                            })
-                            .truncate(),
-                    )
-                    .child(
-                        el().px(5.5)
-                            .py(1.5)
-                            .radius(4.0)
-                            .fill(badge_bg)
-                            .child(text(badge_txt).font(TY_EYEBROW).color(badge_fg)),
-                    ),
-            )
-            .child(
-                text(sub)
-                    .font(TY_MONO_SM)
-                    .color(rgba(p.muted))
-                    .truncate(),
+                row().w_full().pl(28.0).child(
+                    text(sub)
+                        .font(TY_MONO_SM)
+                        .color(rgba(p.muted))
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                ),
             )
     };
 
-    let stepper_card = card_col("live-crawl-stepper", dark, p)
+    let step_row = |a: usize, b: usize| {
+        let mut r = row().w_full().gap(8.0);
+        for idx in a..=b {
+            r = r.child(step_cell(idx));
+        }
+        r
+    };
+    let mut stepper_card = card_col("live-crawl-stepper", dark, p)
         .w_full()
-        .padding(12.0)
-        .gap(8.0)
-        .child(
-            text("CRAWL PIPELINE STAGE")
-                .font(TY_EYEBROW)
-                .color(rgba(p.muted)),
-        )
-        .child(if compact {
-            col()
-                .w_full()
-                .gap(8.0)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .child(step_tile((0, steps[0])))
-                        .child(step_tile((1, steps[1]))),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .child(step_tile((2, steps[2])))
-                        .child(step_tile((3, steps[3]))),
-                )
-        } else {
-            row()
-                .w_full()
-                .gap(8.0)
-                .child(step_tile((0, steps[0])))
-                .child(step_tile((1, steps[1])))
-                .child(step_tile((2, steps[2])))
-                .child(step_tile((3, steps[3])))
-        });
+        .px(14.0)
+        .py(12.0)
+        .gap(10.0);
+    stepper_card = if compact {
+        stepper_card.child(step_row(0, 1)).child(step_row(2, 3))
+    } else {
+        stepper_card.child(step_row(0, 3))
+    };
 
     // 4 live telemetry KPI cards
     let kpi = |key: &'static str, eyebrow: &'static str, val: String, sub: String, accent: Option<Rgba8>| {
@@ -687,9 +696,11 @@ pub fn live_crawl_processing_view(s: &State, p: InkwakePalette, vp: ViewportLayo
         card_col(key, dark, p)
             .grow(1.0)
             .shrink()
+            .w(0.0)
             .min_w(0.0)
-            .padding(12.0)
-            .gap(3.0)
+            .px(14.0)
+            .py(10.0)
+            .gap(2.0)
             .child(text(eyebrow).font(TY_EYEBROW).color(rgba(p.muted)))
             .child(text(val).font(TY_KPI_BIG).color(val_color).truncate())
             .child(text(sub).font(TY_MONO_SM).color(rgba(p.muted)).truncate())
@@ -699,7 +710,10 @@ pub fn live_crawl_processing_view(s: &State, p: InkwakePalette, vp: ViewportLayo
         "live-kpi-pages",
         "PAGES CRAWLED",
         format!("{} / {}", live.pages_crawled, live.max_pages),
-        format!("{}% of configured cap", ((live.pages_crawled as f64 / live.max_pages.max(1) as f64) * 100.0).min(100.0) as u32),
+        format!(
+            "{:.0}% of configured cap",
+            (live.pages_crawled as f64 / live.max_pages.max(1) as f64 * 100.0).min(100.0)
+        ),
         Some(p.sea),
     );
     let kpi_queue = kpi(
@@ -753,7 +767,7 @@ pub fn live_crawl_processing_view(s: &State, p: InkwakePalette, vp: ViewportLayo
     };
 
     // Live URL Stream Card
-    let mut feed_rows = col().w_full().gap(4.0);
+    let mut feed_rows = col().w_full();
     if live.recent_urls.is_empty() {
         feed_rows = feed_rows.child(
             row()
@@ -803,29 +817,24 @@ pub fn live_crawl_processing_view(s: &State, p: InkwakePalette, vp: ViewportLayo
                 text("-").font(TY_MONO_SM).color(rgba(p.muted))
             };
 
+            if i > 0 {
+                feed_rows = feed_rows.child(list_rule(p));
+            }
             feed_rows = feed_rows.child(
                 row()
                     .key(format!("live-tick-row-{i}-{}", tick.seq))
                     .w_full()
-                    .px(9.0)
-                    .py(5.5)
+                    .px(8.0)
+                    .py(5.0)
                     .gap(8.0)
                     .center_y()
                     .justify_between()
                     .radius(6.0)
                     .fill(if i == 0 {
-                        with_alpha(p.sea_soft, if dark { 0.30 } else { 0.42 })
+                        if dark { with_alpha(p.sea, 0.10) } else { with_alpha(p.sea_soft, 0.50) }
                     } else {
                         Color::TRANSPARENT
                     })
-                    .border(
-                        1.0,
-                        if i == 0 {
-                            with_alpha(p.sea, 0.40)
-                        } else {
-                            with_alpha(p.line_soft, 0.22)
-                        },
-                    )
                     .child(
                         row()
                             .gap(8.0)
@@ -850,8 +859,9 @@ pub fn live_crawl_processing_view(s: &State, p: InkwakePalette, vp: ViewportLayo
 
     let feed_card = card_col("live-crawl-feed", dark, p)
         .w_full()
-        .padding(14.0)
-        .gap(8.0)
+        .px(14.0)
+        .py(12.0)
+        .gap(6.0)
         .child(
             row()
                 .w_full()
@@ -882,8 +892,8 @@ pub fn live_crawl_processing_view(s: &State, p: InkwakePalette, vp: ViewportLayo
         .key("live-crawl-stage-inner")
         .w_full()
         .max_w(980.0)
-        .gap(12.0)
-        .pb(14.0)
+        .gap(10.0)
+        .pb(6.0)
         .child(hero_card)
         .child(stepper_card)
         .child(kpi_strip)

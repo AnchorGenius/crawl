@@ -3251,6 +3251,7 @@ fn render_pane(
         PaneSlot::Primary => "pane-primary",
         PaneSlot::Secondary => "pane-secondary",
     };
+    let show_ribbon = !in_split && !s.is_peeking_running_crawl();
 
     let body = match &route {
         WorkspaceRoute::Overview => {
@@ -3260,7 +3261,7 @@ fn render_pane(
                     .pr(6.0)
                     .pb(6.0)
                     .gap(pane_vp.gap());
-                if !in_split {
+                if show_ribbon {
                     scroll_body = scroll_body.child(panels::crawl_config_ribbon(s, p, pane_vp));
                 }
                 scroll_body = scroll_body
@@ -3284,7 +3285,7 @@ fn render_pane(
                     .grow(1.0)
                     .min_h(0.0)
                     .gap(pane_vp.gap());
-                if !in_split {
+                if show_ribbon {
                     desk = desk.child(panels::crawl_config_ribbon(s, p, pane_vp));
                 }
                 desk.child(panels::executive_scoreboard(s, p, pane_vp))
@@ -3403,8 +3404,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .unwrap_or(WorkspaceRoute::Overview);
 
     // Compact profile pill lives in the workspace tab bar whenever we are not showing the full config ribbon.
-    let show_compact_cfg_in_tabs =
-        split_active || is_live_stage || !matches!(single_route, WorkspaceRoute::Overview);
+    let show_compact_cfg_in_tabs = split_active
+        || is_live_stage
+        || s.is_peeking_running_crawl()
+        || !matches!(single_route, WorkspaceRoute::Overview);
     let show_section_switcher =
         !is_cold && !is_live_stage && !matches!(single_route, WorkspaceRoute::Page { .. });
 
@@ -3479,7 +3482,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
     } else {
         let switcher_h = if show_section_switcher { 32.0 } else { 0.0 };
-        let banner_h = if s.is_peeking_running_crawl() { 54.0 } else { 0.0 };
+        // On Site Summary the one-line banner takes the config ribbon's place, so it costs no extra height.
+        let banner_h = if !s.is_peeking_running_crawl()
+            || (content_w >= 1120.0 && matches!(single_route, WorkspaceRoute::Overview))
+        {
+            0.0
+        } else {
+            54.0
+        };
         let drawer_h = if s.activity_drawer_open { 180.0 } else { 0.0 }
             + if s.ledger_open { 215.0 } else { 0.0 };
         let single_vp = ViewportLayout::from_size((
