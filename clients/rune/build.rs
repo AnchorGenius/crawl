@@ -1,5 +1,6 @@
-//! Embeds the canonical Logo A2 multi-size ICO into Windows `ag-crawl-rune.exe` binaries
-//! without adding any third-party build dependency. No-op on Linux and macOS targets.
+//! Embeds the canonical Logo A2 multi-size ICO and VERSIONINFO metadata into Windows
+//! `ag-crawl-rune.exe` binaries without adding any third-party build dependency.
+//! No-op on Linux and macOS targets.
 
 use std::env;
 use std::fs;
@@ -8,6 +9,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/app-icon.ico");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -36,8 +38,8 @@ fn main() {
     let rc_path = out_dir.join("ag_crawl_icon.rc");
     let res_path = out_dir.join("ag_crawl_icon.res");
 
-    let escaped_ico = ico_path.display().to_string().replace('\\', "\\\\");
-    let rc_content = format!("1 ICON \"{escaped_ico}\"\n");
+    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_owned());
+    let rc_content = build_windows_rc_content(&ico_path, &pkg_version);
     if let Err(err) = fs::write(&rc_path, rc_content) {
         println!("cargo:warning=Failed to write Windows resource script: {err}");
         return;
@@ -131,4 +133,60 @@ fn find_rc_compiler() -> Option<PathBuf> {
         return Some(PathBuf::from("llvm-rc"));
     }
     None
+}
+
+fn parse_numeric_version_quad(version: &str) -> (u16, u16, u16, u16) {
+    let base = version
+        .split(['-', '+'])
+        .next()
+        .unwrap_or("0.0.0");
+    let mut parts = base.split('.').map(|p| p.parse::<u16>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+fn build_windows_rc_content(ico_path: &Path, version: &str) -> String {
+    let escaped_ico = ico_path
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\"\"");
+    let safe_version = version.replace(['"', '\\', '\r', '\n'], "");
+    let (maj, min, pat, rev) = parse_numeric_version_quad(&safe_version);
+    format!(
+        "1 ICON \"{escaped_ico}\"\n\
+\n\
+1 VERSIONINFO\n\
+FILEVERSION {maj},{min},{pat},{rev}\n\
+PRODUCTVERSION {maj},{min},{pat},{rev}\n\
+FILEFLAGSMASK 0x3fL\n\
+FILEFLAGS 0x0L\n\
+FILEOS 0x40004L\n\
+FILETYPE 0x1L\n\
+FILESUBTYPE 0x0L\n\
+BEGIN\n\
+  BLOCK \"StringFileInfo\"\n\
+  BEGIN\n\
+    BLOCK \"040904B0\"\n\
+    BEGIN\n\
+      VALUE \"CompanyName\", \"AnchorGenius\\0\"\n\
+      VALUE \"FileDescription\", \"AnchorGenius Crawl - Local-First SEO Crawler\\0\"\n\
+      VALUE \"FileVersion\", \"{safe_version}\\0\"\n\
+      VALUE \"InternalName\", \"ag-crawl-rune\\0\"\n\
+      VALUE \"LegalCopyright\", \"Copyright (c) 2026 AnchorGenius\\0\"\n\
+      VALUE \"OriginalFilename\", \"ag-crawl-rune.exe\\0\"\n\
+      VALUE \"ProductName\", \"AnchorGenius Crawl\\0\"\n\
+      VALUE \"ProductVersion\", \"{safe_version}\\0\"\n\
+    END\n\
+  END\n\
+  BLOCK \"VarFileInfo\"\n\
+  BEGIN\n\
+    VALUE \"Translation\", 0x0409, 1200\n\
+  END\n\
+END\n"
+    )
 }

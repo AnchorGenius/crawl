@@ -2,14 +2,21 @@
 set -euo pipefail
 
 BIN_PATH="${1:?path to ag-crawl-rune binary required}"
-VERSION="${2:-0.4.0}"
-APP_DIR="dist/AnchorGenius Crawl.app"
+VERSION="${2:-0.4.1}"
+CLI_BIN="${3:-}"
+DMG_ROOT="dist/dmg"
+APP_DIR="${DMG_ROOT}/AnchorGenius Crawl.app"
 ICON_SRC="clients/rune/assets/app-icon-1024.png"
 
 rm -rf dist
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/ag-crawl-rune"
 chmod +x "$APP_DIR/Contents/MacOS/ag-crawl-rune"
+
+if [[ -n "$CLI_BIN" && -f "$CLI_BIN" ]]; then
+  cp "$CLI_BIN" "$APP_DIR/Contents/MacOS/ag-crawl"
+  chmod +x "$APP_DIR/Contents/MacOS/ag-crawl"
+fi
 
 ICON_PLIST_ENTRY=""
 if [[ -f "$ICON_SRC" ]] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
@@ -51,8 +58,11 @@ ${ICON_PLIST_ENTRY}
 </plist>
 EOF
 
+# Place an Applications symlink beside the .app bundle for standard drag-to-install UX.
+ln -s /Applications "$DMG_ROOT/Applications"
+
 hdiutil create \
   -volname "AnchorGenius Crawl" \
-  -srcfolder "$APP_DIR" \
+  -srcfolder "$DMG_ROOT" \
   -ov -format UDZO \
   "AnchorGenius-Crawl-${VERSION}-aarch64-apple-darwin.dmg"

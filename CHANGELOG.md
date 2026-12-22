@@ -2,6 +2,14 @@
 
 All notable changes to AnchorGenius Crawl are documented in this file.
 
+## [0.4.1] - 2026-12-22
+
+- **Native Desktop Installers & Standalone Windows `.exe`:**
+  - **Windows:** Added a native Inno Setup 6 installer (`AnchorGenius-Crawl-0.4.1-x86_64-setup.exe`, per-user by default with zero UAC prompt, Start Menu and optional Desktop shortcuts, clean uninstall, and optional `ag-crawl` CLI `PATH` registration), a standalone double-clickable desktop executable (`AnchorGenius-Crawl-0.4.1-x86_64.exe`), and a versioned portable `.zip` bundling both desktop and CLI binaries.
+  - **Windows Desktop Polish:** Suppressed the stray console window on release GUI launches (`windows_subsystem = "windows"`), embedded full Windows `VERSIONINFO` metadata alongside the Logo A2 icon in `clients/rune/build.rs`, resolved the default desktop SQLite database to `%LOCALAPPDATA%\anchorgenius-crawl\crawl.db`, and added automatic Windows Chrome/Edge/Chromium detection for `--render-js` and local PDF report export.
+  - **macOS:** Fixed `packaging/macos/bundle.sh` DMG staging so the mounted image contains `AnchorGenius Crawl.app` alongside an `/Applications` drag-to-install symlink.
+  - **Linux:** Added native `.deb` (Debian/Ubuntu), `.rpm` (Fedora/RHEL/openSUSE), and `.AppImage` universal desktop packages alongside the portable `.tar.gz`, bundling both `ag-crawl-rune` and `ag-crawl`.
+
 ## [0.4.0] - 2026-12-22
 
 - **Full Rune Desktop Redesign (6-Wave Polish):** Redesigned every desktop view with calm typographic hierarchy, consistent hairline structure, drawn vector icons (arrows, chevrons, close, split, radio circles, and checkboxes), and fixed bundled JetBrains Mono font registration (`JetBrainsMonoNL NFM`).

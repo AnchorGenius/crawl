@@ -16,6 +16,7 @@ use crate::renderer::{FetchOutcome, HttpRenderer, PageRenderer, RenderError};
 /// Environment variable overriding Chrome or Chromium binary discovery.
 pub const CHROME_BIN_ENV: &str = "ANCHORGENIUS_CHROME_BIN";
 
+#[cfg(not(windows))]
 const PATH_CANDIDATES: &[&str] = &[
     "google-chrome",
     "google-chrome-stable",
@@ -23,6 +24,16 @@ const PATH_CANDIDATES: &[&str] = &[
     "chromium-browser",
 ];
 
+#[cfg(windows)]
+const PATH_CANDIDATES: &[&str] = &[
+    "chrome.exe",
+    "msedge.exe",
+    "chromium.exe",
+    "google-chrome.exe",
+    "chromium",
+];
+
+#[cfg(not(windows))]
 const MACOS_CHROME_PATHS: &[&str] = &[
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
@@ -32,15 +43,77 @@ const DEFAULT_VIRTUAL_TIME_BUDGET_MS: u64 = 3_500;
 const MIN_RENDER_TIMEOUT_MS: u64 = 8_000;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
-/// Locate a local Chrome or Chromium binary for headless DOM rendering.
+/// Locate a local Chrome, Chromium, or Edge binary for headless DOM rendering.
 ///
 /// Checks `ANCHORGENIUS_CHROME_BIN` first, then probes standard binary names on `PATH`,
-/// then checks standard macOS application paths.
+/// then checks standard macOS or Windows application install paths.
 pub fn detect_chrome_binary() -> Option<PathBuf> {
     let env_override = env::var_os(CHROME_BIN_ENV);
     let path_env = env::var_os("PATH");
-    let extra_paths: Vec<&Path> = MACOS_CHROME_PATHS.iter().map(Path::new).collect();
-    detect_chrome_binary_with(env_override.as_deref(), path_env.as_deref(), &extra_paths)
+    let mut owned_extra: Vec<PathBuf> = Vec::new();
+    #[cfg(not(windows))]
+    {
+        owned_extra.extend(MACOS_CHROME_PATHS.iter().map(PathBuf::from));
+    }
+    #[cfg(windows)]
+    {
+        let pf = env::var_os("PROGRAMFILES");
+        let pf86 = env::var_os("PROGRAMFILES(X86)");
+        let local = env::var_os("LOCALAPPDATA");
+        owned_extra.extend(windows_chrome_candidates(
+            pf.as_deref(),
+            pf86.as_deref(),
+            local.as_deref(),
+        ));
+    }
+    let extra_refs: Vec<&Path> = owned_extra.iter().map(PathBuf::as_path).collect();
+    detect_chrome_binary_with(env_override.as_deref(), path_env.as_deref(), &extra_refs)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_chrome_candidates(
+    program_files: Option<&OsStr>,
+    program_files_x86: Option<&OsStr>,
+    local_app_data: Option<&OsStr>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let bases = [program_files, program_files_x86, local_app_data];
+    for base in bases.into_iter().flatten() {
+        if base.is_empty() {
+            continue;
+        }
+        out.push(
+            PathBuf::from(base)
+                .join("Google")
+                .join("Chrome")
+                .join("Application")
+                .join("chrome.exe"),
+        );
+    }
+    for base in [program_files_x86, program_files, local_app_data]
+        .into_iter()
+        .flatten()
+    {
+        if base.is_empty() {
+            continue;
+        }
+        out.push(
+            PathBuf::from(base)
+                .join("Microsoft")
+                .join("Edge")
+                .join("Application")
+                .join("msedge.exe"),
+        );
+    }
+    if let Some(local) = local_app_data.filter(|v| !v.is_empty()) {
+        out.push(
+            PathBuf::from(local)
+                .join("Chromium")
+                .join("Application")
+                .join("chrome.exe"),
+        );
+    }
+    out
 }
 
 fn detect_chrome_binary_with(
@@ -428,6 +501,18 @@ mod tests {
 
         let none = detect_chrome_binary_with(None, Some(empty_path), &[]);
         assert!(none.is_none());
+
+        let win_root = root.join("win-pf");
+        let win_edge = win_root
+            .join("Microsoft")
+            .join("Edge")
+            .join("Application");
+        fs::create_dir_all(&win_edge).expect("win edge dir");
+        let edge_bin = write_executable_stub(&win_edge, "msedge.exe", "#!/bin/sh\nexit 0\n");
+        let win_candidates = windows_chrome_candidates(Some(win_root.as_os_str()), None, None);
+        let win_refs: Vec<&Path> = win_candidates.iter().map(PathBuf::as_path).collect();
+        let from_win = detect_chrome_binary_with(None, Some(empty_path), &win_refs);
+        assert_eq!(from_win, Some(edge_bin));
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -10,6 +10,10 @@
 //!   cargo run --manifest-path clients/rune/Cargo.toml -- --scene cutaway --snap target/cutaway.png
 //!   cargo run --manifest-path clients/rune/Cargo.toml -- --scene config --snap target/config.png
 
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions), not(test)),
+    windows_subsystem = "windows"
+)]
 #![forbid(unsafe_code)]
 
 mod canvas;

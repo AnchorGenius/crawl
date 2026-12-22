@@ -35,7 +35,7 @@ Useful desktop development flags:
 
 - `--demo-content`, `--demo-content-dark`, `--demo-schema`, `--demo-schema-dark`: launch interactive demo workspaces seeded with rich content or schema fixtures.
 - `--scene <name> --snap <out.png>`: render any registered scene (`seeded`, `dark`, `page-detail`, `page-content`, `page-schema`, `page-history`, `cutaway`, `flow`, `split-compare`, etc.) headlessly to PNG.
-- `ANCHORGENIUS_CHROME_BIN`: override Chrome or Chromium binary detection when testing `--render-js` locally (required on Windows today).
+- `ANCHORGENIUS_CHROME_BIN`: override Chrome, Chromium, or Edge binary detection when testing `--render-js` locally.
 
 When bumping the `anomalyco/rune` git revision in `clients/rune/Cargo.toml`, update `outputHashes."rune-0.0.1"` in `flake.nix` as well so Nix builds stay in sync.
 

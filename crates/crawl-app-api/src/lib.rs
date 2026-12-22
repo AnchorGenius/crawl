@@ -89,22 +89,65 @@ const DEFAULT_DB_FILE_NAME: &str = "crawl.db";
 
 /// Resolve the default persistent SQLite database path for local crawl history.
 ///
-/// Uses `$XDG_DATA_HOME/anchorgenius-crawl/crawl.db`, falling back to
+/// Uses `$XDG_DATA_HOME/anchorgenius-crawl/crawl.db` when set. On Windows, falls back to
+/// `%LOCALAPPDATA%\anchorgenius-crawl\crawl.db`, `%APPDATA%\anchorgenius-crawl\crawl.db`, or
+/// `%USERPROFILE%\.local\share\anchorgenius-crawl\crawl.db`. On Unix, falls back to
 /// `$HOME/.local/share/anchorgenius-crawl/crawl.db`, and finally `./crawl.db`.
 pub fn default_db_path() -> PathBuf {
     let xdg = env::var("XDG_DATA_HOME").ok();
+    #[cfg(windows)]
+    let local_app_data = env::var("LOCALAPPDATA").ok();
+    #[cfg(not(windows))]
+    let local_app_data: Option<String> = None;
+    #[cfg(windows)]
+    let app_data = env::var("APPDATA").ok();
+    #[cfg(not(windows))]
+    let app_data: Option<String> = None;
     let home = env::var("HOME").ok();
-    default_db_path_from(xdg.as_deref(), home.as_deref())
+    #[cfg(windows)]
+    let user_profile = env::var("USERPROFILE").ok();
+    #[cfg(not(windows))]
+    let user_profile: Option<String> = None;
+    default_db_path_from(
+        xdg.as_deref(),
+        local_app_data.as_deref(),
+        app_data.as_deref(),
+        home.as_deref(),
+        user_profile.as_deref(),
+    )
 }
 
-fn default_db_path_from(xdg_data_home: Option<&str>, home: Option<&str>) -> PathBuf {
+fn default_db_path_from(
+    xdg_data_home: Option<&str>,
+    local_app_data: Option<&str>,
+    app_data: Option<&str>,
+    home: Option<&str>,
+    user_profile: Option<&str>,
+) -> PathBuf {
     if let Some(xdg) = xdg_data_home.map(str::trim).filter(|v| !v.is_empty()) {
         return PathBuf::from(xdg)
             .join(APP_DATA_DIR_NAME)
             .join(DEFAULT_DB_FILE_NAME);
     }
+    if let Some(local) = local_app_data.map(str::trim).filter(|v| !v.is_empty()) {
+        return PathBuf::from(local)
+            .join(APP_DATA_DIR_NAME)
+            .join(DEFAULT_DB_FILE_NAME);
+    }
+    if let Some(roaming) = app_data.map(str::trim).filter(|v| !v.is_empty()) {
+        return PathBuf::from(roaming)
+            .join(APP_DATA_DIR_NAME)
+            .join(DEFAULT_DB_FILE_NAME);
+    }
     if let Some(home) = home.map(str::trim).filter(|v| !v.is_empty()) {
         return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join(APP_DATA_DIR_NAME)
+            .join(DEFAULT_DB_FILE_NAME);
+    }
+    if let Some(profile) = user_profile.map(str::trim).filter(|v| !v.is_empty()) {
+        return PathBuf::from(profile)
             .join(".local")
             .join("share")
             .join(APP_DATA_DIR_NAME)
@@ -3695,19 +3738,37 @@ mod tests {
     #[test]
     fn default_db_path_resolves_xdg_home_and_relative_fallbacks() {
         assert_eq!(
-            default_db_path_from(Some("/tmp/xdg-data"), Some("/home/tester")),
+            default_db_path_from(Some("/tmp/xdg-data"), None, None, Some("/home/tester"), None),
             PathBuf::from("/tmp/xdg-data/anchorgenius-crawl/crawl.db")
         );
         assert_eq!(
-            default_db_path_from(Some("   "), Some("/home/tester")),
+            default_db_path_from(
+                None,
+                Some("/tmp/localappdata"),
+                Some("/tmp/appdata"),
+                None,
+                Some("/tmp/profile")
+            ),
+            PathBuf::from("/tmp/localappdata/anchorgenius-crawl/crawl.db")
+        );
+        assert_eq!(
+            default_db_path_from(None, Some("  "), Some("/tmp/appdata"), None, Some("/tmp/profile")),
+            PathBuf::from("/tmp/appdata/anchorgenius-crawl/crawl.db")
+        );
+        assert_eq!(
+            default_db_path_from(Some("   "), None, None, Some("/home/tester"), None),
             PathBuf::from("/home/tester/.local/share/anchorgenius-crawl/crawl.db")
         );
         assert_eq!(
-            default_db_path_from(None, Some("/home/tester")),
+            default_db_path_from(None, None, None, Some("/home/tester"), None),
             PathBuf::from("/home/tester/.local/share/anchorgenius-crawl/crawl.db")
         );
         assert_eq!(
-            default_db_path_from(None, None),
+            default_db_path_from(None, None, None, None, Some("/tmp/profile")),
+            PathBuf::from("/tmp/profile/.local/share/anchorgenius-crawl/crawl.db")
+        );
+        assert_eq!(
+            default_db_path_from(None, None, None, None, None),
             PathBuf::from("./crawl.db")
         );
 

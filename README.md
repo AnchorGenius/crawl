@@ -77,14 +77,14 @@ cargo run --manifest-path clients/rune/Cargo.toml
 cargo run --manifest-path clients/rune/Cargo.toml -- --scene seeded --snap ./preview.png
 ```
 
-Note: `ag-crawl` does not read `AG_TOKEN` automatically; pass `--token` explicitly. For `--render-js` and PDF report export, set `ANCHORGENIUS_CHROME_BIN` if Chrome/Chromium is not on `PATH` (required on Windows today).
+Note: `ag-crawl` does not read `AG_TOKEN` automatically; pass `--token` explicitly. For `--render-js` and PDF report export, Chrome, Chromium, or Microsoft Edge is auto-detected on Linux, macOS, and Windows (set `ANCHORGENIUS_CHROME_BIN` to override).
 
 ## Packaging, dev ship, and container worker
 
 - **Nix:** `flake.nix` exposes `packages.<system>.ag-crawl-rune` (default), `packages.<system>.ag-crawl`, and `devShells.<system>.default`.
 - **Linux dev host sync:** `./scripts/ship-dev.sh <ssh-host> [--no-build] [--with-db] [--launch]` updates NixOS hosts via `nix profile` and supports non-NixOS Linux hosts via remote native `cargo build` and `~/.local` install.
 - **Container worker:** `Dockerfile` builds a slim Debian image shipping `/usr/local/bin/ag-crawl` as non-root user `crawler` (uid 10001). Mount a uid-10001-writable volume at `/data` (or pass `--db /tmp/crawl.db`). Chromium is not bundled in the container image.
-- **Desktop release bundles:** `.github/workflows/release.yml` and templates under `packaging/` prepare macOS Apple Silicon DMG, Intel + Apple Silicon CLI tarballs, Homebrew Cask, Linux x86_64 tarball, and Windows Winget manifests for tagged releases (`v*`). Homebrew and Winget manifests in `packaging/` are templates ready for tap or registry publishing.
+- **Desktop installers & release bundles:** `.github/workflows/release.yml` and scripts under `packaging/` publish Windows Setup installer (`-setup.exe`), standalone Windows desktop `.exe`, portable Windows `.zip`, macOS Apple Silicon `.dmg` (with `Applications` drag-to-install link), Linux `.deb`, `.rpm`, `.AppImage`, and `.tar.gz`, standalone cross-platform CLI archives, and `SHA256SUMS.txt` on every tagged release (`v*`). Homebrew and Winget manifests in `packaging/` are templates ready for tap or registry publishing.
 
 ## Connect to AnchorGenius Cloud
 

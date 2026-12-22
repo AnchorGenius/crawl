@@ -66,16 +66,29 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            artifact: raw-desktop-x86_64-unknown-linux-gnu
           - os: macos-latest
             target: aarch64-apple-darwin
+            artifact: desktop-aarch64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            artifact: raw-desktop-x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - name: Resolve release version
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+            echo "version=${ver}" >> "$GITHUB_OUTPUT"
+          fi
       - name: Install Linux desktop dependencies
         if: runner.os == 'Linux'
         run: |
@@ -90,26 +103,131 @@ jobs:
         run: cargo build --release --locked --manifest-path clients/rune/Cargo.toml --target ${{ matrix.target }}
       - name: Package macOS DMG
         if: runner.os == 'macOS'
-        run: bash packaging/macos/bundle.sh "clients/rune/target/${{ matrix.target }}/release/ag-crawl-rune" "${GITHUB_REF_NAME#v}"
-      - name: Package Linux bundle
+        run: bash packaging/macos/bundle.sh "clients/rune/target/${{ matrix.target }}/release/ag-crawl-rune" "${{ steps.ver.outputs.version }}"
+      - name: Upload macOS DMG
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: AnchorGenius-Crawl-*.dmg
+      - name: Upload raw Linux desktop binary
         if: runner.os == 'Linux'
-        run: bash packaging/linux/package.sh "clients/rune/target/${{ matrix.target }}/release/ag-crawl-rune" "${GITHUB_REF_NAME#v}"
-      - name: Package Windows ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: clients/rune/target/${{ matrix.target }}/release/ag-crawl-rune
+      - name: Upload raw Windows desktop binary
         if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: clients/rune/target/${{ matrix.target }}/release/ag-crawl-rune.exe
+
+  package-windows:
+    name: Windows Installers (setup.exe, standalone .exe, .zip)
+    needs: [cli, desktop]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve release version
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+            echo "version=${ver}" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          name: raw-desktop-x86_64-pc-windows-msvc
+          path: bin-rune
+      - uses: actions/download-artifact@v4
+        with:
+          name: cli-x86_64-pc-windows-msvc
+          path: bin-cli-zip
+      - name: Extract Windows CLI binary
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist-desktop | Out-Null
-          Copy-Item "clients\rune\target\${{ matrix.target }}\release\ag-crawl-rune.exe" dist-desktop\
-          Copy-Item "clients\rune\assets\app-icon.ico" dist-desktop\
-          Copy-Item LICENSE, README.md dist-desktop\
-          Compress-Archive -Path dist-desktop\* -DestinationPath "AnchorGenius-Crawl-${{ matrix.target }}.zip"
+          Expand-Archive -Path "bin-cli-zip\ag-crawl-x86_64-pc-windows-msvc.zip" -DestinationPath "bin-cli" -Force
+      - name: Ensure Inno Setup 6 is installed
+        shell: pwsh
+        run: |
+          if (-not (Get-Command "ISCC.exe" -ErrorAction SilentlyContinue) -and
+              -not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") -and
+              -not (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+      - name: Build Windows setup installer, standalone exe, and portable zip
+        shell: pwsh
+        run: |
+          pwsh -File packaging\windows\package.ps1 `
+            -RuneBin "bin-rune\ag-crawl-rune.exe" `
+            -CliBin "bin-cli\ag-crawl.exe" `
+            -Version "${{ steps.ver.outputs.version }}" `
+            -OutDir "dist-windows"
       - uses: actions/upload-artifact@v4
         with:
-          name: desktop-${{ matrix.target }}
+          name: package-windows
           path: |
-            AnchorGenius-Crawl-*.dmg
-            AnchorGenius-Crawl-*.tar.gz
-            AnchorGenius-Crawl-*.zip
+            dist-windows/AnchorGenius-Crawl-*.exe
+            dist-windows/AnchorGenius-Crawl-*.zip
+
+  package-linux:
+    name: Linux Installers (.deb, .rpm, .AppImage, .tar.gz)
+    needs: [cli, desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve release version
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+            echo "version=${ver}" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          name: raw-desktop-x86_64-unknown-linux-gnu
+          path: bin-rune
+      - uses: actions/download-artifact@v4
+        with:
+          name: cli-x86_64-unknown-linux-gnu
+          path: bin-cli-tar
+      - name: Extract Linux CLI binary and install packaging tools
+        run: |
+          mkdir -p bin-cli
+          tar -xzf bin-cli-tar/ag-crawl-x86_64-unknown-linux-gnu.tar.gz -C bin-cli
+          chmod +x bin-rune/ag-crawl-rune bin-cli/ag-crawl
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm
+          curl -fsSL -o appimagetool-x86_64.AppImage \
+            https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool-x86_64.AppImage" | sha256sum -c -
+          chmod +x appimagetool-x86_64.AppImage
+      - name: Build Linux .deb, .rpm, .AppImage, and .tar.gz
+        run: |
+          APPIMAGETOOL="$PWD/appimagetool-x86_64.AppImage" \
+            bash packaging/linux/package.sh \
+            "bin-rune/ag-crawl-rune" \
+            "${{ steps.ver.outputs.version }}" \
+            "bin-cli/ag-crawl" \
+            "dist-linux"
+          dpkg-deb --info dist-linux/AnchorGenius-Crawl-*.deb
+          rpm -qpi dist-linux/AnchorGenius-Crawl-*.rpm
+          ls -lh dist-linux/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-linux
+          path: |
+            dist-linux/AnchorGenius-Crawl-*.deb
+            dist-linux/AnchorGenius-Crawl-*.rpm
+            dist-linux/AnchorGenius-Crawl-*.AppImage
+            dist-linux/AnchorGenius-Crawl-*.tar.gz
 
   docker:
     name: Headless Worker Docker Image
@@ -136,7 +254,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [cli, desktop, docker]
+    needs: [cli, desktop, package-windows, package-linux, docker]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -146,13 +264,21 @@ jobs:
           merge-multiple: true
       - uses: actions/download-artifact@v4
         with:
-          pattern: desktop-*
+          name: desktop-aarch64-apple-darwin
           path: release-artifacts
-          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: package-windows
+          path: release-artifacts
+      - uses: actions/download-artifact@v4
+        with:
+          name: package-linux
+          path: release-artifacts
       - name: Generate SHA256SUMS
         run: |
           cd release-artifacts
-          sha256sum * > SHA256SUMS.txt
+          LC_ALL=C sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
           files: release-artifacts/*
