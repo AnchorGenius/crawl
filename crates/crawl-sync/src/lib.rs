@@ -8,7 +8,7 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
-/// Source identifier matching AnchorGenius ADR-0033 (`content_crawls.source`).
+/// Source identifier matching AnchorGenius Cloud (`content_crawls.source`).
 pub const LOCAL_CRAWLER_SOURCE: &str = "local_crawler";
 
 const DEFAULT_OPEN_CRAWL_SUFFIX: &str = "/archive/crawls";
@@ -50,12 +50,12 @@ where
     }
 }
 
-/// Base64-encode gzipped raw HTML bytes for ADR-0033 upload.
+/// Base64-encode gzipped raw HTML bytes for AnchorGenius Cloud upload.
 pub fn encode_gzip_base64(gzip_bytes: &[u8]) -> String {
     BASE64_STANDARD.encode(gzip_bytes)
 }
 
-/// Request to open an ADR-0033 external crawl run.
+/// Request to open an AnchorGenius Cloud external crawl run.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OpenCrawlRequest {
     pub source: String,
@@ -70,7 +70,7 @@ pub struct OpenCrawlResponse {
     pub max_batch_pages: usize,
 }
 
-/// One raw page uploaded under ADR-0033 (`POST .../crawls/{crawl}/pages`).
+/// One raw page uploaded to AnchorGenius Cloud (`POST .../crawls/{crawl}/pages`).
 /// The server parses HTML via `PageDerivation` so every crawl source yields identical findings.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RawPageUpload {
@@ -142,7 +142,7 @@ pub enum CloudConnectionState {
     },
 }
 
-/// Pluggable transport seam for AnchorGenius Cloud ADR-0033 ingestion, overlays, and org slices.
+/// Pluggable transport seam for AnchorGenius Cloud ingestion, overlays, and org slices.
 #[async_trait]
 pub trait SyncTransport: Send + Sync {
     async fn open_crawl(
@@ -222,7 +222,7 @@ impl HttpSyncClient {
     }
 
     /// Override the path suffix appended after `/api/v1/websites/{website_id}` for `open_crawl`
-    /// (defaults to `/archive/crawls`, matching ADR-0033).
+    /// (defaults to `/archive/crawls`, matching AnchorGenius Cloud API v1).
     pub fn with_open_crawl_path_suffix(mut self, suffix: impl Into<String>) -> Self {
         let raw = suffix.into();
         let trimmed = raw.trim();
@@ -640,7 +640,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_sync_client_executes_adr0033_overlay_and_slice_protocol() {
+    async fn http_sync_client_executes_cloud_sync_overlay_and_slice_protocol() {
         let (base_url, state) = spawn_mock_cloud().await;
         let client = HttpSyncClient::new(&base_url, "test-secret", "0.1.0").expect("client");
 

@@ -314,7 +314,7 @@ impl PageInspectorData {
     }
 }
 
-/// Raw snapshot batch item ready for ADR-0033 upload.
+/// Raw snapshot batch item ready for AnchorGenius Cloud upload.
 #[derive(Clone, Debug)]
 pub struct StoredRawPage {
     pub page_id: i64,

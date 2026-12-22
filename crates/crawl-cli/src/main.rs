@@ -213,7 +213,7 @@ enum CliCommand {
         base_run_id: i64,
         compare_run_id: i64,
     },
-    /// Upload a local crawl run to AnchorGenius Cloud via ADR-0033 and pull GSC overlays.
+    /// Upload a local crawl run to AnchorGenius Cloud and pull GSC overlays.
     Sync {
         #[arg(long)]
         website: String,
@@ -224,7 +224,7 @@ enum CliCommand {
         #[arg(long)]
         run: Option<i64>,
     },
-    /// Claim org crawl slices over HTTPS, crawl locally, and upload raw HTML via ADR-0033.
+    /// Claim org crawl slices over HTTPS, crawl locally, and upload raw HTML to AnchorGenius Cloud.
     Worker {
         #[arg(long)]
         org: String,

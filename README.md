@@ -84,7 +84,7 @@ Note: `ag-crawl` does not read `AG_TOKEN` automatically; pass `--token` explicit
 - **Nix:** `flake.nix` exposes `packages.<system>.ag-crawl-rune` (default), `packages.<system>.ag-crawl`, and `devShells.<system>.default`.
 - **Linux dev host sync:** `./scripts/ship-dev.sh <ssh-host> [--no-build] [--with-db] [--launch]` updates NixOS hosts via `nix profile` and supports non-NixOS Linux hosts via remote native `cargo build` and `~/.local` install.
 - **Container worker:** `Dockerfile` builds a slim Debian image shipping `/usr/local/bin/ag-crawl` as non-root user `crawler` (uid 10001). Mount a uid-10001-writable volume at `/data` (or pass `--db /tmp/crawl.db`). Chromium is not bundled in the container image.
-- **Desktop release bundles:** `.github/workflows/release.yml` and templates under `packaging/` prepare macOS Apple Silicon DMG, Intel + Apple Silicon CLI tarballs, Homebrew Cask, Linux x86_64 tarball, and Windows Winget manifests for tagged releases (`v*`). Homebrew and Winget manifests remain placeholder templates until the first release tag is cut.
+- **Desktop release bundles:** `.github/workflows/release.yml` and templates under `packaging/` prepare macOS Apple Silicon DMG, Intel + Apple Silicon CLI tarballs, Homebrew Cask, Linux x86_64 tarball, and Windows Winget manifests for tagged releases (`v*`). Homebrew and Winget manifests in `packaging/` are templates ready for tap or registry publishing.
 
 ## Connect to AnchorGenius Cloud
 

@@ -1226,18 +1226,18 @@ mod tests {
         async fn fetch(&self, url: &Url) -> Result<FetchOutcome, RenderError> {
             let raw = url.as_str();
             match raw {
-                "https://meltwater.test/" => Ok(FetchOutcome {
+                "https://apex-media.test/" => Ok(FetchOutcome {
                     requested_url: raw.to_owned(),
-                    final_url: Url::parse("https://www.meltwater.test/en").expect("url"),
+                    final_url: Url::parse("https://www.apex-media.test/en").expect("url"),
                     status_code: 200,
                     content_type: Some("text/html; charset=utf-8".into()),
                     redirect_chain: vec![
                         RedirectHop {
-                            url: "https://meltwater.test/".into(),
+                            url: "https://apex-media.test/".into(),
                             status_code: 307,
                         },
                         RedirectHop {
-                            url: "https://www.meltwater.test/".into(),
+                            url: "https://www.apex-media.test/".into(),
                             status_code: 301,
                         },
                     ],
@@ -1247,7 +1247,7 @@ mod tests {
                         .to_vec(),
                     response_time_ms: 10,
                 }),
-                "https://www.meltwater.test/en/pricing" => Ok(FetchOutcome {
+                "https://www.apex-media.test/en/pricing" => Ok(FetchOutcome {
                     requested_url: raw.to_owned(),
                     final_url: url.clone(),
                     status_code: 200,
@@ -1257,17 +1257,17 @@ mod tests {
                         .to_vec(),
                     response_time_ms: 10,
                 }),
-                "https://www.meltwater.test/sitemap.xml" => Ok(FetchOutcome {
+                "https://www.apex-media.test/sitemap.xml" => Ok(FetchOutcome {
                     requested_url: raw.to_owned(),
                     final_url: url.clone(),
                     status_code: 200,
                     content_type: Some("application/xml".into()),
                     redirect_chain: Vec::new(),
-                    body: b"<urlset><url><loc>https://www.meltwater.test/en/orphan</loc></url></urlset>"
+                    body: b"<urlset><url><loc>https://www.apex-media.test/en/orphan</loc></url></urlset>"
                         .to_vec(),
                     response_time_ms: 10,
                 }),
-                "https://www.meltwater.test/en/orphan" => Ok(FetchOutcome {
+                "https://www.apex-media.test/en/orphan" => Ok(FetchOutcome {
                     requested_url: raw.to_owned(),
                     final_url: url.clone(),
                     status_code: 200,
@@ -1395,7 +1395,7 @@ mod tests {
     #[tokio::test]
     async fn apex_to_www_redirect_promotes_scope_for_links_and_sitemaps() {
         let engine = CrawlEngine::with_renderer(Arc::new(ApexToWwwMockRenderer));
-        let mut cfg = CrawlConfig::new("https://meltwater.test/");
+        let mut cfg = CrawlConfig::new("https://apex-media.test/");
         cfg.respect_robots = false;
         cfg.include_subdomains = false;
         cfg.discover_sitemaps = true;
@@ -1414,15 +1414,15 @@ mod tests {
         }
 
         assert!(
-            urls.iter().any(|u| u == "https://meltwater.test/"),
+            urls.iter().any(|u| u == "https://apex-media.test/"),
             "root URL crawled: {urls:?}"
         );
         assert!(
-            urls.iter().any(|u| u == "https://www.meltwater.test/en/pricing"),
+            urls.iter().any(|u| u == "https://www.apex-media.test/en/pricing"),
             "internal links on canonical www host must be crawled: {urls:?}"
         );
         assert!(
-            urls.iter().any(|u| u == "https://www.meltwater.test/en/orphan"),
+            urls.iter().any(|u| u == "https://www.apex-media.test/en/orphan"),
             "sitemap URLs on canonical www host must be discovered: {urls:?}"
         );
         assert!(

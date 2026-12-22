@@ -821,7 +821,7 @@ impl AppHandle {
         Ok(())
     }
 
-    /// Stream a local crawl run's raw snapshots to AnchorGenius Cloud via ADR-0033, pull
+    /// Stream a local crawl run's raw snapshots to AnchorGenius Cloud, pull
     /// reverse-sync overlays into `url_overlays`, and emit `AppEvent::SyncCompleted`.
     pub fn sync_run_to_cloud(
         &self,
@@ -936,7 +936,7 @@ impl AppHandle {
     }
 
     /// Claim one org crawl slice, crawl its `seed_urls` politely at `lease.max_rps`, upload raw
-    /// pages via ADR-0033 to `lease.crawl_id`, and report slice completion.
+    /// pages to `lease.crawl_id`, and report slice completion.
     pub fn run_org_slice_once(
         &self,
         org_slug: &str,
@@ -3435,7 +3435,7 @@ mod tests {
     }
 
     #[test]
-    fn end_to_end_crawl_adr0033_sync_overlays_and_org_slice_worker() {
+    fn end_to_end_crawl_cloud_sync_overlays_and_org_slice_worker() {
         let origin = spawn_local_fixture_site();
         let home_url = format!("{origin}/");
         let about_url = format!("{origin}/about");
@@ -4315,8 +4315,8 @@ mod tests {
     #[test]
     fn start_crawl_validates_url_normalizes_scheme_and_emits_live_phase_events() {
         assert_eq!(
-            normalize_start_url("meltwater.com").expect("normalize bare host"),
-            "https://meltwater.com/"
+            normalize_start_url("example-media.test").expect("normalize bare host"),
+            "https://example-media.test/"
         );
         assert!(normalize_start_url("   ").is_err());
 
