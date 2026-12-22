@@ -21,9 +21,9 @@ use crate::mascot::{self, GeniusSlotId, GeniusState};
 use crate::panels;
 use crate::table_ui;
 use crate::theme::{
-    LayoutTier, TY_BRAND, TY_CARD_TITLE, TY_EYEBROW, TY_LABEL, TY_MONO, TY_MONO_SM, ViewportLayout,
-    action_button, brand_emblem_tile, calm_heading, card_col, hard_shadow, hero_card_col,
-    ink_shadow_color, pane_scroll_key, pill, rgba, screentone_shape, section_heading, status_badge,
+    LayoutTier, TY_CARD_TITLE, TY_DISPLAY, TY_EYEBROW, TY_LABEL, TY_MONO, TY_MONO_SM, TY_URL_INPUT,
+    ViewportLayout, action_button, brand_emblem_tile, calm_heading, card_col, hard_shadow,
+    hero_card_col, icon_arrow_right, ink_shadow_color, pane_scroll_key, pill, rgba, screentone_shape, section_heading, status_badge,
     template_palette_rgba8, vscroll_keyed, with_alpha,
 };
 use crate::{OpticalLens, OutlierTab, State};
@@ -63,35 +63,39 @@ fn rounded_rect_svg(x: f32, y: f32, w: f32, h: f32, r: f32) -> String {
     )
 }
 
+/// Height of the site skyline inside a Recent Crawls card.
+const SKYLINE_H: f32 = 24.0;
+
 /// Cold-start archival drafting sheet with conservative crawl defaults and miniature Site Silhouettes.
 pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
-    let grid_line_color = with_alpha(p.line_soft, 0.22);
-    let sea_accent = with_alpha(p.sea, 0.22);
+    // Chart paper stays a whisper: captions sit directly on it, so lines must never cut through text.
+    let grid_minor = with_alpha(p.line, if s.dark { 0.055 } else { 0.035 });
+    let grid_major = with_alpha(p.line, if s.dark { 0.12 } else { 0.075 });
+    let sea_accent = with_alpha(p.sea, if s.dark { 0.20 } else { 0.16 });
 
     let bg_grid = canvas_with(move |size, _| {
         let mut shape = Shape::new();
         let w = size[0];
         let h = size[1];
-        let step = 48.0;
-        let mut x = step;
-        while x < w {
+        let step = 32.0;
+        let line_color = |i: usize| if i.is_multiple_of(4) { grid_major } else { grid_minor };
+        for i in 1..=(w / step) as usize {
+            let x = i as f32 * step;
             shape = shape.stroke_svg(
                 &format!("M {x:.1} 0 L {x:.1} {h:.1}"),
                 1.0,
                 LineCap::Butt,
-                grid_line_color,
+                line_color(i),
             );
-            x += step;
         }
-        let mut y = step;
-        while y < h {
+        for i in 1..=(h / step) as usize {
+            let y = i as f32 * step;
             shape = shape.stroke_svg(
                 &format!("M 0 {y:.1} L {w:.1} {y:.1}"),
                 1.0,
                 LineCap::Butt,
-                grid_line_color,
+                line_color(i),
             );
-            y += step;
         }
         // Subtle horizon sounding wave along the bottom
         shape = shape.stroke_svg(
@@ -125,7 +129,8 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
         .on_press(move |s: &mut State| s.apply_preset(preset))
     };
 
-    let card_w = (vp.width - 40.0).clamp(320.0, 720.0);
+    let card_w = (vp.width - 40.0).clamp(320.0, 760.0);
+    let roomy = card_w >= 560.0;
     let tone_dot = if s.dark {
         with_alpha(p.sea, 0.10)
     } else {
@@ -134,54 +139,71 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
     let connected = !matches!(s.app.cloud_state(), crawl_app_api::CloudConnectionState::OfflineOss);
     let welcome_state = mascot::welcome_state(connected);
     let welcome_resolved = mascot::resolve_slot(GeniusSlotId::Welcome, welcome_state);
-    let cover_size = if vp.width >= 980.0 { 104.0 } else { 86.0 };
+    let cover_size = if vp.width >= 980.0 { 116.0 } else { 86.0 };
     let mut intro_copy = col()
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .gap(8.0)
+        .gap(6.0)
         .child(
             row()
                 .w_full()
+                .pb(4.0)
                 .center_y()
                 .justify_between()
                 .gap(8.0)
                 .child(
                     row()
-                        .gap(10.0)
+                        .gap(12.0)
                         .center_y()
                         .child(brand_emblem_tile(p))
                         .child(
                             text("Start a New Crawl")
-                                .font(TY_BRAND)
+                                .font(TY_DISPLAY)
                                 .color(rgba(p.ink)),
                         ),
                 )
-                .child(
+                .children(roomy.then(|| {
                     el().px(9.0)
                         .py(3.0)
                         .radius(999.0)
                         .fill(rgba(p.gold_soft))
-                        .border(1.5, rgba(p.line))
+                        .border(1.0, with_alpha(p.gold, if s.dark { 0.55 } else { 0.90 }))
                         .child(
                             text("MIT Open Source · Local-First")
                                 .font(TY_EYEBROW)
-                                .color(rgba(p.ink)),
-                        ),
-                ),
+                                .color(rgba(p.ink2)),
+                        )
+                })),
         )
         .child(
-            text("Map any site into templates, true BFS click depth, speed outliers, and compressed root causes. Pick a recent crawl below or enter a URL to start fresh.")
-                .font(type_::BODY)
-                .color(rgba(p.ink2))
+            col()
                 .w_full()
-                .wrap(),
+                .gap(2.0)
+                .child(
+                    text("Map any site into templates, true BFS click depth, speed outliers, and compressed root causes.")
+                        .font(type_::BODY)
+                        .color(rgba(p.ink2))
+                        .w_full()
+                        .wrap(),
+                )
+                .child(
+                    text(if s.silhouettes.is_empty() {
+                        "Enter a URL to start your first crawl."
+                    } else {
+                        "Pick a recent crawl below or enter a URL to start fresh."
+                    })
+                    .font(type_::BODY)
+                    .color(rgba(p.ink2))
+                    .w_full()
+                    .wrap(),
+                ),
         );
     if s.show_mascot {
         intro_copy = intro_copy.child(
             text(welcome_resolved.hint)
-                .font(TY_MONO_SM)
-                .color(rgba(p.sea))
+                .font(type_::LABEL)
+                .color(rgba(p.muted))
                 .w_full()
                 .wrap(),
         );
@@ -204,6 +226,56 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
         intro_header = intro_header.child(plate.key("mascot-cold-start-welcome"));
     }
 
+    let configure_btn = action_button("cold-open-config", "Configure...", false, p)
+        .h(26.0)
+        .on_press(|s: &mut State| s.open_config_modal());
+    let speed_label = text("CRAWL SPEED").font(TY_EYEBROW).color(rgba(p.muted));
+    let mut speed_row = row().w_full().gap(6.0).center_y();
+    if roomy {
+        speed_row = speed_row.child(speed_label.clone().pr(4.0));
+    }
+    speed_row = speed_row
+        .child(preset_chip(CrawlPreset::Conservative))
+        .child(preset_chip(CrawlPreset::Balanced))
+        .child(preset_chip(CrawlPreset::Fast))
+        .child(preset_chip(CrawlPreset::Unlimited));
+    let mut profile_row = row().w_full().gap(10.0).center_y().child(
+        text(s.crawl_config.profile_summary())
+            .font(type_::LABEL)
+            .color(rgba(p.ink2))
+            .grow(1.0)
+            .shrink()
+            .truncate(),
+    );
+    // Wide cards pair Configure with the presets. Narrow cards keep the presets on their own line.
+    if roomy {
+        speed_row = speed_row.child(spacer()).child(configure_btn);
+        profile_row = profile_row.child(
+            text("Polite by default.")
+                .font(type_::LABEL)
+                .color(rgba(p.muted)),
+        );
+    } else {
+        profile_row = profile_row.child(configure_btn);
+    }
+    let speed_panel = col()
+        .key("cold-start-speed-panel")
+        .w_full()
+        .px(14.0)
+        .py(12.0)
+        .gap(10.0)
+        .radius(radius::MD)
+        .fill(rgba(p.sunk))
+        .border(1.0, with_alpha(p.line, if s.dark { 0.20 } else { 0.10 }))
+        .children((!roomy).then_some(speed_label))
+        .child(speed_row)
+        .child(
+            el().w_full()
+                .h(1.0)
+                .fill(with_alpha(p.line, if s.dark { 0.18 } else { 0.10 })),
+        )
+        .child(profile_row);
+
     let launch_card = col()
         .key("cold-start-card")
         .w(card_w)
@@ -221,7 +293,7 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(
-                    text_input(&s.url_input, type_::BODY)
+                    text_input(&s.url_input, TY_URL_INPUT)
                         .single_line()
                         .key("cold-url-input")
                         .label("Target URL")
@@ -229,12 +301,12 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                         .color(rgba(p.ink))
                         .grow(1.0)
                         .shrink()
-                        .h(38.0)
-                        .px(12.0)
-                        .py(9.5)
-                        .radius(radius::SM)
-                        .fill(rgba(p.sunk))
-                        .border(1.5, rgba(p.line_soft))
+                        .h(44.0)
+                        .px(14.0)
+                        .py(13.5)
+                        .radius(radius::MD)
+                        .fill(rgba(p.paper))
+                        .border(1.5, with_alpha(p.line, if s.dark { 0.60 } else { 0.55 }))
                         .focus_border(rgba(p.gold))
                         .on_edit(|s: &mut State| &mut s.url_input)
                         .on_submit(|s: &mut State, _| s.start_or_stop_crawl()),
@@ -246,73 +318,30 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                         true,
                         p,
                     )
-                    .h(38.0)
-                    .px(16.0)
+                    .h(44.0)
+                    .px(20.0)
                     .on_press(|s: &mut State| s.start_or_stop_crawl()),
                 ),
         )
-        .child(
-            col()
-                .w_full()
-                .padding(12.0)
-                .gap(8.0)
-                .radius(radius::SM)
-                .fill(rgba(p.sunk))
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .justify_between()
-                        .child(
-                            text(s.crawl_config.profile_summary())
-                                .font(type_::LABEL)
-                                .color(rgba(p.ink))
-                                .grow(1.0)
-                                .shrink()
-                                .truncate(),
-                        )
-                        .child(
-                            action_button("cold-open-config", "Configure...", false, p)
-                                .h(26.0)
-                                .on_press(|s: &mut State| s.open_config_modal()),
-                        ),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .center_y()
-                        .child(
-                            text("Crawl speed:")
-                                .font(type_::LABEL)
-                                .color(rgba(p.muted)),
-                        )
-                        .child(preset_chip(CrawlPreset::Conservative))
-                        .child(preset_chip(CrawlPreset::Balanced))
-                        .child(preset_chip(CrawlPreset::Fast))
-                        .child(preset_chip(CrawlPreset::Unlimited))
-                        .child(spacer())
-                        .child(
-                            text("Polite by default.")
-                                .font(type_::LABEL)
-                                .color(rgba(p.muted)),
-                        ),
-                ),
-        );
+        .child(speed_panel);
 
     let mut content = col()
         .key("cold-start-content")
         .w(card_w)
-        .gap(16.0)
+        .gap(18.0)
         .child(launch_card);
+    let mut silhouette_rows = 0;
 
     if !s.silhouettes.is_empty() {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let per_row = if vp.is_compact() { 1 } else { 3 };
         let visible: Vec<_> = s.silhouettes.iter().take(6).collect();
+        // One or two saved crawls share the full launch card width instead of leaving a gap.
+        let per_row = if vp.is_compact() { 1 } else { visible.len().clamp(1, 3) };
+        let cell_w = (card_w - 10.0 * (per_row - 1) as f32) / per_row as f32;
+        silhouette_rows = visible.len().div_ceil(per_row);
         let mut grid = col().key("silhouette-row").w_full().gap(10.0);
 
         for (chunk_idx, chunk) in visible.chunks(per_row).enumerate() {
@@ -324,18 +353,30 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                 let ts_short = format_unix_ms_short(sil.started_at_unix_ms);
                 let ts_age = format_relative_unix_ms(sil.started_at_unix_ms, now_ms);
 
-                let mut mini_bars = row().w_full().h(22.0).gap(3.0).center_y();
+                // Site skyline: bars stand on one ground line, scaled to the largest template.
+                let peak = sil
+                    .template_bars
+                    .iter()
+                    .map(|(_, share, _)| *share)
+                    .fold(0.01_f32, f32::max);
+                let mut skyline = row().w_full().h(SKYLINE_H).gap(3.0);
                 for (b_idx, (_name, share, has_err)) in sil.template_bars.iter().enumerate() {
                     let bar_color = if *has_err { rgba(p.coral) } else { rgba(p.sea) };
-                    let bar_h = (7.0 + share * 15.0).clamp(5.0, 22.0);
-                    mini_bars = mini_bars.child(
-                        el().key(format!("sil-bar-{rid}-{b_idx}"))
+                    let bar_h = 5.0 + (share / peak).clamp(0.0, 1.0) * (SKYLINE_H - 5.0);
+                    skyline = skyline.child(
+                        col()
+                            .key(format!("sil-bar-{rid}-{b_idx}"))
                             .grow((*share).max(0.12))
-                            .h(bar_h)
-                            .radius(3.0)
-                            .fill(bar_color),
+                            .h_full()
+                            .justify_end()
+                            .child(el().w_full().h(bar_h).radius(2.0).fill(bar_color)),
                     );
                 }
+                let mini_bars = col().w_full().pt(2.0).pb(2.0).child(skyline).child(
+                    el().w_full()
+                        .h(1.5)
+                        .fill(with_alpha(p.line, if s.dark { 0.40 } else { 0.55 })),
+                );
 
                 let delta_txt = match (sil.pages_delta, sil.errors_delta) {
                     (Some(pd), Some(ed)) if pd != 0 || ed != 0 => {
@@ -351,25 +392,35 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                     _ => None,
                 };
 
+                // Three narrow columns plus a change badge leave room for the short count only.
+                let run_facts = if per_row < 3 {
+                    format!("Run #{rid} · {} pages", sil.total_pages)
+                } else if delta_txt.is_some() {
+                    format!("#{rid} · {}p", sil.total_pages)
+                } else {
+                    format!("#{rid} · {} pages", sil.total_pages)
+                };
                 let mut meta_row = row()
                     .w_full()
                     .center_y()
                     .justify_between()
                     .gap(6.0)
                     .child(
-                        text(format!(
-                            "#{rid} · {}p · {} err",
-                            sil.total_pages, sil.error_pages
-                        ))
-                        .font(TY_MONO_SM)
-                        .color(if sil.error_pages > 0 {
-                            rgba(p.coral)
-                        } else {
-                            rgba(p.muted)
-                        })
-                        .grow(1.0)
-                        .shrink()
-                        .truncate(),
+                        text(run_facts)
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.ink2))
+                            .grow(1.0)
+                            .shrink()
+                            .truncate(),
+                    )
+                    .child(
+                        text(format!("{} err", sil.error_pages))
+                            .font(TY_MONO_SM)
+                            .color(if sil.error_pages > 0 {
+                                rgba(p.coral)
+                            } else {
+                                rgba(p.muted)
+                            }),
                     );
                 if let Some((dtxt, regressed)) = delta_txt {
                     meta_row = meta_row.child(
@@ -391,6 +442,76 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                     );
                 }
 
+                let host_txt = text(host.clone())
+                    .font(TY_CARD_TITLE)
+                    .color(rgba(p.ink))
+                    .grow(1.0)
+                    .shrink()
+                    .truncate();
+                let open_link = row()
+                    .gap(4.0)
+                    .center_y()
+                    .child(
+                        text(if is_current { "Open" } else { "View" })
+                            .font(TY_LABEL)
+                            .color(rgba(p.sea)),
+                    )
+                    .child(icon_arrow_right(11.0, rgba(p.sea)));
+                let when_row = row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(6.0)
+                    .child(
+                        text(format!("{ts_short} · {ts_age}"))
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.muted))
+                            .grow(1.0)
+                            .shrink()
+                            .truncate(),
+                    )
+                    .child(
+                        text(format!("{}ms", sil.avg_response_ms))
+                            .font(TY_MONO_SM)
+                            .color(rgba(p.muted)),
+                    );
+
+                // A lone crawl uses a flat strip, so its skyline stays a thumbnail beside the facts.
+                let body = if per_row == 1 && roomy {
+                    row()
+                        .w_full()
+                        .gap(24.0)
+                        .center_y()
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .gap(5.0)
+                                .child(row().w_full().child(host_txt))
+                                .child(when_row)
+                                .child(meta_row),
+                        )
+                        .child(mini_bars.w(230.0))
+                        .child(open_link)
+                } else {
+                    col()
+                        .w_full()
+                        .gap(5.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .center_y()
+                                .justify_between()
+                                .gap(6.0)
+                                .child(host_txt)
+                                .child(open_link),
+                        )
+                        .child(when_row)
+                        .child(mini_bars)
+                        .child(meta_row)
+                };
+
                 row_cards = row_cards.child(
                     col()
                         .key(format!("silhouette-{rid}"))
@@ -398,17 +519,15 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                         .label(format!("Open crawl {host} Run #{rid}"))
                         .focusable(true)
                         .cursor(Cursor::Pointer)
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .padding(11.0)
-                        .gap(5.0)
-                        .radius(10.0)
+                        .w(cell_w)
+                        .px(14.0)
+                        .py(11.0)
+                        .radius(12.0)
                         .fill(rgba(p.panel))
                         .border(
-                            if is_current { 1.8 } else { 1.0 },
+                            if is_current { 1.5 } else { 1.0 },
                             if is_current {
-                                rgba(p.sea)
+                                with_alpha(p.sea, 0.80)
                             } else {
                                 with_alpha(p.line, if s.dark { 0.30 } else { 0.20 })
                             },
@@ -418,57 +537,7 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                             s.cold_start_mode = false;
                             s.select_run(rid);
                         })
-                        .child(mini_bars)
-                        .child(
-                            row()
-                                .w_full()
-                                .center_y()
-                                .justify_between()
-                                .gap(6.0)
-                                .child(
-                                    text(host)
-                                        .font(TY_LABEL)
-                                        .color(rgba(p.ink))
-                                        .grow(1.0)
-                                        .shrink()
-                                        .truncate(),
-                                )
-                                .child(
-                                    text(if is_current { "Open" } else { "View ->" })
-                                        .font(TY_MONO_SM)
-                                        .color(rgba(p.sea)),
-                                ),
-                        )
-                        .child(
-                            row()
-                                .w_full()
-                                .center_y()
-                                .justify_between()
-                                .gap(6.0)
-                                .child(
-                                    text(format!("{ts_short} · {ts_age}"))
-                                        .font(TY_MONO_SM)
-                                        .color(rgba(p.ink2))
-                                        .grow(1.0)
-                                        .shrink()
-                                        .truncate(),
-                                )
-                                .child(
-                                    text(format!("{}ms", sil.avg_response_ms))
-                                        .font(TY_MONO_SM)
-                                        .color(rgba(p.muted)),
-                                ),
-                        )
-                        .child(meta_row),
-                );
-            }
-            // Keep incomplete trailing row card widths aligned with full 3-column rows.
-            for pad_i in chunk.len()..per_row {
-                row_cards = row_cards.child(
-                    el().key(format!("sil-pad-{chunk_idx}-{pad_i}"))
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0),
+                        .child(body),
                 );
             }
             grid = grid.child(row_cards);
@@ -484,9 +553,19 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                         .center_y()
                         .justify_between()
                         .child(
-                            text("RECENT CRAWLS (click any crawl to inspect)")
-                                .font(TY_EYEBROW)
-                                .color(rgba(p.muted)),
+                            row()
+                                .gap(8.0)
+                                .items_baseline()
+                                .child(
+                                    text("RECENT CRAWLS")
+                                        .font(TY_EYEBROW)
+                                        .color(rgba(p.ink)),
+                                )
+                                .child(
+                                    text("Click any crawl to inspect")
+                                        .font(type_::LABEL)
+                                        .color(rgba(p.muted)),
+                                ),
                         )
                         .child(
                             text(format!("{} saved", s.runs.len()))
@@ -538,6 +617,25 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
         content = content.child(empty_row);
     }
 
+    // Centered when everything fits. Short windows get a scrollable, top-aligned sheet instead,
+    // so the headline and the last crawl row are never cut off.
+    let needed_h = 370.0 + 122.0 * silhouette_rows as f32;
+    let sheet_h = vp.height - 82.0 - vp.shell_pad() * 2.0;
+    let body = if needed_h <= sheet_h {
+        el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .center()
+            .child(content)
+    } else {
+        el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(vscroll_keyed(
+            col()
+                .w_full()
+                .h_full()
+                .child(row().w_full().py(16.0).justify_center().child(content)),
+            "cold-start-scroll",
+            p,
+        ))
+    };
+
     el().key("cold-start-sheet")
         .w_full()
         .grow(1.0)
@@ -546,7 +644,7 @@ pub fn cold_start_view(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
         .fill(rgba(p.paper))
         .border(1.5, rgba(p.line_soft))
         .child(bg_grid)
-        .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(content))
+        .child(body)
 }
 
 /// Primary left-hand Sounding Canvas on Wide/Desktop.

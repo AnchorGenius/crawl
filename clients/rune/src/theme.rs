@@ -15,9 +15,11 @@ pub const BRAND_FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/jetbrains-mono-bold.woff2"),
 ];
 
+/// Font slots resolve by the family name stored inside each file. The bundled JetBrains Mono
+/// registers as `JetBrainsMonoNL NFM`, so that name must lead or text falls back to the system mono.
 pub const BRAND_FAMILIES: (&str, &str) = (
     "Hanken Grotesk, Hanken Grotesk Variable, Inter",
-    "JetBrains Mono, JetBrains Mono Variable, ui-monospace",
+    "JetBrainsMonoNL NFM, JetBrains Mono, JetBrains Mono Variable, ui-monospace",
 );
 
 const CAPTION_FAMILY: Family =
@@ -27,10 +29,14 @@ const CAPTION_FAMILY: Family =
 pub const TY_HERO: TextStyle = TextStyle::new(28.0, 850.0)
     .tracking(-0.7)
     .features("'tnum' 1");
+/// Launchpad headline: the single largest title on the Crawls screen.
+pub const TY_DISPLAY: TextStyle = TextStyle::new(24.0, 800.0).tracking(-0.5);
 pub const TY_PAGE_TITLE: TextStyle = TextStyle::new(20.0, 800.0).tracking(-0.35);
 pub const TY_URL_HERO: TextStyle = TextStyle::new(13.5, 600.0)
     .mono()
     .features("'tnum' 1");
+/// Editable URL field text (regular mono face, so typed addresses stay easy to scan).
+pub const TY_URL_INPUT: TextStyle = TextStyle::new(13.5, 500.0).mono();
 pub const TY_SERP_TITLE: TextStyle = TextStyle::new(15.5, 650.0);
 pub const TY_BRAND: TextStyle = TextStyle::new(16.5, 700.0)
     .family(CAPTION_FAMILY)
@@ -103,13 +109,19 @@ pub fn ink_shadow_color(dark: bool, p: InkwakePalette) -> Color {
     }
 }
 
-/// Signature Inkwake primary button shadow (`#E8B04B` gold in light, `#62C7EA` cyan in dark).
+/// Signature Inkwake primary button shadow (`#E8B04B` gold in light, softened `#62C7EA` cyan in dark).
 pub fn cta_shadow_color(dark: bool, p: InkwakePalette) -> Color {
     if dark {
-        rgba(p.sea)
+        with_alpha(p.sea, 0.55)
     } else {
         rgba(p.gold)
     }
+}
+
+/// Frame around gold/ink primary fills. In dark mode a midnight keyline separates the gold fill
+/// from its cyan shadow; a cyan frame there would vibrate against the gold.
+fn primary_frame_color(dark: bool, p: InkwakePalette) -> Color {
+    if dark { rgba(p.paper) } else { rgba(p.line) }
 }
 
 /// Width reserved beside every vertical scroll viewport (`scrollbar_style(p).strip()`).
@@ -355,13 +367,14 @@ pub fn health_ring_gauge(score: u8, tone: VerdictTone, dark: bool, p: InkwakePal
         VerdictTone::Caution => p.gold,
         VerdictTone::AtRisk => p.coral,
     };
+    // Dark mode keeps rim and track deep: a cyan rim would read as a second data arc.
     let track = if dark {
-        with_alpha(p.line, 0.28)
+        with_alpha(p.line, 0.16)
     } else {
         rgba(p.sunk)
     };
     let fg = rgba(accent);
-    let rim = rgba(p.line);
+    let rim = if dark { rgba(p.paper) } else { rgba(p.line) };
 
     let ring = canvas_with(move |size, _| {
         let mut shape = Shape::new();
@@ -417,16 +430,41 @@ pub fn health_ring_gauge(score: u8, tone: VerdictTone, dark: bool, p: InkwakePal
 /// - `primary = true`: Hero CTA with bold fill + `3px 3px 0` gold/cyan hard shadow (use at most 1 per view!).
 /// - `primary = false`: Calm flat secondary button with soft `1px` border and zero hard shadow.
 pub fn action_button(key: &'static str, label: &str, primary: bool, p: InkwakePalette) -> El {
+    action_button_shell(key, label, primary, p).child(
+        text(label)
+            .font(TY_LABEL)
+            .color(action_button_fg(primary, p)),
+    )
+}
+
+/// [`action_button`] with a leading stroke icon. `glyph` receives the resolved label color.
+pub fn icon_action_button(
+    key: &'static str,
+    glyph: impl FnOnce(Color) -> El,
+    label: &str,
+    primary: bool,
+    p: InkwakePalette,
+) -> El {
+    let fg = action_button_fg(primary, p);
+    action_button_shell(key, label, primary, p).child(
+        row()
+            .gap(5.0)
+            .center_y()
+            .child(glyph(fg))
+            .child(text(label).font(TY_LABEL).color(fg)),
+    )
+}
+
+fn action_button_fg(primary: bool, p: InkwakePalette) -> Color {
+    if primary { rgba(p.primary_fg) } else { rgba(p.ink2) }
+}
+
+fn action_button_shell(key: &'static str, label: &str, primary: bool, p: InkwakePalette) -> El {
     let dark = is_dark_palette(p);
     let bg = if primary {
         rgba(p.primary_bg)
     } else {
         rgba(p.panel)
-    };
-    let fg = if primary {
-        rgba(p.primary_fg)
-    } else {
-        rgba(p.ink2)
     };
     let mut b = el()
         .key(key)
@@ -443,7 +481,7 @@ pub fn action_button(key: &'static str, label: &str, primary: bool, p: InkwakePa
         .border(
             if primary { 1.5 } else { 1.0 },
             if primary {
-                rgba(p.line)
+                primary_frame_color(dark, p)
             } else {
                 with_alpha(p.line, if dark { 0.34 } else { 0.22 })
             },
@@ -452,8 +490,7 @@ pub fn action_button(key: &'static str, label: &str, primary: bool, p: InkwakePa
             bg.brightness(1.12)
         } else {
             rgba(p.sunk)
-        })
-        .child(text(label).font(TY_LABEL).color(fg));
+        });
     if primary {
         b = b.box_shadow(hard_shadow(3.0, 3.0, cta_shadow_color(dark, p)));
     }
@@ -527,7 +564,7 @@ pub fn hero_pill(key: impl Into<String>, label: &str, active: bool, p: InkwakePa
         .border(
             if active { 1.5 } else { 1.0 },
             if active {
-                rgba(p.line)
+                primary_frame_color(dark, p)
             } else {
                 with_alpha(p.line, if dark { 0.34 } else { 0.22 })
             },
@@ -554,11 +591,11 @@ pub fn hero_pill(key: impl Into<String>, label: &str, active: bool, p: InkwakePa
 
 pub fn status_badge(code: u16, hops: usize, p: InkwakePalette) -> El {
     let (bg, fg, border_c) = if code >= 400 || code == 0 {
-        (rgba(p.coral_soft), rgba(p.coral), rgba(p.coral))
+        (rgba(p.coral_soft), rgba(p.coral), with_alpha(p.coral, 0.70))
     } else if hops > 0 || (300..400).contains(&code) {
-        (rgba(p.warn_soft), rgba(p.warn), rgba(p.warn))
+        (rgba(p.warn_soft), rgba(p.warn), with_alpha(p.warn, 0.70))
     } else {
-        (rgba(p.good_soft), rgba(p.good), rgba(p.good))
+        (rgba(p.good_soft), rgba(p.good), with_alpha(p.good, 0.60))
     };
     let label = if code == 0 {
         "ERR".to_owned()
@@ -833,6 +870,51 @@ pub fn icon_chevron_right(size: f32, color: Color) -> El {
         Shape::new().stroke_svg(&path, sw, LineCap::Round, color)
     })
     .size(size, size)
+}
+
+/// Shared 16x16 viewBox polyline stroke for the small control glyphs below.
+fn stroke_glyph(size: f32, color: Color, weight: f32, lines: &'static [&'static [[f32; 2]]]) -> El {
+    canvas_with(move |bounds, _| {
+        let s = bounds[0].min(bounds[1]) / 16.0;
+        let sw = (weight * s).max(1.1);
+        let mut shape = Shape::new();
+        for line in lines {
+            let path = line
+                .iter()
+                .enumerate()
+                .map(|(i, [x, y])| {
+                    let cmd = if i == 0 { "M" } else { "L" };
+                    format!("{cmd} {:.2} {:.2}", x * s, y * s)
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            shape = shape.stroke_svg(&path, sw, LineCap::Round, color);
+        }
+        shape
+    })
+    .size(size, size)
+}
+
+/// Disclosure chevron: points up while the drawer is closed (it opens upward), down once open.
+pub fn icon_drawer_chevron(size: f32, open: bool, color: Color) -> El {
+    const UP: &[&[[f32; 2]]] = &[&[[3.6, 10.2], [8.0, 5.8], [12.4, 10.2]]];
+    const DOWN: &[&[[f32; 2]]] = &[&[[3.6, 5.8], [8.0, 10.2], [12.4, 5.8]]];
+    stroke_glyph(size, color, 1.8, if open { DOWN } else { UP })
+}
+
+/// Close cross for tabs.
+pub fn icon_close(size: f32, color: Color) -> El {
+    const CROSS: &[&[[f32; 2]]] = &[&[[4.2, 4.2], [11.8, 11.8]], &[[11.8, 4.2], [4.2, 11.8]]];
+    stroke_glyph(size, color, 1.7, CROSS)
+}
+
+/// Two-pane frame for Split View.
+pub fn icon_split(size: f32, color: Color) -> El {
+    const PANES: &[&[[f32; 2]]] = &[
+        &[[2.2, 3.2], [13.8, 3.2], [13.8, 12.8], [2.2, 12.8], [2.2, 3.2]],
+        &[[8.0, 3.2], [8.0, 12.8]],
+    ];
+    stroke_glyph(size, color, 1.5, PANES)
 }
 
 /// Crisp GPU stroke Chain-Link icon for inline linked-content badges.

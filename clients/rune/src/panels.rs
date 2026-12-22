@@ -19,8 +19,8 @@ use crate::theme::{
     LayoutTier, SCROLLBAR_GUTTER, TY_BRAND, TY_CARD_TITLE, TY_EYEBROW, TY_HERO, TY_LABEL,
     TY_MONO_SM, ViewportLayout, action_button, brand_emblem_tile, calm_heading, card_col,
     contract_meter, cta_shadow_color, glint_dot, hard_shadow, health_ring_gauge, hero_card_col,
-    icon_arrow_left, icon_arrow_right, icon_arrow_up, icon_chevron_right, icon_home,
-    ink_shadow_color, pane_scroll_key, pill, rgba, screentone_shape, section_heading, status_badge,
+    icon_action_button, icon_arrow_left, icon_arrow_right, icon_arrow_up, icon_chevron_right,
+    icon_close, icon_drawer_chevron, icon_home, icon_split, ink_shadow_color, pane_scroll_key, pill, rgba, screentone_shape, section_heading, status_badge,
     verdict_tone_colors, vscroll, vscroll_keyed, with_alpha,
 };
 use crate::{OpticalLens, State, UnlockIntent};
@@ -69,11 +69,11 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
             .label(lbl)
             .focusable(true)
             .cursor(Cursor::Pointer)
-            .h(30.0)
-            .px(if vp.is_compact() { 9.0 } else { 11.0 })
+            .h(32.0)
+            .px(if vp.is_compact() { 9.0 } else { 12.0 })
             .center()
             .radius(8.0)
-            .border(1.5, btn_border)
+            .border(1.0, btn_border)
             .hover_fill(btn_hover)
             .child(text(lbl).font(TY_LABEL).color(rgba(cream)))
     };
@@ -146,17 +146,18 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
         .label(cloud_label.as_str())
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .h(30.0)
-        .px(11.0)
+        .h(32.0)
+        .px(12.0)
         .center()
         .radius(999.0)
         .fill(cloud_bg)
-        .border(1.5, cloud_border)
+        .border(1.0, cloud_border)
         .hover_fill(with_alpha(p.gold, 0.30))
         .on_press(|s: &mut State| s.open_connect_modal(UnlockIntent::General))
         .child(text(cloud_label).font(TY_LABEL).color(cloud_fg));
 
-    let border_col = if s.dark { rgba(p.line) } else { rgba(p.gold) };
+    // One gold keyline in both themes: cyan stays reserved for focal cards and links.
+    let border_col = with_alpha(p.gold, if s.dark { 0.72 } else { 1.0 });
     let is_cold = s.cold_start_mode || s.active_run_id.is_none();
 
     if is_cold {
@@ -166,20 +167,24 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
             .grow(1.0)
             .shrink()
             .min_w(0.0)
-            .child(
+            .children((vp.width >= 520.0).then(|| {
                 text("Crawls & Launchpad")
                     .font(TY_LABEL)
                     .color(rgba(mist))
-                    .truncate(),
-            );
+                    .truncate()
+            }));
         if let Some(run) = s.active_run() {
-            let host = short_host_label(&run.start_url);
+            let return_lbl = if vp.width >= 640.0 {
+                let host = short_host_label(&run.start_url);
+                center_hub = center_hub.child(el().w(1.0).h(18.0).fill(btn_border));
+                format!("Return to {host} · Run #{} ->", run.id)
+            } else {
+                format!("Run #{} ->", run.id)
+            };
             center_hub = center_hub.child(
-                nav_ctrl_btn(
-                    "return-active-crawl-btn",
-                    &format!("Return to {host} · Run #{} ->", run.id),
-                )
-                .on_press(|s: &mut State| s.return_to_active_crawl()),
+                nav_ctrl_btn("return-active-crawl-btn", &return_lbl)
+                    .fill(pill_bg)
+                    .on_press(|s: &mut State| s.return_to_active_crawl()),
             );
         }
         return row()
@@ -202,6 +207,15 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
+    // A finished run with broken pages shows both facts: green status plus a coral error count.
+    // The connected cloud button is wider, so it needs more room before the extra badge fits.
+    let cloud_connected = !matches!(s.app.cloud_state(), CloudConnectionState::OfflineOss);
+    let show_error_badge = vp.width >= if cloud_connected { 1400.0 } else { 1200.0 };
+    let error_pages = if s.is_viewing_running_crawl() || s.running {
+        0
+    } else {
+        s.sounding.verdict.status_4xx_5xx
+    };
     let (host_lbl, run_meta, status_dot, status_txt) = if s.is_viewing_running_crawl() {
         let live = &s.live_crawl;
         let run_id = live.run_id.or(s.active_run_id).unwrap_or(0);
@@ -227,7 +241,7 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
         };
         let dot = if s.running {
             rgba(p.gold)
-        } else if s.sounding.verdict.status_4xx_5xx > 0 {
+        } else if error_pages > 0 && !show_error_badge {
             rgba(p.coral)
         } else {
             rgba(good_bright)
@@ -323,6 +337,22 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                 ),
         );
     }
+    if show_error_badge && error_pages > 0 {
+        let coral_bright = Rgba8::rgb(0xFF, 0x8E, 0x7A);
+        let plural = if error_pages == 1 { "" } else { "s" };
+        active_pill = active_pill.child(
+            el().h(20.0)
+                .px(7.5)
+                .center()
+                .radius(4.0)
+                .fill(with_alpha(coral_bright, 0.18))
+                .child(
+                    text(format!("{error_pages} error{plural}"))
+                        .font(TY_EYEBROW)
+                        .color(rgba(coral_bright)),
+                ),
+        );
+    }
 
     let cta_bg = if s.running {
         rgba(p.coral)
@@ -415,7 +445,7 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
     }
 }
 
-/// Quiet Tier-3 Workspace Tab Bar directly under the Navy Brand Header.
+/// Quiet Tier-2 Workspace Tab Bar directly under the Navy Brand Header.
 /// Supports pinned Overview + closable Template/Page tabs + Split View controls.
 pub fn workspace_tab_bar(
     s: &State,
@@ -568,9 +598,7 @@ pub fn workspace_tab_bar(
             .gap(5.5)
             .center_y()
             .radius(6.0)
-            .fill(if is_focused {
-                rgba(p.paper)
-            } else if is_visible {
+            .fill(if is_focused || is_visible {
                 rgba(p.panel)
             } else {
                 Color::TRANSPARENT
@@ -636,7 +664,7 @@ pub fn workspace_tab_bar(
             .child(el().size(6.0, 6.0).radius(3.0).fill(rgba(dot_rgb)))
             .child(
                 text(title_str)
-                    .font(if is_focused { TY_LABEL } else { TY_MONO_SM })
+                    .font(TY_LABEL)
                     .color(if is_focused {
                         rgba(p.ink)
                     } else if is_visible {
@@ -657,12 +685,12 @@ pub fn workspace_tab_bar(
                     .label("Close tab")
                     .focusable(true)
                     .cursor(Cursor::Pointer)
-                    .px(3.5)
-                    .py(0.5)
+                    .size(16.0, 16.0)
+                    .center()
                     .radius(4.0)
                     .hover_fill(rgba(p.coral_soft))
                     .on_press(move |s: &mut State| s.close_tab(tid))
-                    .child(text("x").font(TY_MONO_SM).color(rgba(p.muted))),
+                    .child(icon_close(10.0, rgba(p.muted))),
             );
         }
 
@@ -726,7 +754,7 @@ pub fn workspace_tab_bar(
                 );
         } else {
             right = right.child(
-                action_button("ws-split-toggle", "|| Split", false, p)
+                icon_action_button("ws-split-toggle", |c| icon_split(12.0, c), "Split", false, p)
                     .h(24.0)
                     .px(8.5)
                     .on_press(|s: &mut State| s.toggle_split()),
@@ -1202,7 +1230,7 @@ pub fn crawl_config_ribbon(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
                 .py(3.0)
                 .radius(6.0)
                 .fill(rgba(accent_soft))
-                .border(1.0, rgba(accent_rgb))
+                .border(1.0, with_alpha(accent_rgb, 0.55))
                 .child(
                     text(mode_badge_txt)
                         .font(TY_EYEBROW)
@@ -1273,16 +1301,25 @@ pub fn crawl_config_ribbon(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
             )
     };
 
-    let speed_controls = row()
-        .gap(4.0)
+    // One recessed track makes the three presets read as a single choice.
+    let speed_track = row()
+        .gap(2.0)
         .center_y()
-        .child(text("CRAWL SPEED").font(TY_EYEBROW).color(rgba(p.muted)))
+        .padding(2.0)
+        .radius(7.0)
+        .fill(with_alpha(p.line, if s.dark { 0.10 } else { 0.06 }))
         .child(quick_preset(CrawlPreset::Conservative, "Safe"))
         .child(quick_preset(CrawlPreset::Balanced, "Balanced"))
-        .child(quick_preset(CrawlPreset::Fast, "Fast"))
+        .child(quick_preset(CrawlPreset::Fast, "Fast"));
+
+    let speed_controls = row()
+        .gap(8.0)
+        .center_y()
+        .child(text("CRAWL SPEED").font(TY_EYEBROW).color(rgba(p.muted)))
+        .child(speed_track)
         .child(
             action_button("open-config-modal", "Configure...", false, p)
-                .h(23.0)
+                .h(26.0)
                 .px(9.0)
                 .on_press(|s: &mut State| s.open_config_modal()),
         );
@@ -1295,7 +1332,7 @@ pub fn crawl_config_ribbon(s: &State, p: InkwakePalette, vp: ViewportLayout) -> 
             .key("crawl-config-ribbon")
             .w_full()
             .px(11.0)
-            .py(5.0)
+            .py(3.5)
             .gap(10.0)
             .center_y()
             .justify_between()
@@ -3343,7 +3380,7 @@ pub fn optical_bezel(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
         .key("optical-lenses")
         .gap(4.0)
         .center_y()
-        .child(text("LENS").font(type_::LABEL).color(rgba(p.muted)))
+        .child(text("LENS").font(TY_EYEBROW).color(rgba(p.muted)).pr(4.0))
         .child(lens_btn("lens-structure", "Structure", OpticalLens::Structure, p.sea, p.sea_soft))
         .child(lens_btn("lens-hydration", "Hydration", OpticalLens::Hydration, p.sea, p.sea_soft))
         .child(lens_btn("lens-flow", "Flow", OpticalLens::Flow, p.sea, p.sea_soft))
@@ -3354,7 +3391,7 @@ pub fn optical_bezel(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
         .key("living-timeline")
         .gap(4.0)
         .center_y()
-        .child(text("RUNS").font(type_::LABEL).color(rgba(p.muted)));
+        .child(text("RUNS").font(TY_EYEBROW).color(rgba(p.muted)).pr(4.0));
 
     for run in s.runs.iter().take(3).rev() {
         let rid = run.id;
@@ -3386,20 +3423,28 @@ pub fn optical_bezel(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
         );
     }
 
-    let ledger_lbl = if s.ledger_open {
-        format!("v Ledger ({})", s.slice.total_matching)
-    } else {
-        format!("^ Ledger ({})", s.slice.total_matching)
-    };
+    let ledger_open = s.ledger_open;
+    let ledger_lbl = format!("Ledger ({})", s.slice.total_matching);
     let right_tools = row()
         .gap(6.0)
         .center_y()
         .child(timeline)
         .child(
-            action_button("toggle-ledger-btn", &ledger_lbl, s.ledger_open, p)
-                .h(26.0)
-                .px(8.0)
-                .on_press(|s: &mut State| s.ledger_open = !s.ledger_open),
+            el().w(1.0)
+                .h(16.0)
+                .fill(with_alpha(p.line, if s.dark { 0.28 } else { 0.18 })),
+        )
+        .child(
+            icon_action_button(
+                "toggle-ledger-btn",
+                move |c| icon_drawer_chevron(11.0, ledger_open, c),
+                &ledger_lbl,
+                ledger_open,
+                p,
+            )
+            .h(26.0)
+            .px(9.0)
+            .on_press(|s: &mut State| s.ledger_open = !s.ledger_open),
         )
         .child(
             action_button(
@@ -3934,12 +3979,15 @@ pub fn status_area_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
     };
 
     let unread = s.activity.unread_count;
-    let act_count_lbl = if s.activity_drawer_open {
-        format!("v Activity ({})", s.activity.len())
-    } else if unread > 0 {
-        format!("^ Activity ({unread} new)")
+    let act_count_lbl = if unread > 0 && !s.activity_drawer_open {
+        format!("Activity ({unread} new)")
     } else {
-        format!("^ Activity ({})", s.activity.len())
+        format!("Activity ({})", s.activity.len())
+    };
+    let act_fg = if unread > 0 && !s.activity_drawer_open {
+        rgba(p.sea)
+    } else {
+        rgba(p.muted)
     };
 
     let mut left_btn = row()
@@ -3988,24 +4036,20 @@ pub fn status_area_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
     }
 
     left_btn = left_btn.child(
-        el().px(6.5)
-            .py(1.5)
-            .radius(4.0)
+        row()
+            .h(20.0)
+            .px(7.0)
+            .gap(5.0)
+            .center_y()
+            .radius(5.0)
             .fill(if unread > 0 && !s.activity_drawer_open {
                 rgba(p.sea_soft)
             } else {
                 rgba(p.paper)
             })
             .border(1.0, with_alpha(p.line, if s.dark { 0.24 } else { 0.14 }))
-            .child(
-                text(act_count_lbl)
-                    .font(TY_MONO_SM)
-                    .color(if unread > 0 && !s.activity_drawer_open {
-                        rgba(p.sea)
-                    } else {
-                        rgba(p.muted)
-                    }),
-            ),
+            .child(icon_drawer_chevron(10.0, s.activity_drawer_open, act_fg))
+            .child(text(act_count_lbl).font(TY_MONO_SM).color(act_fg)),
     );
 
     let settings_btn = el()
@@ -4014,7 +4058,7 @@ pub fn status_area_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
         .label("Open Settings and Appearance")
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .h(22.0)
+        .h(20.0)
         .px(8.0)
         .center()
         .radius(5.0)

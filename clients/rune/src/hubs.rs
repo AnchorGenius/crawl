@@ -91,46 +91,56 @@ pub fn crawl_section_switcher(
         .any(|c| c.severity == IssueSeverity::Warning);
 
     let compact = vp.width < 880.0;
-    let nav_pill = |key: &'static str,
-                    label: String,
-                    active: bool,
-                    accent: Rgba8,
-                    soft: Rgba8,
-                    warm_idle: bool| {
-        let fill = if active {
-            rgba(soft)
-        } else if warm_idle {
-            with_alpha(accent, if s.dark { 0.14 } else { 0.10 })
-        } else {
-            Color::TRANSPARENT
+    // Tier 3 reads as underlined text tabs, so it never competes with the boxed workspace tabs above.
+    let nav_tab = |key: &'static str,
+                   name: String,
+                   count: Option<usize>,
+                   active: bool,
+                   accent: Rgba8,
+                   warm: Option<Rgba8>| {
+        let label = match count {
+            Some(n) => format!("{name} ({n})"),
+            None => name.clone(),
         };
-        let border = if active {
-            with_alpha(accent, if s.dark { 0.85 } else { 0.65 })
-        } else if warm_idle {
-            with_alpha(accent, if s.dark { 0.50 } else { 0.42 })
-        } else {
-            Color::TRANSPARENT
-        };
-        let fg = if active {
-            rgba(p.ink)
-        } else if warm_idle {
-            rgba(accent)
-        } else {
-            rgba(p.ink2)
-        };
-        el().key(key)
+        let mut tab = row()
+            .key(key)
             .role("button")
-            .label(label.as_str())
+            .label(label)
             .focusable(true)
             .cursor(Cursor::Pointer)
-            .h(23.0)
-            .px(if compact { 7.5 } else { 9.5 })
-            .center()
-            .radius(999.0)
-            .fill(fill)
-            .border(1.0, border)
-            .hover_fill(if active { rgba(soft) } else { rgba(p.panel) })
-            .child(text(label).font(TY_LABEL).color(fg).truncate())
+            .h(31.0)
+            .px(if compact { 6.0 } else { 10.0 })
+            .gap(if compact { 4.0 } else { 6.0 })
+            .center_y()
+            .border_sides(
+                [0.0, 0.0, 2.5, 0.0],
+                if active { rgba(accent) } else { Color::TRANSPARENT },
+            )
+            .hover_fill(with_alpha(p.sea, if s.dark { 0.14 } else { 0.08 }))
+            .child(
+                text(name)
+                    .font(TY_LABEL)
+                    .color(if active { rgba(p.ink) } else { rgba(p.ink2) })
+                    .truncate(),
+            );
+        if let Some(n) = count {
+            tab = tab.child(
+                el().px(if compact { 4.0 } else { 5.5 })
+                    .h(16.0)
+                    .center()
+                    .radius(999.0)
+                    .fill(match warm {
+                        Some(soft) => rgba(soft),
+                        None => with_alpha(p.line, if s.dark { 0.16 } else { 0.08 }),
+                    })
+                    .child(text(n.to_string()).font(TY_MONO_SM).color(if warm.is_some() {
+                        rgba(accent)
+                    } else {
+                        rgba(p.muted)
+                    })),
+            );
+        }
+        tab
     };
 
     let (issues_accent, issues_soft) = if has_critical {
@@ -159,111 +169,83 @@ pub fn crawl_section_switcher(
 
     let nav_strip = row()
         .key("crawl-section-nav-strip")
-        .gap(if compact { 3.0 } else { 5.0 })
+        .gap(if compact { 1.0 } else { 4.0 })
         .center_y()
         .grow(1.0)
         .shrink()
         .min_w(0.0)
         .child(
-            nav_pill(
-                "nav-sec-summary",
-                summary_label,
-                is_summary,
-                p.sea,
-                p.sea_soft,
-                false,
-            )
+            nav_tab("nav-sec-summary", summary_label, None, is_summary, p.sea, None)
             .on_press(move |s: &mut State| {
                 s.navigate_crumb_in_pane(pane, WorkspaceRoute::Overview);
             }),
         )
         .child(
-            nav_pill(
-                "nav-sec-arch",
-                arch_label,
-                is_arch,
-                p.sea,
-                p.sea_soft,
-                false,
-            )
+            nav_tab("nav-sec-arch", arch_label, None, is_arch, p.sea, None)
             .on_press(move |s: &mut State| {
                 s.open_hub_in_pane(pane, CrawlHub::Architecture, None, OpenHint::ReplacePane);
             }),
         )
         .child(
-            nav_pill(
+            nav_tab(
                 "nav-sec-templates",
-                format!("Templates ({tpl_count})"),
+                "Templates".to_owned(),
+                Some(tpl_count),
                 is_templates,
                 p.sea,
-                p.sea_soft,
-                false,
+                None,
             )
             .on_press(move |s: &mut State| {
                 s.open_hub_in_pane(pane, CrawlHub::Templates, None, OpenHint::ReplacePane);
             }),
         )
         .child(
-            nav_pill(
+            nav_tab(
                 "nav-sec-issues",
-                format!("Issues ({cause_count})"),
+                "Issues".to_owned(),
+                Some(cause_count),
                 is_issues,
                 issues_accent,
-                issues_soft,
-                has_critical || has_warning,
+                (has_critical || has_warning).then_some(issues_soft),
             )
             .on_press(move |s: &mut State| {
                 s.open_hub_in_pane(pane, CrawlHub::Issues, None, OpenHint::ReplacePane);
             }),
         )
         .child(
-            nav_pill(
-                "nav-sec-outliers",
-                "Outliers".to_owned(),
-                is_outliers,
-                p.sea,
-                p.sea_soft,
-                false,
-            )
+            nav_tab("nav-sec-outliers", "Outliers".to_owned(), None, is_outliers, p.sea, None)
             .on_press(move |s: &mut State| {
                 s.open_hub_in_pane(pane, CrawlHub::Outliers, None, OpenHint::ReplacePane);
             }),
         )
         .child(
-            nav_pill(
-                "nav-sec-signals",
-                signals_label,
-                is_signals,
-                p.sea,
-                p.sea_soft,
-                false,
-            )
+            nav_tab("nav-sec-signals", signals_label, None, is_signals, p.sea, None)
             .on_press(move |s: &mut State| {
                 s.open_hub_in_pane(pane, CrawlHub::Signals, None, OpenHint::ReplacePane);
             }),
         )
         .child(
-            nav_pill(
+            nav_tab(
                 "nav-sec-ledger",
-                format!("All URLs ({total_urls})"),
+                "All URLs".to_owned(),
+                Some(total_urls),
                 is_ledger,
                 p.gold,
-                p.gold_soft,
-                false,
+                None,
             )
             .on_press(|s: &mut State| {
                 s.open_scoped_ledger(None, None);
             }),
         );
 
-    let bar_bg = with_alpha(p.sunk, if s.dark { 0.62 } else { 0.72 });
+    let bar_bg = with_alpha(p.panel, if s.dark { 0.42 } else { 0.80 });
     let bar_border = with_alpha(p.line, if s.dark { 0.24 } else { 0.14 });
 
     row()
         .key("crawl-section-switcher")
         .w_full()
         .h(32.0)
-        .px(14.0)
+        .px(if compact { 8.0 } else { 14.0 })
         .gap(8.0)
         .center_y()
         .justify_between()
