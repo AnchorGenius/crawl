@@ -1025,7 +1025,12 @@ pub fn build_sounding_report(
                 sample_page_ids: fi.page_indices.iter().take(5).map(|&i| pages[i].id).collect(),
             })
             .collect();
-        anomaly_buckets.sort_by(|a, b| a.severity.cmp(&b.severity).then_with(|| b.count.cmp(&a.count)));
+        anomaly_buckets.sort_by(|a, b| {
+            a.severity
+                .cmp(&b.severity)
+                .then_with(|| b.count.cmp(&a.count))
+                .then_with(|| a.code.cmp(&b.code))
+        });
 
         // Convert each folded template fault into a compressed RootCause.
         for (code, fi) in folded {
@@ -1243,6 +1248,8 @@ pub fn build_sounding_report(
         b.suggested_links
             .cmp(&a.suggested_links)
             .then_with(|| b.gsc_clicks_28d.cmp(&a.gsc_clicks_28d))
+            .then_with(|| a.target_template.cmp(&b.target_template))
+            .then_with(|| a.target_url.cmp(&b.target_url))
     });
 
     for (tpl_id, (count, clicks, sample_urls, sample_page_ids)) in cannib_by_tpl {
@@ -1624,6 +1631,8 @@ pub fn build_sounding_report(
             .cmp(&b.from_depth)
             .then_with(|| a.to_depth.cmp(&b.to_depth))
             .then_with(|| b.pages_count.cmp(&a.pages_count))
+            .then_with(|| a.from_template.cmp(&b.from_template))
+            .then_with(|| a.to_template.cmp(&b.to_template))
     });
 
     // 8. Real TTFB latency histogram + p50/p95 & Content Word-Depth breakdown.
@@ -1772,7 +1781,8 @@ fn build_link_corridors(
     let mut stmt = conn.prepare(
         "SELECT source_page_id, target_url, anchor_text
          FROM links
-         WHERE run_id = ?1 AND is_internal = 1",
+         WHERE run_id = ?1 AND is_internal = 1
+         ORDER BY id ASC",
     )?;
     let mut agg: HashMap<(String, String), (usize, String, bool)> = HashMap::new();
     let rows = stmt.query_map(params![run_id], |r| {
@@ -1819,7 +1829,12 @@ fn build_link_corridors(
             }
         })
         .collect();
-    corridors.sort_by_key(|a| std::cmp::Reverse(a.link_count));
+    corridors.sort_by(|a, b| {
+        b.link_count
+            .cmp(&a.link_count)
+            .then_with(|| a.from_template.cmp(&b.from_template))
+            .then_with(|| a.to_template.cmp(&b.to_template))
+    });
     corridors.truncate(18);
     Ok(corridors)
 }
@@ -1970,7 +1985,11 @@ pub fn build_run_silhouettes(conn: &Connection) -> Result<Vec<RunSilhouette>, St
             .into_iter()
             .map(|(k, (c, has_err))| (k, if total > 0 { c as f32 / total as f32 } else { 0.0 }, has_err))
             .collect();
-        bars.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        bars.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
         bars.truncate(5);
         out.push(RunSilhouette {
             run_id,

@@ -35,7 +35,8 @@
             cargoBuildFlags = [ "-p" "crawl-cli" ];
             cargoTestFlags = [ "--workspace" ];
             nativeBuildInputs = [ pkgs.pkg-config ];
-            buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.openssl ];
+            buildInputs = [ pkgs.sqlite pkgs.zlib ]
+              ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.openssl ];
             meta = with pkgs.lib; {
               description = "Open-source local-first SEO crawler and AnchorGenius Cloud sync CLI";
               homepage = "https://anchorgenius.com/crawl";
@@ -48,6 +49,7 @@
             pname = "ag-crawl-rune";
             version = "0.3.0";
             src = self;
+            cargoRoot = "clients/rune";
             buildAndTestSubdir = "clients/rune";
             cargoLock = {
               lockFile = ./clients/rune/Cargo.lock;
@@ -55,12 +57,33 @@
                 "rune-0.0.1" = "sha256-ujopTM+VK/6kUEupEqzVUA0I2KIWFG+JejqomKvAz/k=";
               };
             };
+            prePatch = ''
+              # importCargoLock vendors git workspace crates under <name>-<ver>, so
+              # cross-crate relative paths in upstream rune crates cannot resolve directly.
+              # 1) Stage rune-render WGSL shaders into rune-paint's supported shaders/ dir.
+              for paint_dir in "$cargoDepsCopy"/rune-paint-*; do
+                for render_dir in "$cargoDepsCopy"/rune-render-*; do
+                  if [ -d "$paint_dir" ] && [ -d "$render_dir/src/shaders" ]; then
+                    mkdir -p "$paint_dir/shaders"
+                    cp -f "$render_dir"/src/shaders/*.wgsl "$paint_dir/shaders/"
+                  fi
+                done
+              done
+              # 2) Expose rune/assets (without a duplicate Cargo.toml) for rune-text default fonts.
+              for rune_dir in "$cargoDepsCopy"/rune-[0-9]*; do
+                if [ -d "$rune_dir/assets" ]; then
+                  mkdir -p "$cargoDepsCopy/rune"
+                  ln -sfn "../$(basename "$rune_dir")/assets" "$cargoDepsCopy/rune/assets"
+                fi
+              done
+            '';
             nativeBuildInputs = [
               pkgs.pkg-config
               pkgs.cmake
               pkgs.makeWrapper
             ];
-            buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux ([ pkgs.openssl ] ++ runtimeLibs);
+            buildInputs = [ pkgs.sqlite pkgs.zlib ]
+              ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux ([ pkgs.openssl ] ++ runtimeLibs);
             postInstall = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
               mkdir -p "$out/share/applications" \
                        "$out/share/icons/hicolor/scalable/apps" \

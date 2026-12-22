@@ -510,7 +510,7 @@ mod tests {
         let fake_chrome = dir.join("fake-chrome.sh");
         write_fake_chrome(
             &fake_chrome,
-            r#"#!/usr/bin/env sh
+            r#"#!/bin/sh
 out=""
 mode=""
 for arg in "$@"; do
@@ -549,7 +549,7 @@ exit 0
         let bad_chrome = dir.join("bad-chrome.sh");
         write_fake_chrome(
             &bad_chrome,
-            r#"#!/usr/bin/env sh
+            r#"#!/bin/sh
 for arg in "$@"; do
   case "$arg" in
     --print-to-pdf=*) out="${arg#--print-to-pdf=}" ;;
@@ -584,7 +584,7 @@ exit 0
         let log_file = dir.join("args.log");
         let fake_chrome = dir.join("fake-chrome.sh");
         let script = format!(
-            r#"#!/usr/bin/env sh
+            r#"#!/bin/sh
 log="{}"
 : > "$log"
 out=""
@@ -671,7 +671,7 @@ exit 0
         let calls_file = dir.join("calls.log");
         let fake_chrome = dir.join("fake-chrome.sh");
         let script = format!(
-            r#"#!/usr/bin/env sh
+            r#"#!/bin/sh
 calls="{}"
 has_no_sandbox=0
 out=""
@@ -723,7 +723,7 @@ exit 0
 
         // Fake Chrome exits 0 without writing any staging PDF
         let noop_chrome = dir.join("noop-chrome.sh");
-        write_fake_chrome(&noop_chrome, "#!/usr/bin/env sh\nexit 0\n");
+        write_fake_chrome(&noop_chrome, "#!/bin/sh\nexit 0\n");
 
         let err = render_report_pdf_internal(
             &noop_chrome,
@@ -750,7 +750,7 @@ exit 0
         let staged_path_log = dir.join("staged.log");
         let hung_chrome = dir.join("hung-chrome.sh");
         let script = format!(
-            r#"#!/usr/bin/env sh
+            r#"#!/bin/sh
 for arg in "$@"; do
   case "$arg" in
     --print-to-pdf=*) printf '%s\n' "${{arg#--print-to-pdf=}}" > "{}" ;;

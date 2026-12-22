@@ -3961,4 +3961,58 @@ mod tests {
             vec!["https://fast.test/b", "https://fast.test/a", "https://fast.test/"]
         );
     }
+
+    #[test]
+    fn corridors_sort_deterministically_on_equal_link_counts() {
+        let mut store = CrawlStore::open_in_memory().expect("open");
+        let run_id = store.create_run("https://tie.test/").expect("run");
+
+        let mk_link = |to: &str, anchor: &str| ExtractedLink {
+            target_url: to.into(),
+            anchor_text: anchor.into(),
+            rel: String::new(),
+            is_internal: true,
+            in_boilerplate_landmark: false,
+        };
+
+        let mut p_blog = sample_page("https://tie.test/blog/post-1", 200, Some("Blog"), vec![]);
+        p_blog.links = vec![
+            mk_link("https://tie.test/guides/g-1", "Guide link"),
+            mk_link("https://tie.test/products/p-1", "Product link"),
+        ];
+        store.record_page(run_id, &p_blog).expect("blog");
+
+        let mut p_guides = sample_page("https://tie.test/guides/g-1", 200, Some("Guide"), vec![]);
+        p_guides.links = vec![
+            mk_link("https://tie.test/blog/post-1", "Blog link"),
+            mk_link("https://tie.test/products/p-1", "Guide to product"),
+        ];
+        store.record_page(run_id, &p_guides).expect("guides");
+
+        let mut p_prod = sample_page("https://tie.test/products/p-1", 200, Some("Prod"), vec![]);
+        p_prod.links = vec![
+            mk_link("https://tie.test/blog/post-1", "Prod to blog"),
+            mk_link("https://tie.test/guides/g-1", "Prod to guide"),
+        ];
+        store.record_page(run_id, &p_prod).expect("prod");
+
+        let expected = vec![
+            ("/blog/*".to_owned(), "/guides/*".to_owned()),
+            ("/blog/*".to_owned(), "/products/*".to_owned()),
+            ("/guides/*".to_owned(), "/blog/*".to_owned()),
+            ("/guides/*".to_owned(), "/products/*".to_owned()),
+            ("/products/*".to_owned(), "/blog/*".to_owned()),
+            ("/products/*".to_owned(), "/guides/*".to_owned()),
+        ];
+
+        for _ in 0..8 {
+            let report = store.sounding_report(run_id, None).expect("report");
+            let pairs: Vec<(String, String)> = report
+                .corridors
+                .into_iter()
+                .map(|c| (c.from_template, c.to_template))
+                .collect();
+            assert_eq!(pairs, expected);
+        }
+    }
 }
