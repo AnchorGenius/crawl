@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
 PackageIdentifier: AnchorGenius.Crawl
-PackageVersion: 0.4.1
+PackageVersion: 0.4.2
 PackageLocale: en-US
 Publisher: AnchorGenius
 PublisherUrl: https://anchorgenius.com
@@ -13,7 +13,7 @@ Installers:
   - Architecture: x64
     InstallerType: inno
     Scope: user
-    InstallerUrl: https://github.com/AnchorGenius/crawl/releases/download/v0.4.1/AnchorGenius-Crawl-0.4.1-x86_64-setup.exe
+    InstallerUrl: https://github.com/AnchorGenius/crawl/releases/download/v0.4.2/AnchorGenius-Crawl-0.4.2-x86_64-setup.exe
     InstallerSha256: REPLACE_WITH_RELEASE_SHA256
 ManifestType: singleton
 ManifestVersion: 1.6.0

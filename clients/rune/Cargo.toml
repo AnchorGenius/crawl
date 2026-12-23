@@ -1,6 +1,6 @@
 [package]
 name = "crawl-rune"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 license = "MIT"
 

@@ -1,5 +1,5 @@
 cask "anchorgenius-crawl" do
-  version "0.4.1"
+  version "0.4.2"
   sha256 :no_check # Replace with release SHA-256 when publishing to a Homebrew tap
 
   url "https://github.com/AnchorGenius/crawl/releases/download/v#{version}/AnchorGenius-Crawl-#{version}-aarch64-apple-darwin.dmg"

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 BIN_PATH="${1:?path to ag-crawl-rune binary required}"
-VERSION="${2:-0.4.1}"
+VERSION="${2:-0.4.2}"
 CLI_BIN="${3:-}"
 OUT_DIR="${4:-.}"
 

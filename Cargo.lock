@@ -300,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "crawl-app-api"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -320,7 +320,7 @@ dependencies = [
 
 [[package]]
 name = "crawl-cli"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -330,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "crawl-engine"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "async-trait",
  "flate2",
@@ -347,7 +347,7 @@ dependencies = [
 
 [[package]]
 name = "crawl-export"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "crawl-engine",
  "flate2",
@@ -358,7 +358,7 @@ dependencies = [
 
 [[package]]
 name = "crawl-store"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "crawl-engine",
  "rusqlite",
@@ -369,7 +369,7 @@ dependencies = [
 
 [[package]]
 name = "crawl-sync"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

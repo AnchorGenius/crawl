@@ -2,6 +2,12 @@
 
 All notable changes to AnchorGenius Crawl are documented in this file.
 
+## [0.4.2] - 2026-12-23
+
+- **Security & Sandbox Hardening:** Kept the Chromium sandbox enabled by default for JS page rendering and PDF export (disabling only when running as root, inside containers, or after a confirmed sandbox launch error). Added `NetworkGuard` private/loopback/metadata IP protection across public crawls (HTTP fetches, redirects, sitemaps, link probes, headless org worker slices, and a local DNS-pinning HTTP/CONNECT egress proxy with WebRTC UDP blocking for headless Chrome) and skipped uploading page HTML when `final_url` leaves host scope.
+- **RFC 9309 `robots.txt` & Sitemap Safety:** Implemented `*` and `$` wildcard matching, longest-match precedence, most-specific `User-agent` group selection (matching product tokens only), and fail-closed handling with warnings on HTTP 5xx, 429, and network errors. Eliminated quadratic `O(n^2)` hangs on unclosed sitemap tags and entities and moved sitemap parsing onto `spawn_blocking`.
+- **Stability, Encoding & Sounding Accuracy:** Fixed a multi-byte UTF-8 slice panic on non-ASCII `srcset` URLs, added Windows-1252 and ISO-8859-1 HTML decoding plus lossy snapshot decompression, resolved relative links and canonicals against `<base href>`, propagated SQLite write errors (stopping after 3 consecutive failures and marking the run failed), and fixed Rune Diff to compare against the previous run of the same site using raw template names before `"Other (N paths)"` folding.
+
 ## [0.4.1] - 2026-12-22
 
 - **Native Desktop Installers & Standalone Windows `.exe`:**
