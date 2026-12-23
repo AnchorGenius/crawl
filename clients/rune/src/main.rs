@@ -3168,6 +3168,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 pages_crawled,
                 pages_failed,
                 status,
+                failure,
             } => {
                 let ended = s.app.active_state();
                 s.active_run_id = Some(run_id);
@@ -3185,7 +3186,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     } else {
                         ActivityLevel::Success
                     },
-                    match ended.failure {
+                    match failure {
                         Some(reason) => format!("Run #{run_id} failed: {reason}"),
                         None => format!(
                             "Run #{run_id} {status}: {pages_crawled} pages ({pages_failed} failed)."

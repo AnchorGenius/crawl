@@ -104,8 +104,9 @@ fn render_report_pdf_internal(
     let mut sandbox_blocked = no_sandbox_first;
 
     for (attempt_idx, &(headless_flag, use_no_sandbox)) in attempts.iter().enumerate() {
-        if use_no_sandbox && !sandbox_blocked {
-            break;
+        // A blocked sandbox fails in both headless modes, so go straight to the next step.
+        if use_no_sandbox != sandbox_blocked {
+            continue;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -716,8 +717,7 @@ exit 0
 
         let calls_raw = fs::read_to_string(&calls_file).expect("read calls");
         let calls: Vec<&str> = calls_raw.lines().map(str::trim).collect();
-        assert_eq!(calls.first().copied(), Some("0"));
-        assert_eq!(calls.last().copied(), Some("1"));
+        assert_eq!(calls, ["0", "1"], "one blocked start, then no sandbox");
 
         let _ = fs::remove_dir_all(&dir);
     }

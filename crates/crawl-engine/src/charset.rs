@@ -60,17 +60,28 @@ pub fn decode_html_body<'a>(body: &'a [u8], content_type: Option<&str>) -> Cow<'
     }
 }
 
-/// Read the `charset=` value from a `Content-Type` header or a `<meta content>` attribute.
+/// Read the `charset` parameter from a `Content-Type` header or a `<meta content>` attribute.
+///
+/// Some pages write a space or a comma instead of the `;` before the parameter. Browsers accept
+/// that, so only the last word before `=` is the parameter name.
 fn charset_label(content_type: &str) -> Option<String> {
-    let lower = content_type.to_ascii_lowercase();
-    let (_, after_key) = lower.split_once("charset")?;
-    let value = after_key.trim_start().strip_prefix('=')?.trim_start();
-    let label: String = value
-        .trim_start_matches(['"', '\''])
-        .chars()
-        .take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | ';' | ','))
-        .collect();
-    (!label.is_empty()).then_some(label)
+    content_type.split(';').find_map(|part| {
+        let (key, value) = part.split_once('=')?;
+        let name = key
+            .trim()
+            .rsplit(|c: char| c.is_whitespace() || c == ',')
+            .next()?;
+        if !name.eq_ignore_ascii_case("charset") {
+            return None;
+        }
+        let label: String = value
+            .trim_start()
+            .trim_start_matches(['"', '\''])
+            .chars()
+            .take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | ','))
+            .collect();
+        (!label.is_empty()).then_some(label)
+    })
 }
 
 fn charset_from_meta(body: &[u8]) -> Option<Charset> {
@@ -170,6 +181,31 @@ mod tests {
     fn unrelated_text_does_not_set_the_charset() {
         let body = "<!-- <meta charset=latin1> --><meta name=\"description\" content=\"charset=latin1\"><p>Ger\u{e4}te</p>";
         assert!(decode_html_body(body.as_bytes(), None).contains("Ger\u{e4}te"));
+    }
+
+    #[test]
+    fn only_a_parameter_with_the_exact_name_sets_the_charset() {
+        for (content_type, label) in [
+            ("text/html; mycharset=latin1", None),
+            ("text/html; charset-hint=latin1", None),
+            ("text/html; x=charset; y=charset=latin1", None),
+            ("text/html; charset", None),
+            ("text/html; charset=", None),
+            ("text/html; mycharset=latin1; charset=utf-8", Some("utf-8")),
+            ("text/html;CHARSET='utf-8'", Some("utf-8")),
+            ("text/html charset=latin1", Some("latin1")),
+            ("text/html,charset=latin1", Some("latin1")),
+            ("charset=latin1", Some("latin1")),
+        ] {
+            assert_eq!(
+                charset_label(content_type).as_deref(),
+                label,
+                "{content_type}"
+            );
+        }
+        let body = "<p>Ger\u{e4}te</p>".as_bytes();
+        let text = decode_html_body(body, Some("text/html; mycharset=latin1"));
+        assert!(text.contains("Ger\u{e4}te"));
     }
 
     #[test]

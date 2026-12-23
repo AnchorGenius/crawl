@@ -79,6 +79,10 @@ cargo run --manifest-path clients/rune/Cargo.toml -- --scene seeded --snap ./pre
 
 Note: `ag-crawl` does not read `AG_TOKEN` automatically; pass `--token` explicitly. For `--render-js` and PDF report export, Chrome, Chromium, or Microsoft Edge is auto-detected on Linux, macOS, and Windows (set `ANCHORGENIUS_CHROME_BIN` to override).
 
+When a crawl starts on a public site, `--render-js` keeps Chrome on public addresses. Chrome then uses a small local proxy that checks every address. It does not use `HTTP_PROXY` or `HTTPS_PROXY`. Pages load directly from your computer.
+
+The org worker (`ag-crawl worker`) opens only public addresses, even when a job names a local one.
+
 ## Packaging, dev ship, and container worker
 
 - **Nix:** `flake.nix` exposes `packages.<system>.ag-crawl-rune` (default), `packages.<system>.ag-crawl`, and `devShells.<system>.default`.

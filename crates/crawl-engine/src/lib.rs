@@ -1,4 +1,5 @@
 pub mod charset;
+mod chrome_proxy;
 pub mod chrome_sandbox;
 pub mod content;
 pub mod content_dom;

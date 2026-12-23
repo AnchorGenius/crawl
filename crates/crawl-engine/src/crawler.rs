@@ -189,22 +189,34 @@ impl LiveWeirs {
 /// Async breadth-first SEO crawler supporting cancellation, politeness, live weirs, and pluggable renderers.
 pub struct CrawlEngine {
     renderer: Arc<dyn PageRenderer>,
+    /// Guard of the renderer, also used for robots.txt. Without one, the start URL decides.
+    guard: Option<NetworkGuard>,
 }
 
 impl CrawlEngine {
     pub fn with_renderer(renderer: Arc<dyn PageRenderer>) -> Self {
-        Self { renderer }
+        Self {
+            renderer,
+            guard: None,
+        }
     }
 
     pub fn new_http(config: &CrawlConfig) -> Result<Self, CrawlError> {
-        let renderer = HttpRenderer::new(
-            &config.user_agent,
-            config.timeout_ms,
-            NetworkGuard::for_site(&config.start_url),
-        )?;
+        Self::http_with_guard(config, NetworkGuard::for_site(&config.start_url))
+    }
+
+    fn http_with_guard(config: &CrawlConfig, guard: NetworkGuard) -> Result<Self, CrawlError> {
+        let renderer = HttpRenderer::new(&config.user_agent, config.timeout_ms, guard.clone())?;
         Ok(Self {
             renderer: Arc::new(renderer),
+            guard: Some(guard),
         })
+    }
+
+    fn guard_for(&self, config: &CrawlConfig) -> NetworkGuard {
+        self.guard
+            .clone()
+            .unwrap_or_else(|| NetworkGuard::for_site(&config.start_url))
     }
 
     /// Build a crawl engine matching `config.render_js`.
@@ -212,17 +224,27 @@ impl CrawlEngine {
     /// Uses `JsBrowserRenderer` when `render_js` is true (returning `CrawlError::Renderer` if no
     /// local Chrome or Chromium binary is found) and `HttpRenderer` when false.
     pub fn for_config(config: &CrawlConfig) -> Result<Self, CrawlError> {
+        Self::for_config_with_guard(config, NetworkGuard::for_site(&config.start_url))
+    }
+
+    /// Like [`Self::for_config`], but `guard` decides which addresses the crawl may reach, and not
+    /// the start URL. Use this when the start URL comes from another system.
+    pub fn for_config_with_guard(
+        config: &CrawlConfig,
+        guard: NetworkGuard,
+    ) -> Result<Self, CrawlError> {
         let chrome = if config.render_js {
             detect_chrome_binary()
         } else {
             None
         };
-        Self::for_config_with_chrome(config, chrome)
+        Self::for_config_with_chrome(config, chrome, guard)
     }
 
     fn for_config_with_chrome(
         config: &CrawlConfig,
         chrome_bin: Option<PathBuf>,
+        guard: NetworkGuard,
     ) -> Result<Self, CrawlError> {
         if config.render_js {
             let bin = chrome_bin.ok_or_else(|| {
@@ -234,13 +256,14 @@ impl CrawlEngine {
                 &config.user_agent,
                 config.timeout_ms,
                 bin,
-                NetworkGuard::for_site(&config.start_url),
+                guard.clone(),
             )?;
             return Ok(Self {
                 renderer: Arc::new(renderer),
+                guard: Some(guard),
             });
         }
-        Self::new_http(config)
+        Self::http_with_guard(config, guard)
     }
 
     pub async fn run(
@@ -279,7 +302,7 @@ impl CrawlEngine {
         sitemap_budget: Duration,
     ) -> Result<(), CrawlError> {
         let robots_fetcher = HttpRobotsFetcher {
-            guard: NetworkGuard::for_site(&config.start_url),
+            guard: self.guard_for(&config),
         };
         self.run_with_weirs_budget_and_robots(
             config,
@@ -744,7 +767,7 @@ impl CrawlEngine {
 
         let mut robots_by_origin: HashMap<String, RobotsFetchResult> = HashMap::new();
         let mut effective_rps = config.requests_per_second;
-        let guard = NetworkGuard::for_site(&config.start_url);
+        let guard = self.guard_for(&config);
 
         if config.respect_robots {
             for url_str in &queue {
@@ -1486,7 +1509,7 @@ mod tests {
     fn for_config_returns_renderer_error_when_render_js_enabled_without_browser() {
         let mut cfg = CrawlConfig::new("https://example.test/");
         cfg.render_js = true;
-        let err = match CrawlEngine::for_config_with_chrome(&cfg, None) {
+        let err = match CrawlEngine::for_config_with_chrome(&cfg, None, NetworkGuard::public_only()) {
             Ok(_) => panic!("expected error when browser binary is missing"),
             Err(err) => err,
         };

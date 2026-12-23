@@ -246,6 +246,8 @@ pub enum AppEvent {
         pages_crawled: usize,
         pages_failed: usize,
         status: String,
+        /// Why the run failed. Set exactly when `status` is "failed".
+        failure: Option<String>,
     },
     WeirAdded {
         pattern: String,
@@ -380,6 +382,18 @@ where
     })
     .await
     .unwrap_or_else(|err| Err(format!("database task failed: {err}")))
+}
+
+fn blocking_run_result(
+    run_id: i64,
+    status: &str,
+    failure: Option<String>,
+) -> Result<i64, AppError> {
+    if status != "failed" && failure.is_none() {
+        return Ok(run_id);
+    }
+    let message = failure.unwrap_or_else(|| "the crawl ended with an error".to_owned());
+    Err(AppError::RunFailed { run_id, message })
 }
 
 /// Newest older run of the same site that stored at least one page.
@@ -873,7 +887,7 @@ impl AppHandle {
 
             if let Ok(mut active) = inner.active.lock() {
                 active.running = false;
-                active.failure = failure;
+                active.failure = failure.clone();
                 active.in_flight = 0;
                 active.queued_urls = 0;
                 active.last_event_unix_ms = current_unix_ms();
@@ -887,6 +901,7 @@ impl AppHandle {
                 pages_crawled,
                 pages_failed,
                 status: final_status,
+                failure,
             });
         });
 
@@ -895,30 +910,42 @@ impl AppHandle {
 
     /// Blocking crawl helper convenient for CLI commands and tests. Returns
     /// `AppError::RunFailed` when the run ended with the status "failed".
+    ///
+    /// The result comes from the finish event of this run. `active_state()` can already describe
+    /// the next run.
     pub fn run_crawl_blocking(&self, config: CrawlConfig) -> Result<i64, AppError> {
         let mut rx = self.subscribe();
         let run_id = self.start_crawl(config)?;
         loop {
-            match rx.blocking_recv() {
-                Ok(AppEvent::CrawlFinished { run_id: done_id, .. }) if done_id == run_id => {
-                    break;
-                }
-                Ok(_) => {}
+            let ended = match rx.blocking_recv() {
+                Ok(AppEvent::CrawlFinished {
+                    run_id: done_id,
+                    status,
+                    failure,
+                    ..
+                }) if done_id == run_id => Some((status, failure)),
+                Ok(_) => None,
+                // The finish event can be one of the lost events. The database knows the result.
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    if !self.active_state().running {
-                        break;
-                    }
+                    self.stored_end_status(run_id)?.map(|status| (status, None))
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
+                Err(broadcast::error::RecvError::Closed) => {
+                    Some(("failed".to_owned(), Some("the event stream closed".to_owned())))
+                }
+            };
+            if let Some((status, failure)) = ended {
+                return blocking_run_result(run_id, &status, failure);
             }
         }
-        let active = self.active_state();
-        match active.failure {
-            Some(message) if active.run_id == Some(run_id) => {
-                Err(AppError::RunFailed { run_id, message })
-            }
-            _ => Ok(run_id),
-        }
+    }
+
+    /// Status of a run that has ended, or `None` while it is still open in the database.
+    fn stored_end_status(&self, run_id: i64) -> Result<Option<String>, AppError> {
+        Ok(self
+            .list_runs()?
+            .into_iter()
+            .find(|run| run.id == run_id && run.finished_at_unix_ms.is_some())
+            .map(|run| run.status))
     }
 
     /// Non-blocking cloud sync for UI clients.
@@ -1089,6 +1116,8 @@ impl AppHandle {
 
     /// Claim one org crawl slice, crawl its `seed_urls` politely at `lease.max_rps`, upload raw
     /// pages to `lease.crawl_id`, and report slice completion.
+    ///
+    /// The seed URLs come from the cloud, so a slice only ever reaches public addresses.
     pub fn run_org_slice_once(
         &self,
         org_slug: &str,
@@ -1106,6 +1135,17 @@ impl AppHandle {
         org_slug: &str,
         node_id: &str,
         transport: &dyn SyncTransport,
+    ) -> Result<Option<SliceRunResult>, AppError> {
+        self.run_org_slice_with_guard(org_slug, node_id, transport, NetworkGuard::public_only())
+            .await
+    }
+
+    async fn run_org_slice_with_guard(
+        &self,
+        org_slug: &str,
+        node_id: &str,
+        transport: &dyn SyncTransport,
+        guard: NetworkGuard,
     ) -> Result<Option<SliceRunResult>, AppError> {
         let Some(lease) = transport.claim_org_slice(org_slug, node_id).await? else {
             return Ok(None);
@@ -1128,7 +1168,7 @@ impl AppHandle {
             2.0
         };
 
-        let engine = CrawlEngine::for_config(&cfg)?;
+        let engine = CrawlEngine::for_config_with_guard(&cfg, guard)?;
         let scope = UploadScope::new(&cfg.start_url, &lease.seed_urls);
         let (tx, mut rx) = mpsc::channel(128);
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -3760,8 +3800,7 @@ mod tests {
         );
 
         // 3. Execute org slice worker once: crawls ONLY /about and /pricing, NOT /unassigned-outlink.
-        let slice_res = app
-            .run_org_slice_once("acme", "mac-studio", &transport)
+        let slice_res = run_local_slice(&app, "mac-studio", &transport)
             .expect("slice")
             .expect("claimed");
         assert_eq!(slice_res.slice_id, "slice-42");
@@ -3790,6 +3829,51 @@ mod tests {
         assert_eq!(st.completed_slices[0].1, "slice-42");
         assert_eq!(st.completed_slices[0].2.node_id, "mac-studio");
         assert_eq!(st.completed_slices[0].2.pages_crawled, 2);
+    }
+
+    /// Run one slice against the local test server, which a real worker refuses to open.
+    fn run_local_slice(
+        app: &AppHandle,
+        node_id: &str,
+        transport: &dyn SyncTransport,
+    ) -> Result<Option<SliceRunResult>, AppError> {
+        let local = NetworkGuard::for_site("http://127.0.0.1/");
+        app.inner
+            .runtime
+            .block_on(app.run_org_slice_with_guard("acme", node_id, transport, local))
+    }
+
+    #[test]
+    fn org_slice_never_opens_a_private_address() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        server.set_nonblocking(true).expect("nonblocking");
+        let port = server.local_addr().expect("addr").port();
+        // The first seed URL is the start URL of the slice. A local one must not open the network.
+        let transport = MockTransport::new(
+            10,
+            Vec::new(),
+            vec![CrawlSliceLease {
+                slice_id: "slice-1".into(),
+                crawl_id: "crawl-1".into(),
+                website_id: "site-9".into(),
+                seed_urls: vec![
+                    format!("http://127.0.0.1:{port}/admin"),
+                    format!("http://localhost:{port}/admin"),
+                ],
+                max_rps: 100.0,
+                lease_expires_at_unix_ms: 1_900_000_000_000,
+            }],
+        );
+        let app = AppHandle::open_in_memory().expect("app");
+        let result = app
+            .run_org_slice_once("acme", "node", &transport)
+            .expect("slice")
+            .expect("claimed");
+        assert_eq!((result.pages_crawled, result.pages_failed), (0, 2));
+        assert_eq!(result.pages_uploaded, 0);
+        assert!(transport.state.lock().expect("lock").batches.is_empty());
+        let err = server.accept().expect_err("no connection may arrive");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
     }
 
     fn spawn_local_mock_cloud() -> String {
@@ -4807,6 +4891,80 @@ mod tests {
         assert!(failure.contains("lock poisoned"), "{failure}");
     }
 
+    /// Run a crawl that must fail, while `disturb` runs on another thread after the first page.
+    ///
+    /// Only one page is lost. A database that is down would also stop the crawl, and that needs
+    /// the `cancel_tx` lock.
+    fn fail_while(name: &str, disturb: fn(&Inner)) -> String {
+        let broken = BrokenStore::new(name, "INSERT ON pages WHEN NEW.url LIKE '%/p1'");
+        let events = broken.app.subscribe_mpsc();
+        let inner = Arc::clone(&broken.app.inner);
+        let other = thread::spawn(move || {
+            while !matches!(
+                events.recv().expect("the crawl must reach a page"),
+                AppEvent::CrawlProgress { .. }
+            ) {}
+            disturb(&inner);
+        });
+        // The low request rate gives the other thread time to act during the crawl.
+        let mut cfg = fast_config(&spawn_linked_site(&[]));
+        cfg.requests_per_second = 5.0;
+        cfg.max_pages = 4;
+        let message = failure_message(broken.app.run_crawl_blocking(cfg));
+        // One caller panics on purpose, to poison a lock.
+        let _ = other.join();
+        message
+    }
+
+    #[test]
+    fn blocking_crawl_reports_a_failure_when_the_active_state_is_unusable() {
+        let message = fail_while("poisoned", |inner| {
+            let _active = inner.active.lock();
+            panic!("poison the active state lock for this test");
+        });
+        assert!(message.contains("disk is full"), "{message}");
+
+        let message = fail_while("overlap", |inner| {
+            // The worker needs this lock between the state update and the finish event.
+            let _hold = inner.cancel_tx.lock().expect("lock");
+            for _ in 0..2_000 {
+                let mut active = inner.active.lock().expect("lock");
+                if !active.running {
+                    *active = ActiveCrawlState {
+                        run_id: Some(999),
+                        running: true,
+                        ..ActiveCrawlState::default()
+                    };
+                    return;
+                }
+                drop(active);
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("the run must end");
+        });
+        assert!(message.contains("disk is full"), "{message}");
+    }
+
+    #[test]
+    fn stored_status_decides_when_the_finish_event_is_lost() {
+        let app = AppHandle::open_in_memory().expect("app");
+        let end = |status: Option<&str>| {
+            let store = app.inner.store.lock().expect("lock");
+            let run_id = store.create_run("https://site.test/").expect("run");
+            if let Some(status) = status {
+                store.finish_run(run_id, status).expect("finish");
+            }
+            drop(store);
+            app.stored_end_status(run_id)
+                .expect("status")
+                .map(|status| blocking_run_result(run_id, &status, None).is_ok())
+        };
+        assert_eq!(end(None), None, "an open run has no result yet");
+        assert_eq!(end(Some("failed")), Some(false));
+        assert_eq!(end(Some("completed")), Some(true));
+        assert_eq!(end(Some("cancelled")), Some(true));
+    }
+
     #[test]
     fn a_good_run_has_no_failure_and_clears_the_old_one() {
         let app = AppHandle::open_in_memory().expect("app");
@@ -4922,8 +5080,7 @@ mod tests {
             }],
         );
         let app = AppHandle::open_in_memory().expect("app");
-        let result = app
-            .run_org_slice_once("acme", "node", &transport)
+        let result = run_local_slice(&app, "node", &transport)
             .expect("slice")
             .expect("claimed");
         assert_eq!(result.pages_uploaded, 2);

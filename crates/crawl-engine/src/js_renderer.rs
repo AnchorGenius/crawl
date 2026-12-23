@@ -1,8 +1,10 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Once;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -11,10 +13,11 @@ use tokio::process::Command;
 use tokio::time::timeout;
 use url::Url;
 
+use crate::chrome_proxy::{ChromeProxy, ERROR_PAGE_MARKER};
 use crate::chrome_sandbox::{
     NO_SANDBOX_ARG, is_sandbox_launch_error, should_disable_sandbox_initially,
 };
-use crate::net_guard::NetworkGuard;
+use crate::net_guard::{NetworkGuard, chrome_resolver_rules};
 use crate::renderer::{FetchOutcome, HttpRenderer, PageRenderer, RenderError};
 
 /// Environment variable overriding Chrome or Chromium binary discovery.
@@ -265,18 +268,20 @@ fn rendered_content_type(original: Option<&str>) -> String {
     format!("{mime}; charset=utf-8")
 }
 
-/// Return true when the dumped DOM is Chrome's own "This site can't be reached" page.
+/// Return true when the dumped DOM is Chrome's own "This site can't be reached" page, or the error
+/// page of the local proxy.
 fn is_chrome_error_page(dom: &[u8]) -> bool {
     let contains = |needle: &[u8]| dom.windows(needle.len()).any(|w| w == needle);
-    contains(b"id=\"main-frame-error\"") && contains(b"class=\"neterror\"")
+    contains(ERROR_PAGE_MARKER.as_bytes())
+        || (contains(b"id=\"main-frame-error\"") && contains(b"class=\"neterror\""))
 }
 
-/// Command line for one `--dump-dom` run.
+/// Command line for one `--dump-dom` run. With `proxy`, Chrome has no other way to the network.
 fn dump_dom_args(
     url: &Url,
     profile_dir: &Path,
     virtual_time_budget_ms: u64,
-    host_resolver_rules: Option<&str>,
+    proxy: Option<SocketAddr>,
     no_sandbox: bool,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = [
@@ -298,7 +303,14 @@ fn dump_dom_args(
     if no_sandbox {
         args.push(NO_SANDBOX_ARG.into());
     }
-    if let Some(rules) = host_resolver_rules {
+    if let Some(proxy) = proxy {
+        args.push(format!("--proxy-server=http://{proxy}").into());
+        // Without this value Chrome opens loopback and link-local addresses directly.
+        args.push("--proxy-bypass-list=<-loopback>".into());
+        // WebRTC sends UDP past the proxy by default. Older Chrome versions use the second name.
+        args.push("--webrtc-ip-handling-policy=disable_non_proxied_udp".into());
+        args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into());
+        let rules = chrome_resolver_rules(proxy.ip());
         args.push(format!("--host-resolver-rules={rules}").into());
     }
     args.push(os_flag_with_path("--user-data-dir=", profile_dir));
@@ -369,6 +381,10 @@ impl JsBrowserRenderer {
     }
 
     async fn render_dom(&self, final_url: &Url) -> Option<Vec<u8>> {
+        if let Err(err) = self.guard.check_url(final_url).await {
+            tracing::warn!(url = %final_url, error = %err, "headless Chrome may not open this page");
+            return None;
+        }
         let no_sandbox = self.no_sandbox.load(Ordering::Relaxed);
         match self.run_chrome(final_url, no_sandbox).await {
             ChromeRun::Rendered(dom) => return Some(dom),
@@ -385,6 +401,24 @@ impl JsBrowserRenderer {
         };
         self.no_sandbox.store(true, Ordering::Relaxed);
         Some(dom)
+    }
+
+    /// Start the proxy that keeps Chrome on public addresses. A crawl that may reach private
+    /// addresses needs none.
+    async fn start_proxy(&self) -> std::io::Result<Option<ChromeProxy>> {
+        static ENV_PROXY_WARNING: Once = Once::new();
+        if self.guard.allows_private().await {
+            return Ok(None);
+        }
+        if self.guard.has_env_proxy() {
+            ENV_PROXY_WARNING.call_once(|| {
+                tracing::warn!(
+                    "Chrome does not use the proxy from the environment. It connects directly, \
+                     because only then can the crawler check every address"
+                );
+            });
+        }
+        ChromeProxy::start(self.guard.clone()).await.map(Some)
     }
 
     async fn run_chrome(&self, final_url: &Url, no_sandbox: bool) -> ChromeRun {
@@ -417,13 +451,24 @@ impl JsBrowserRenderer {
             }
         };
 
-        let host_resolver_rules = self.guard.chrome_resolver_rules().await;
+        // Lives until this function returns, so it ends after Chrome.
+        let proxy = match self.start_proxy().await {
+            Ok(proxy) => proxy,
+            Err(err) => {
+                tracing::warn!(
+                    url = %final_url,
+                    error = %err,
+                    "failed to start the local proxy for Chrome; falling back to HTTP body"
+                );
+                return ChromeRun::Failed;
+            }
+        };
         let mut cmd = Command::new(&self.chrome_bin);
         cmd.args(dump_dom_args(
             final_url,
             &profile_dir,
             self.virtual_time_budget_ms,
-            host_resolver_rules.as_deref(),
+            proxy.as_ref().map(ChromeProxy::addr),
             no_sandbox,
         ))
         .stdin(Stdio::null())
@@ -824,8 +869,8 @@ mod tests {
     #[test]
     fn chrome_arguments_keep_the_sandbox_unless_asked() {
         let url = Url::parse("https://example.test/a").expect("url");
-        let args = |rules: Option<&str>, no_sandbox: bool| -> Vec<String> {
-            dump_dom_args(&url, Path::new("/tmp/profile"), 5_000, rules, no_sandbox)
+        let args = |proxy: Option<SocketAddr>, no_sandbox: bool| -> Vec<String> {
+            dump_dom_args(&url, Path::new("/tmp/profile"), 5_000, proxy, no_sandbox)
                 .into_iter()
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect()
@@ -834,13 +879,26 @@ mod tests {
         let safe = args(None, false);
         assert!(!safe.iter().any(|a| a.contains("sandbox")));
         assert!(!safe.iter().any(|a| a.contains("host-resolver-rules")));
+        assert!(!safe.iter().any(|a| a.contains("proxy")));
         assert!(safe.contains(&"--user-data-dir=/tmp/profile".to_string()));
         assert!(safe.contains(&"--virtual-time-budget=5000".to_string()));
         assert_eq!(safe.last().map(String::as_str), Some("https://example.test/a"));
 
-        let open = args(Some("MAP localhost ~NOTFOUND"), true);
+        let open = args(Some(SocketAddr::from(([127, 0, 0, 1], 4321))), true);
         assert_eq!(open.iter().filter(|a| *a == NO_SANDBOX_ARG).count(), 1);
-        assert!(open.contains(&"--host-resolver-rules=MAP localhost ~NOTFOUND".to_string()));
+        for flag in [
+            "--proxy-server=http://127.0.0.1:4321",
+            "--proxy-bypass-list=<-loopback>",
+            "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+        ] {
+            assert!(open.iter().any(|a| a == flag), "missing: {flag}");
+        }
+        let rules = open
+            .iter()
+            .find_map(|a| a.strip_prefix("--host-resolver-rules="))
+            .expect("rules");
+        assert!(rules.contains("MAP localhost ~NOTFOUND"));
+        assert!(rules.ends_with("EXCLUDE 127.0.0.1"));
         assert_eq!(open.last().map(String::as_str), Some("https://example.test/a"));
     }
 
@@ -871,6 +929,136 @@ mod tests {
         for url in targets {
             assert!(public.render_dom(&url).await.is_none(), "{url}");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_private_page_url_never_starts_chrome_in_a_public_crawl() {
+        let home = Url::parse(&spawn_js_fixture_site().await).expect("url");
+        let public = Url::parse("https://8.8.8.8/").expect("url");
+        let stub = ChromeStub::new("private-url", &public, "echo '<p>page</p>'", "exit 1");
+        assert!(stub.renderer.render_dom(&home).await.is_none());
+        assert!(stub.runs().is_empty());
+        assert!(stub.renderer.render_dom(&public).await.is_some());
+        assert_eq!(stub.runs(), ["sandbox"]);
+    }
+
+    /// Serve `pages` by path and count the requests for every other path.
+    fn serve_pages(
+        listener: TcpListener,
+        pages: Vec<(&'static str, String)>,
+    ) -> std::sync::Arc<AtomicU64> {
+        let other_requests = std::sync::Arc::new(AtomicU64::new(0));
+        let counter = std::sync::Arc::clone(&other_requests);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let path = request.split_whitespace().nth(1).unwrap_or("/");
+                let body = match pages.iter().find(|(p, _)| *p == path) {
+                    Some((_, body)) => body.as_str(),
+                    None => {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        "private data"
+                    }
+                };
+                let mime = if path.ends_with(".js") { "text/javascript" } else { "text/html" };
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\n\
+                     Access-Control-Allow-Origin: *\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(answer.as_bytes()).await;
+            }
+        });
+        other_requests
+    }
+
+    /// Real Chrome: names that DNS sends to a private address stay closed for every kind of
+    /// request, while public hosts still work. `127.0.0.1` plays the public internet here and
+    /// `127.0.0.2` the private network.
+    #[tokio::test]
+    async fn real_chrome_cannot_reach_private_addresses_through_dns() {
+        const DNS: &[(&str, &str)] = &[
+            ("public.test", "127.0.0.1"),
+            ("cdn.test", "127.0.0.1"),
+            ("rebind.test", "127.0.0.2"),
+        ];
+        fn test_net_is_public(ip: std::net::IpAddr) -> bool {
+            ip == std::net::IpAddr::from([127, 0, 0, 1])
+        }
+        let Some(chrome_bin) = detect_chrome_binary() else {
+            return;
+        };
+        // Only Linux has the whole 127.0.0.0/8 range without setup.
+        let Ok(private) = TcpListener::bind("127.0.0.2:0").await else {
+            return;
+        };
+        let secret = format!(
+            "http://rebind.test:{}/secret",
+            private.local_addr().expect("addr").port()
+        );
+        let secret_ip = secret.replace("rebind.test", "127.0.0.2");
+        let private_requests = serve_pages(private, Vec::new());
+        let stun = tokio::net::UdpSocket::bind("127.0.0.2:0").await.expect("udp");
+        let stun_addr = stun.local_addr().expect("addr");
+
+        let public = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = public.local_addr().expect("addr").port();
+        let shell = |head: String| format!("<html><head><title>Kept</title>{head}</head></html>");
+        serve_pages(
+            public,
+            vec![
+                (
+                    "/",
+                    format!(
+                        "<html><body><script src=\"http://cdn.test:{port}/app.js\"></script>\
+                         <iframe src=\"{secret}\"></iframe><img src=\"{secret_ip}\"></body></html>"
+                    ),
+                ),
+                (
+                    "/app.js",
+                    format!(
+                        "document.title = 'Hydrated';\
+                         for (const u of ['{secret}', '{secret_ip}'])\
+                           fetch(u).then(r => r.text()).then(t => document.title = 'Leak ' + t, () => {{}});\
+                         new WebSocket('{ws}');\
+                         const p = new RTCPeerConnection({{iceServers: [{{urls: 'stun:{stun_addr}'}}]}});\
+                         p.createDataChannel('x');\
+                         p.createOffer().then(o => p.setLocalDescription(o));",
+                        ws = secret.replace("http:", "ws:")
+                    ),
+                ),
+                ("/script", shell(format!("<script>location = '{secret}'</script>"))),
+                ("/script-ip", shell(format!("<script>location = '{secret_ip}'</script>"))),
+                (
+                    "/meta",
+                    shell(format!("<meta http-equiv=refresh content=\"0;url={secret}\">")),
+                ),
+            ],
+        );
+
+        let base = Url::parse(&format!("http://public.test:{port}/")).expect("url");
+        let guard = NetworkGuard::for_test(base.as_str(), DNS, test_net_is_public);
+        let renderer = JsBrowserRenderer::with_binary("TestAgent/1.0", 20_000, chrome_bin, guard)
+            .expect("renderer");
+        let page = async |path: &str| {
+            let url = base.join(path).expect("url");
+            let page = renderer.fetch(&url).await.expect("fetch");
+            String::from_utf8_lossy(&page.body).into_owned()
+        };
+        // Two at a time. More Chrome processes at once can hit the thread limit of the host.
+        let (home, script) = tokio::join!(page("/"), page("/script"));
+        let (script_ip, meta) = tokio::join!(page("/script-ip"), page("/meta"));
+
+        assert!(home.contains("<title>Hydrated</title>"), "{home}");
+        for left_page in [script, script_ip, meta] {
+            assert!(left_page.contains("<title>Kept</title>"), "{left_page}");
+        }
+        assert_eq!(private_requests.load(Ordering::Relaxed), 0);
+        let mut packet = [0u8; 64];
+        assert!(stun.try_recv(&mut packet).is_err(), "WebRTC left the proxy");
     }
 
     #[tokio::test]

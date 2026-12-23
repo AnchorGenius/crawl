@@ -8,6 +8,9 @@
 //! - The DNS resolver from [`NetworkGuard::resolver`] only returns public addresses. The HTTP
 //!   client connects to exactly these addresses, so a second DNS answer cannot change the target.
 //!
+//! Headless Chrome does not use this resolver. In a public crawl it can only connect through
+//! [`crate::chrome_proxy`], which applies the same address rules.
+//!
 //! A crawl that starts on a private or local host keeps full access, so local development sites
 //! still work.
 
@@ -250,24 +253,43 @@ impl NetworkGuard {
         })
     }
 
-    /// Chrome `--host-resolver-rules` value that keeps a page from opening private addresses.
+    /// Resolve the host of `url` for one connection that may only reach public addresses.
     ///
-    /// Returns `None` when this crawl may reach private addresses.
-    pub async fn chrome_resolver_rules(&self) -> Option<String> {
-        if self.allows_private().await {
-            return None;
-        }
-        let mut rules: Vec<String> = private_host_patterns()
-            .into_iter()
-            .map(|pattern| format!("MAP {pattern} ~NOTFOUND"))
-            .collect();
-        rules.extend(
-            self.inner
-                .proxy_hosts
+    /// Connect to exactly these addresses. One private address in the answer rejects the host, and
+    /// so does a failed lookup. This check never depends on the start URL of the crawl.
+    pub(crate) async fn resolve_public(
+        &self,
+        url: &Url,
+    ) -> Result<Vec<SocketAddr>, BlockedAddress> {
+        let blocked = || BlockedAddress {
+            host: url.host_str().unwrap_or_default().to_owned(),
+        };
+        let port = url.port_or_known_default().ok_or_else(blocked)?;
+        let ips: Vec<IpAddr> = match url.host().ok_or_else(blocked)? {
+            Host::Ipv4(ip) => vec![ip.into()],
+            Host::Ipv6(ip) => vec![ip.into()],
+            Host::Domain(domain) if is_local_name(domain) || self.is_proxy_host(domain) => {
+                return Err(blocked());
+            }
+            Host::Domain(domain) => (self.inner.lookup)(domain.to_owned())
+                .await
+                .map_err(|_| blocked())?
                 .iter()
-                .map(|host| format!("EXCLUDE {host}")),
-        );
-        Some(rules.join(" , "))
+                .map(SocketAddr::ip)
+                .collect(),
+        };
+        if ips.is_empty() || !ips.iter().all(|ip| (self.inner.is_public)(*ip)) {
+            return Err(blocked());
+        }
+        Ok(ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect())
+    }
+
+    /// Return true when the environment names a proxy for outgoing requests.
+    pub(crate) fn has_env_proxy(&self) -> bool {
+        !self.inner.proxy_hosts.is_empty()
     }
 
     fn is_proxy_host(&self, domain: &str) -> bool {
@@ -324,26 +346,51 @@ impl NetworkGuard {
     }
 }
 
+/// Chrome `--host-resolver-rules` value that hides private and local hosts from Chrome.
+///
+/// This is only a second line of defense, because the rules see names and not DNS answers. Chrome
+/// also applies them to the address of its own proxy, so `proxy_ip` must be excluded.
+pub(crate) fn chrome_resolver_rules(proxy_ip: IpAddr) -> String {
+    let mut rules: Vec<String> = private_host_patterns()
+        .into_iter()
+        .map(|pattern| format!("MAP {pattern} ~NOTFOUND"))
+        .collect();
+    rules.push(format!("EXCLUDE {proxy_ip}"));
+    rules.join(" , ")
+}
+
 /// Host patterns for the private and local ranges in Chrome `MAP` rule syntax.
 fn private_host_patterns() -> Vec<String> {
     let mut patterns: Vec<String> = [
         "localhost",
         "*.localhost",
+        "metadata.google.internal",
+        "*.internal",
         "0.*.*.*",
         "10.*.*.*",
         "127.*.*.*",
         "169.254.*.*",
+        "192.0.0.*",
+        "192.0.2.*",
         "192.168.*.*",
-        "::",
-        "::1",
-        "::ffff:*",
+        "198.18.*",
+        "198.19.*",
+        "198.51.100.*",
+        "203.0.113.*",
+        "::*",
         "64:ff9b:*",
+        "2001::*",
+        "2001:0:*",
+        "2001:db8:*",
+        "2002:*",
         "fc*:*",
         "fd*:*",
         "fe8*:*",
         "fe9*:*",
         "fea*:*",
         "feb*:*",
+        "fec0:*",
+        "ff*:*",
     ]
     .iter()
     .map(|p| (*p).to_owned())
@@ -529,7 +576,6 @@ mod tests {
             );
             assert!(guard.check_url(&url("http://192.168.1.21/")).await.is_ok());
             assert!(guard.resolve_allowed("dev.test".into()).await.is_ok());
-            assert!(guard.chrome_resolver_rules().await.is_none());
         }
     }
 
@@ -603,7 +649,82 @@ mod tests {
                 .await
                 .is_err()
         );
-        let rules = guard.chrome_resolver_rules().await.expect("public rules");
-        assert!(rules.ends_with("EXCLUDE proxy.corp.test"));
+        assert!(guard.has_env_proxy());
+        assert!(
+            guard
+                .resolve_public(&url("http://proxy.corp.test/"))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_public_pins_public_answers_and_rejects_everything_else() {
+        const DNS: &[(&str, &str)] = &[
+            ("site.test", "8.8.8.8"),
+            ("site.test", "2606:4700:4700::1111"),
+            ("rebind.test", "169.254.169.254"),
+            ("mixed.test", "9.9.9.9"),
+            ("mixed.test", "10.0.0.5"),
+            ("mapped.test", "::ffff:127.0.0.1"),
+        ];
+        // The rule is the same for a private start, so a changed DNS answer cannot turn it off.
+        for start in ["https://site.test/", "http://127.0.0.1/"] {
+            let guard = NetworkGuard::for_test(start, DNS, is_public_ip);
+            assert_eq!(
+                guard.resolve_public(&url("https://site.test/a")).await,
+                Ok(vec![
+                    SocketAddr::new(ip("8.8.8.8"), 443),
+                    SocketAddr::new(ip("2606:4700:4700::1111"), 443),
+                ])
+            );
+            assert_eq!(
+                guard.resolve_public(&url("http://1.1.1.1:8080/")).await,
+                Ok(vec![SocketAddr::new(ip("1.1.1.1"), 8080)])
+            );
+            for raw in [
+                "http://rebind.test/",
+                "http://mixed.test/",
+                "http://mapped.test/",
+                "http://unknown.test/",
+                "http://localhost/",
+                "http://app.localhost./",
+                "http://2130706433/",
+                "http://[::1]/",
+                "http://[::ffff:10.0.0.1]/",
+            ] {
+                assert!(guard.resolve_public(&url(raw)).await.is_err(), "{raw}");
+            }
+        }
+    }
+
+    #[test]
+    fn chrome_rules_cover_the_private_ranges_and_keep_the_proxy_reachable() {
+        let rules = chrome_resolver_rules(ip("127.0.0.1"));
+        for pattern in [
+            "localhost",
+            "metadata.google.internal",
+            "*.internal",
+            "127.*.*.*",
+            "172.31.*.*",
+            "100.127.*.*",
+            "192.0.0.*",
+            "192.0.2.*",
+            "198.18.*",
+            "198.19.*",
+            "198.51.100.*",
+            "203.0.113.*",
+            "::*",
+            "2001::*",
+            "2001:0:*",
+            "2002:*",
+            "fec0:*",
+            "ff*:*",
+        ] {
+            let rule = format!("MAP {pattern} ~NOTFOUND");
+            assert!(rules.split(" , ").any(|r| r == rule), "missing: {rule}");
+        }
+        assert!(rules.ends_with(" , EXCLUDE 127.0.0.1"));
+        assert_eq!(rules.matches("EXCLUDE").count(), 1);
     }
 }

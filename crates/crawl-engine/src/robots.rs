@@ -150,22 +150,29 @@ impl RobotsGroup {
 /// Reduce a `User-agent` value to its lowercase name, without a version or a trailing `*`.
 fn agent_token(value: &str) -> String {
     let name = value
+        .trim()
         .split(|c: char| c.is_whitespace() || c == '/')
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
-    if name.starts_with('*') {
-        return "*".to_owned();
+    if name == "*" {
+        return name;
     }
     name.trim_end_matches('*').to_owned()
 }
 
-/// Return true when `agent` is the start of a name inside the user agent string.
+/// Return true when `agent` is the start of a product name in the user agent string.
 fn agent_matches(ua_lower: &str, agent: &str) -> bool {
-    !agent.is_empty()
-        && ua_lower.match_indices(agent).any(|(idx, _)| {
-            !ua_lower[..idx].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        })
+    !agent.is_empty() && product_names(ua_lower).any(|name| name.starts_with(agent))
+}
+
+/// Product names of a user agent string, without versions. Only the part before the first `(` has
+/// names. The comment after it holds other words, for example the parts of a contact URL.
+fn product_names(user_agent: &str) -> impl Iterator<Item = &str> {
+    let products = user_agent.split('(').next().unwrap_or_default();
+    products
+        .split_whitespace()
+        .filter_map(|product| product.split('/').next())
 }
 
 /// A path pattern where `*` matches any text and a final `$` marks the end of the path.
@@ -372,6 +379,39 @@ mod tests {
         assert!(!allowed(&policy, "/star"));
         assert!(allowed(&policy, "/part"));
         assert!(allowed(&policy, "/empty"));
+    }
+
+    #[test]
+    fn words_in_the_comment_or_version_of_our_name_are_not_agent_names() {
+        for agent in [
+            "com",
+            "https",
+            "anchorgenius.com",
+            "crawl",
+            "+https",
+            "0.4.1",
+            "(",
+        ] {
+            let body =
+                format!("User-agent: *\nDisallow: /star\n\nUser-agent: {agent}\nDisallow: /\n");
+            let policy = RobotsPolicy::parse(&body, UA);
+            assert!(allowed(&policy, "/page"), "{agent} must not match");
+            assert!(!allowed(&policy, "/star"), "{agent} must not replace `*`");
+        }
+        // Every product before the comment counts.
+        let body = "User-agent: second\nDisallow: /\n";
+        let policy = RobotsPolicy::parse(body, "First/1.0 Second/2.0 (+https://site.test)");
+        assert!(!allowed(&policy, "/page"));
+    }
+
+    #[test]
+    fn only_a_single_star_is_the_group_for_everyone() {
+        assert_eq!(agent_token(" * "), "*");
+        assert_eq!(agent_token("AnchorGenius*"), "anchorgenius");
+        for agent in ["*bot", "*anchorgeniuscrawl", "**"] {
+            let body = format!("User-agent: {agent}\nDisallow: /\n");
+            assert!(allowed(&RobotsPolicy::parse(&body, UA), "/page"), "{agent}");
+        }
     }
 
     #[test]
