@@ -309,10 +309,13 @@ dependencies = [
  "crawl-store",
  "crawl-sync",
  "flate2",
+ "rusqlite",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
+ "tracing",
+ "url",
 ]
 
 [[package]]

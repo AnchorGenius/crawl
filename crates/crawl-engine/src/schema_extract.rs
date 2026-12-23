@@ -4,6 +4,7 @@ use scraper::{ElementRef, Html, Node, Selector};
 use serde_json::{Map, Value};
 use url::Url;
 
+use crate::parser::document_base_url;
 use crate::schema_types::{
     DiscoveryMeta, FeedLink, HreflangLink, JsonLdBlock, SchemaEntity, SchemaEntityStatus,
     SchemaPropStatus, SchemaProperty, SchemaSyntax, SchemaValueKind, SocialCardMeta,
@@ -110,8 +111,9 @@ pub fn extract_structured_data(html: &str, final_url: &Url) -> ExtractedStructur
     let microdata_count = extract_microdata(&doc, &mut entities);
     let rdfa_count = extract_rdfa(&doc, &mut entities);
     let social = extract_social_cards(&doc);
-    let discovery = extract_discovery_meta(&doc, final_url);
-    let dom = extract_dom_context(&doc, final_url);
+    let base_url = document_base_url(&doc, final_url);
+    let discovery = extract_discovery_meta(&doc, final_url, &base_url);
+    let dom = extract_dom_context(&doc, final_url, &base_url);
 
     ExtractedStructuredData {
         json_ld_blocks,
@@ -1284,8 +1286,8 @@ fn extract_social_cards(doc: &Html) -> SocialCardMeta {
     social
 }
 
-fn urls_match_exact(raw_href: &str, final_url: &Url) -> bool {
-    let Ok(resolved) = final_url.join(raw_href.trim()) else {
+fn urls_match_exact(raw_href: &str, final_url: &Url, base_url: &Url) -> bool {
+    let Ok(resolved) = base_url.join(raw_href.trim()) else {
         return false;
     };
     let host_a = resolved.host_str().map(str::to_ascii_lowercase);
@@ -1303,7 +1305,7 @@ pub(crate) fn normalize_path_for_compare(path: &str) -> &str {
     if trimmed.is_empty() { "/" } else { trimmed }
 }
 
-fn extract_discovery_meta(doc: &Html, final_url: &Url) -> DiscoveryMeta {
+fn extract_discovery_meta(doc: &Html, final_url: &Url, base_url: &Url) -> DiscoveryMeta {
     let mut discovery = DiscoveryMeta {
         lang_attr: doc
             .select(selector_html())
@@ -1366,7 +1368,7 @@ fn extract_discovery_meta(doc: &Html, final_url: &Url) -> DiscoveryMeta {
                 discovery.hreflang_links.push(HreflangLink {
                     lang: lang.to_owned(),
                     href: href.to_owned(),
-                    is_self: urls_match_exact(href, final_url),
+                    is_self: urls_match_exact(href, final_url, base_url),
                     is_valid_bcp47: is_valid_bcp47_tag(lang),
                 });
             }
@@ -1398,7 +1400,7 @@ fn extract_discovery_meta(doc: &Html, final_url: &Url) -> DiscoveryMeta {
     discovery
 }
 
-fn extract_dom_context(doc: &Html, final_url: &Url) -> PageDomContext {
+fn extract_dom_context(doc: &Html, final_url: &Url, base_url: &Url) -> PageDomContext {
     let title = doc
         .select(selector_title())
         .next()
@@ -1415,7 +1417,11 @@ fn extract_dom_context(doc: &Html, final_url: &Url) -> PageDomContext {
         {
             let trimmed = href.trim();
             if !trimmed.is_empty() {
-                canonical = Some(trimmed.to_owned());
+                // Keep the text from the page, unless `<base href>` changes what it points to.
+                canonical = match base_url.join(trimmed) {
+                    Ok(resolved) if base_url != final_url => Some(resolved.to_string()),
+                    _ => Some(trimmed.to_owned()),
+                };
                 break;
             }
         }

@@ -10,6 +10,8 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use url::{Host, Url};
 
+use crate::net_guard::{NetworkGuard, find_blocked_address};
+
 pub const DEFAULT_PROBE_USER_AGENT: &str = concat!(
     "AnchorGeniusCrawl/",
     env!("CARGO_PKG_VERSION"),
@@ -45,6 +47,9 @@ fn is_redirect_status(status: u16) -> bool {
 }
 
 fn concise_reqwest_error(err: &reqwest::Error) -> String {
+    if let Some(blocked) = find_blocked_address(err) {
+        return blocked.to_string();
+    }
     if err.is_timeout() {
         return "Request timed out".to_owned();
     }
@@ -74,19 +79,31 @@ fn concise_reqwest_error(err: &reqwest::Error) -> String {
     }
 }
 
+/// HTTP client for link probes, limited to the addresses the crawl may reach.
+#[derive(Clone)]
+pub struct ProbeClient {
+    client: Client,
+    guard: NetworkGuard,
+}
+
 /// Build an async HTTP client configured for polite manual-redirect link probing.
-pub fn build_probe_client(user_agent: &str) -> Result<Client, reqwest::Error> {
+pub fn build_probe_client(
+    user_agent: &str,
+    guard: NetworkGuard,
+) -> Result<ProbeClient, reqwest::Error> {
     let ua = if user_agent.trim().is_empty() {
         DEFAULT_PROBE_USER_AGENT
     } else {
         user_agent.trim()
     };
-    Client::builder()
+    let client = Client::builder()
         .user_agent(ua)
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(PROBE_CONNECT_TIMEOUT_SECS))
         .timeout(Duration::from_secs(PROBE_TIMEOUT_SECS))
-        .build()
+        .dns_resolver(guard.resolver())
+        .build()?;
+    Ok(ProbeClient { client, guard })
 }
 
 /// Return true if `raw` is an HTTP(S) URL pointing at localhost or a loopback IP.
@@ -107,7 +124,7 @@ pub fn is_loopback_url(raw: &str) -> bool {
 
 /// Probe a single URL using `HEAD` (falling back to header-only `GET` on 403/405/501)
 /// and trace up to 6 manual redirect hops within a strict overall per-URL deadline.
-pub async fn probe_url_status(client: &Client, url: &str) -> LinkProbeResult {
+pub async fn probe_url_status(client: &ProbeClient, url: &str) -> LinkProbeResult {
     match tokio::time::timeout(
         Duration::from_secs(PROBE_URL_MAX_TOTAL_SECS),
         probe_url_status_inner(client, url),
@@ -127,7 +144,8 @@ pub async fn probe_url_status(client: &Client, url: &str) -> LinkProbeResult {
     }
 }
 
-async fn probe_url_status_inner(client: &Client, url: &str) -> LinkProbeResult {
+async fn probe_url_status_inner(probe: &ProbeClient, url: &str) -> LinkProbeResult {
+    let client = &probe.client;
     let original_trimmed = url.trim();
     let parsed = match Url::parse(original_trimmed) {
         Ok(u) => u,
@@ -161,6 +179,17 @@ async fn probe_url_status_inner(client: &Client, url: &str) -> LinkProbeResult {
     let mut redirect_hops: u8 = 0;
 
     for hop in 0..=MAX_REDIRECT_HOPS {
+        if let Err(blocked) = probe.guard.check_url(&current).await {
+            return LinkProbeResult {
+                url: url.to_owned(),
+                status_code: 0,
+                initial_status_code,
+                redirect_hops,
+                final_url: (redirect_hops > 0).then(|| current.to_string()),
+                error_message: Some(blocked.to_string()),
+                checked_at_unix_ms: now_unix_ms(),
+            };
+        }
         let resp = match client.head(current.clone()).send().await {
             Ok(r) => r,
             Err(err) => {
@@ -275,11 +304,13 @@ pub async fn probe_urls_batch(
     urls: Vec<String>,
     max_concurrency: usize,
     user_agent: &str,
+    guard: NetworkGuard,
 ) -> Vec<LinkProbeResult> {
     probe_urls_batch_with_timeout(
         urls,
         max_concurrency,
         user_agent,
+        guard,
         Duration::from_secs(PROBE_BATCH_DEFAULT_TIMEOUT_SECS),
     )
     .await
@@ -292,6 +323,7 @@ pub async fn probe_urls_batch_with_timeout(
     urls: Vec<String>,
     max_concurrency: usize,
     user_agent: &str,
+    guard: NetworkGuard,
     overall_timeout: Duration,
 ) -> Vec<LinkProbeResult> {
     let mut seen = HashSet::new();
@@ -311,7 +343,7 @@ pub async fn probe_urls_batch_with_timeout(
         return Vec::new();
     }
 
-    let client = match build_probe_client(user_agent) {
+    let client = match build_probe_client(user_agent, guard) {
         Ok(c) => c,
         Err(err) => {
             let msg = format!("Failed to build HTTP probe client: {err}");
@@ -442,10 +474,42 @@ mod tests {
         (format!("http://{addr}"), head_hits, get_hits)
     }
 
+    fn local_guard(origin: &str) -> NetworkGuard {
+        NetworkGuard::for_start_url(&Url::parse(origin).expect("origin"))
+    }
+
+    fn local_client(origin: &str) -> ProbeClient {
+        build_probe_client(DEFAULT_PROBE_USER_AGENT, local_guard(origin)).expect("client")
+    }
+
+    #[tokio::test]
+    async fn public_crawl_never_probes_private_link_targets() {
+        let (origin, head_hits, get_hits) = spawn_probe_fixture().await;
+        let results = probe_urls_batch(
+            vec![format!("{origin}/ok"), "http://rebind.test/ok".to_owned()],
+            4,
+            DEFAULT_PROBE_USER_AGENT,
+            NetworkGuard::for_test(
+                "https://public.test/",
+                &[("public.test", "8.8.8.8"), ("rebind.test", "127.0.0.1")],
+                crate::net_guard::is_public_ip,
+            ),
+        )
+        .await;
+        assert_eq!(results.len(), 2);
+        for res in &results {
+            assert_eq!(res.status_code, 0);
+            let message = res.error_message.as_deref().unwrap_or_default();
+            assert!(message.contains("private or local address"), "{message}");
+        }
+        assert_eq!(head_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(get_hits.load(Ordering::Relaxed), 0);
+    }
+
     #[tokio::test]
     async fn probes_direct_200_via_head() {
         let (origin, head_hits, get_hits) = spawn_probe_fixture().await;
-        let client = build_probe_client(DEFAULT_PROBE_USER_AGENT).expect("client");
+        let client = local_client(&origin);
         let url = format!("{origin}/ok");
 
         let res = probe_url_status(&client, &url).await;
@@ -463,7 +527,7 @@ mod tests {
     #[tokio::test]
     async fn probes_single_301_to_200_redirect_chain() {
         let (origin, _, _) = spawn_probe_fixture().await;
-        let client = build_probe_client(DEFAULT_PROBE_USER_AGENT).expect("client");
+        let client = local_client(&origin);
         let url = format!("{origin}/redir-1");
 
         let res = probe_url_status(&client, &url).await;
@@ -478,7 +542,7 @@ mod tests {
     #[tokio::test]
     async fn probes_multi_hop_302_to_301_to_404_broken_target() {
         let (origin, _, _) = spawn_probe_fixture().await;
-        let client = build_probe_client(DEFAULT_PROBE_USER_AGENT).expect("client");
+        let client = local_client(&origin);
         let url = format!("{origin}/chain-start");
 
         let res = probe_url_status(&client, &url).await;
@@ -495,7 +559,7 @@ mod tests {
     #[tokio::test]
     async fn falls_back_to_get_when_head_returns_405() {
         let (origin, head_hits, get_hits) = spawn_probe_fixture().await;
-        let client = build_probe_client(DEFAULT_PROBE_USER_AGENT).expect("client");
+        let client = local_client(&origin);
         let url = format!("{origin}/no-head");
 
         let res = probe_url_status(&client, &url).await;
@@ -514,7 +578,7 @@ mod tests {
         let addr = listener.local_addr().expect("addr");
         drop(listener);
 
-        let client = build_probe_client(DEFAULT_PROBE_USER_AGENT).expect("client");
+        let client = local_client(&format!("http://{addr}"));
         let url = format!("http://{addr}/down");
 
         let res = probe_url_status(&client, &url).await;
@@ -547,6 +611,7 @@ mod tests {
             ],
             4,
             DEFAULT_PROBE_USER_AGENT,
+            local_guard(&origin),
         )
         .await;
 
@@ -591,6 +656,7 @@ mod tests {
             vec![ok_url.clone(), stall_url],
             4,
             DEFAULT_PROBE_USER_AGENT,
+            local_guard(&ok_origin),
             Duration::from_millis(350),
         )
         .await;

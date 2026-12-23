@@ -1,3 +1,5 @@
+pub mod charset;
+pub mod chrome_sandbox;
 pub mod content;
 pub mod content_dom;
 pub mod content_signals;
@@ -5,6 +7,7 @@ pub mod content_types;
 pub mod crawler;
 pub mod js_renderer;
 pub mod link_probe;
+pub mod net_guard;
 pub mod parser;
 pub mod renderer;
 pub mod robots;
@@ -15,7 +18,11 @@ pub mod schema_validate;
 pub mod sitemap;
 pub mod types;
 
-pub use content::{analyze_content_html, decompress_snapshot_utf8};
+pub use charset::decode_html_body;
+pub use chrome_sandbox::{
+    NO_SANDBOX_ARG, is_sandbox_launch_error, should_disable_sandbox_initially,
+};
+pub use content::{analyze_content_html, decompress_snapshot_html, decompress_snapshot_utf8};
 pub use content_dom::extract_dom_content;
 pub use content_signals::{diff_content_sections, enrich_content_signals};
 pub use content_types::{
@@ -28,10 +35,11 @@ pub use content_types::{
 pub use crawler::{CrawlEngine, CrawlError, LiveWeirs, normalize_start_url};
 pub use js_renderer::{CHROME_BIN_ENV, JsBrowserRenderer, detect_chrome_binary};
 pub use link_probe::{
-    DEFAULT_PROBE_USER_AGENT, LinkProbeResult, build_probe_client, is_loopback_url,
+    DEFAULT_PROBE_USER_AGENT, LinkProbeResult, ProbeClient, build_probe_client, is_loopback_url,
     probe_url_status, probe_urls_batch, probe_urls_batch_with_timeout,
 };
-pub use renderer::{FetchOutcome, HttpRenderer, PageRenderer, RenderError};
+pub use net_guard::{BlockedAddress, NetworkGuard, is_public_ip};
+pub use renderer::{FetchOutcome, HttpRenderer, PageRenderer, RenderError, TextFetchOutcome};
 pub use robots::RobotsPolicy;
 pub use schema::analyze_structured_data_html;
 pub use schema_extract::{

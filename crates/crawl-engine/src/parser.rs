@@ -70,6 +70,15 @@ pub fn compress_snapshot(raw_html: &[u8]) -> (Vec<u8>, String) {
     (gzip, digest)
 }
 
+/// Base URL for relative links: the first valid `<base href>` in `<head>`, or `final_url`.
+pub(crate) fn document_base_url(doc: &Html, final_url: &Url) -> Url {
+    let base_sel = Selector::parse("head base[href]").expect("valid selector");
+    doc.select(&base_sel)
+        .filter_map(|el| final_url.join(el.value().attr("href")?.trim()).ok())
+        .find(|base| matches!(base.scheme(), "http" | "https"))
+        .unwrap_or_else(|| final_url.clone())
+}
+
 fn clean_text(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -137,6 +146,7 @@ fn collect_json_ld_types(val: &serde_json::Value, out: &mut Vec<String>) {
 /// Extract core technical SEO fields and links from HTML.
 pub fn parse_html(html: &str, final_url: &Url, include_subdomains: bool) -> ParsedHtml {
     let doc = Html::parse_document(html);
+    let base_url = document_base_url(&doc, final_url);
 
     let title_sel = Selector::parse("title").expect("valid selector");
     let title = doc
@@ -174,7 +184,7 @@ pub fn parse_html(html: &str, final_url: &Url, include_subdomains: bool) -> Pars
             .split_whitespace()
             .any(|token| token.eq_ignore_ascii_case("canonical"))
             && let Some(href) = el.value().attr("href")
-            && let Ok(resolved) = final_url.join(href.trim())
+            && let Ok(resolved) = base_url.join(href.trim())
             && let Some(norm) = normalize_url(&resolved)
         {
             canonical_url = Some(norm);
@@ -246,7 +256,7 @@ pub fn parse_html(html: &str, final_url: &Url, include_subdomains: bool) -> Pars
         {
             continue;
         }
-        let Ok(resolved) = final_url.join(trimmed) else {
+        let Ok(resolved) = base_url.join(trimmed) else {
             continue;
         };
         let Some(target_url) = normalize_url(&resolved) else {
@@ -382,4 +392,64 @@ pub fn detect_issues(
     }
 
     issues
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(html: &str) -> ParsedHtml {
+        let url = Url::parse("https://shop.test/de/list/page.html").expect("url");
+        parse_html(html, &url, false)
+    }
+
+    fn targets(parsed: &ParsedHtml) -> Vec<(&str, bool)> {
+        parsed
+            .links
+            .iter()
+            .map(|l| (l.target_url.as_str(), l.is_internal))
+            .collect()
+    }
+
+    #[test]
+    fn base_href_resolves_links_and_canonical() {
+        let parsed = parse(
+            "<html><head><base href=\"/app/\"><link rel=\"canonical\" href=\"page\"></head>\
+             <body><a href=\"one\">1</a><a href=\"/two\">2</a>\
+             <a href=\"https://other.test/three\">3</a></body></html>",
+        );
+        assert_eq!(parsed.canonical_url.as_deref(), Some("https://shop.test/app/page"));
+        assert_eq!(
+            targets(&parsed),
+            vec![
+                ("https://shop.test/app/one", true),
+                ("https://shop.test/two", true),
+                ("https://other.test/three", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn base_on_another_host_makes_relative_links_external() {
+        let parsed = parse(
+            "<head><base href=\"https://cdn.test/x/\"></head><body><a href=\"one\">1</a></body>",
+        );
+        assert_eq!(targets(&parsed), vec![("https://cdn.test/x/one", false)]);
+    }
+
+    #[test]
+    fn invalid_base_values_are_skipped() {
+        let parsed = parse(
+            "<head><base target=\"_blank\"><base href=\"javascript:alert(1)\">\
+             <base href=\"https://\"><base href=\"/ok/\"><base href=\"/late/\"></head>\
+             <body><a href=\"one\">1</a></body>",
+        );
+        assert_eq!(targets(&parsed), vec![("https://shop.test/ok/one", true)]);
+    }
+
+    #[test]
+    fn page_without_base_uses_its_final_url() {
+        let parsed = parse("<body><a href=\"one\">1</a></body>");
+        assert_eq!(targets(&parsed), vec![("https://shop.test/de/list/one", true)]);
+    }
 }

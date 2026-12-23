@@ -3,7 +3,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -11,6 +11,10 @@ use tokio::process::Command;
 use tokio::time::timeout;
 use url::Url;
 
+use crate::chrome_sandbox::{
+    NO_SANDBOX_ARG, is_sandbox_launch_error, should_disable_sandbox_initially,
+};
+use crate::net_guard::NetworkGuard;
 use crate::renderer::{FetchOutcome, HttpRenderer, PageRenderer, RenderError};
 
 /// Environment variable overriding Chrome or Chromium binary discovery.
@@ -250,6 +254,68 @@ fn is_html_content_type(content_type: Option<&str>) -> bool {
         .unwrap_or(false)
 }
 
+/// `Content-Type` for a rendered page. Chrome always writes the DOM as UTF-8, so the character set
+/// of the original response no longer applies.
+fn rendered_content_type(original: Option<&str>) -> String {
+    let mime = original
+        .and_then(|ct| ct.split(';').next())
+        .map(str::trim)
+        .filter(|mime| !mime.is_empty())
+        .unwrap_or("text/html");
+    format!("{mime}; charset=utf-8")
+}
+
+/// Return true when the dumped DOM is Chrome's own "This site can't be reached" page.
+fn is_chrome_error_page(dom: &[u8]) -> bool {
+    let contains = |needle: &[u8]| dom.windows(needle.len()).any(|w| w == needle);
+    contains(b"id=\"main-frame-error\"") && contains(b"class=\"neterror\"")
+}
+
+/// Command line for one `--dump-dom` run.
+fn dump_dom_args(
+    url: &Url,
+    profile_dir: &Path,
+    virtual_time_budget_ms: u64,
+    host_resolver_rules: Option<&str>,
+    no_sandbox: bool,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = [
+        "--headless=new",
+        "--disable-gpu",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-dev-shm-usage",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--disable-sync",
+        "--disable-crash-reporter",
+        "--password-store=basic",
+        "--use-mock-keychain",
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect();
+    if no_sandbox {
+        args.push(NO_SANDBOX_ARG.into());
+    }
+    if let Some(rules) = host_resolver_rules {
+        args.push(format!("--host-resolver-rules={rules}").into());
+    }
+    args.push(os_flag_with_path("--user-data-dir=", profile_dir));
+    args.push("--dump-dom".into());
+    args.push(format!("--virtual-time-budget={virtual_time_budget_ms}").into());
+    args.push(url.as_str().into());
+    args
+}
+
+/// Result of one headless Chrome run.
+enum ChromeRun {
+    Rendered(Vec<u8>),
+    /// The operating system blocked the Chrome sandbox, so Chrome never opened the page.
+    SandboxBlocked,
+    Failed,
+}
+
 /// Hybrid HTTP + lazy headless Chrome renderer.
 ///
 /// Always fetches over HTTP first so real status codes, content types, and redirect chains are
@@ -261,30 +327,40 @@ pub struct JsBrowserRenderer {
     timeout_ms: u64,
     virtual_time_budget_ms: u64,
     max_body_bytes: usize,
+    guard: NetworkGuard,
+    /// Starts with the sandbox on. Changes only after Chrome reports that its sandbox is blocked.
+    no_sandbox: AtomicBool,
 }
 
 impl JsBrowserRenderer {
-    pub fn new(user_agent: &str, timeout_ms: u64) -> Result<Self, RenderError> {
+    pub fn new(
+        user_agent: &str,
+        timeout_ms: u64,
+        guard: NetworkGuard,
+    ) -> Result<Self, RenderError> {
         let chrome_bin = detect_chrome_binary().ok_or_else(|| {
             RenderError::BrowserUnavailable(format!(
                 "no Chrome or Chromium binary found on PATH; install Chrome or set {CHROME_BIN_ENV}"
             ))
         })?;
-        Self::with_binary(user_agent, timeout_ms, chrome_bin)
+        Self::with_binary(user_agent, timeout_ms, chrome_bin, guard)
     }
 
     pub fn with_binary(
         user_agent: &str,
         timeout_ms: u64,
         chrome_bin: PathBuf,
+        guard: NetworkGuard,
     ) -> Result<Self, RenderError> {
-        let http = HttpRenderer::new(user_agent, timeout_ms)?;
+        let http = HttpRenderer::new(user_agent, timeout_ms, guard.clone())?;
         Ok(Self {
             http,
             chrome_bin,
             timeout_ms,
             virtual_time_budget_ms: DEFAULT_VIRTUAL_TIME_BUDGET_MS,
             max_body_bytes: MAX_BODY_BYTES,
+            guard,
+            no_sandbox: AtomicBool::new(should_disable_sandbox_initially()),
         })
     }
 
@@ -293,6 +369,25 @@ impl JsBrowserRenderer {
     }
 
     async fn render_dom(&self, final_url: &Url) -> Option<Vec<u8>> {
+        let no_sandbox = self.no_sandbox.load(Ordering::Relaxed);
+        match self.run_chrome(final_url, no_sandbox).await {
+            ChromeRun::Rendered(dom) => return Some(dom),
+            ChromeRun::Failed => return None,
+            ChromeRun::SandboxBlocked if no_sandbox => return None,
+            ChromeRun::SandboxBlocked => {}
+        }
+        tracing::warn!(
+            url = %final_url,
+            "the operating system blocks the Chrome sandbox; retrying without it"
+        );
+        let ChromeRun::Rendered(dom) = self.run_chrome(final_url, true).await else {
+            return None;
+        };
+        self.no_sandbox.store(true, Ordering::Relaxed);
+        Some(dom)
+    }
+
+    async fn run_chrome(&self, final_url: &Url, no_sandbox: bool) -> ChromeRun {
         let render_timeout_ms = self.timeout_ms.max(MIN_RENDER_TIMEOUT_MS);
         let render_timeout = Duration::from_millis(render_timeout_ms);
 
@@ -304,7 +399,7 @@ impl JsBrowserRenderer {
                     error = %err,
                     "failed to create isolated Chrome profile dir; falling back to HTTP body"
                 );
-                return None;
+                return ChromeRun::Failed;
             }
         };
         let profile_dir = temp_dir.path().join("profile");
@@ -318,31 +413,23 @@ impl JsBrowserRenderer {
                     error = %err,
                     "failed to open Chrome output capture files; falling back to HTTP body"
                 );
-                return None;
+                return ChromeRun::Failed;
             }
         };
 
+        let host_resolver_rules = self.guard.chrome_resolver_rules().await;
         let mut cmd = Command::new(&self.chrome_bin);
-        cmd.arg("--headless=new")
-            .arg("--disable-gpu")
-            .arg("--no-sandbox")
-            .arg("--no-first-run")
-            .arg("--no-default-browser-check")
-            .arg("--disable-dev-shm-usage")
-            .arg("--disable-extensions")
-            .arg("--disable-background-networking")
-            .arg("--disable-sync")
-            .arg("--disable-crash-reporter")
-            .arg("--password-store=basic")
-            .arg("--use-mock-keychain")
-            .arg(os_flag_with_path("--user-data-dir=", &profile_dir))
-            .arg("--dump-dom")
-            .arg(format!("--virtual-time-budget={}", self.virtual_time_budget_ms))
-            .arg(final_url.as_str())
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(stdout_file))
-            .stderr(Stdio::from(stderr_file))
-            .kill_on_drop(true);
+        cmd.args(dump_dom_args(
+            final_url,
+            &profile_dir,
+            self.virtual_time_budget_ms,
+            host_resolver_rules.as_deref(),
+            no_sandbox,
+        ))
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .kill_on_drop(true);
 
         let mut child = match cmd.spawn() {
             Ok(child) => child,
@@ -353,37 +440,47 @@ impl JsBrowserRenderer {
                     error = %err,
                     "failed to spawn headless Chrome; falling back to HTTP body"
                 );
-                return None;
+                return ChromeRun::Failed;
             }
         };
 
         match timeout(render_timeout, child.wait()).await {
             Ok(Ok(status)) => {
+                let stdout = fs::read(&stdout_path).unwrap_or_default();
                 if !status.success() {
                     let stderr_bytes = fs::read(&stderr_path).unwrap_or_default();
                     let stderr = String::from_utf8_lossy(&stderr_bytes);
+                    if stdout.is_empty() && is_sandbox_launch_error(&stderr) {
+                        return ChromeRun::SandboxBlocked;
+                    }
                     tracing::warn!(
                         url = %final_url,
                         status = ?status.code(),
                         stderr = %stderr.trim(),
                         "headless Chrome exited with error; falling back to HTTP body"
                     );
-                    return None;
+                    return ChromeRun::Failed;
                 }
-                let stdout = fs::read(&stdout_path).unwrap_or_default();
+                if is_chrome_error_page(&stdout) {
+                    tracing::warn!(
+                        url = %final_url,
+                        "headless Chrome could not open the page; falling back to HTTP body"
+                    );
+                    return ChromeRun::Failed;
+                }
                 if stdout.is_empty() || stdout.iter().all(u8::is_ascii_whitespace) {
                     tracing::warn!(
                         url = %final_url,
                         "headless Chrome returned empty DOM; falling back to HTTP body"
                     );
-                    return None;
+                    return ChromeRun::Failed;
                 }
                 let rendered = if stdout.len() > self.max_body_bytes {
                     stdout[..self.max_body_bytes].to_vec()
                 } else {
                     stdout
                 };
-                Some(rendered)
+                ChromeRun::Rendered(rendered)
             }
             Ok(Err(err)) => {
                 tracing::warn!(
@@ -392,7 +489,7 @@ impl JsBrowserRenderer {
                     error = %err,
                     "failed waiting on headless Chrome; falling back to HTTP body"
                 );
-                None
+                ChromeRun::Failed
             }
             Err(_) => {
                 let _ = child.kill().await;
@@ -402,7 +499,7 @@ impl JsBrowserRenderer {
                     timeout_ms = render_timeout_ms,
                     "headless Chrome render timed out; falling back to HTTP body"
                 );
-                None
+                ChromeRun::Failed
             }
         }
     }
@@ -422,6 +519,7 @@ impl PageRenderer for JsBrowserRenderer {
 
         if let Some(rendered_body) = self.render_dom(&outcome.final_url).await {
             outcome.body = rendered_body;
+            outcome.content_type = Some(rendered_content_type(outcome.content_type.as_deref()));
             outcome.response_time_ms = started.elapsed().as_millis() as u64;
         }
 
@@ -519,6 +617,10 @@ mod tests {
 
     async fn spawn_js_fixture_site() -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        serve_js_fixture_site(listener)
+    }
+
+    fn serve_js_fixture_site(listener: TcpListener) -> String {
         let addr = listener.local_addr().expect("addr");
         tokio::spawn(async move {
             loop {
@@ -577,6 +679,200 @@ mod tests {
         format!("http://{addr}/")
     }
 
+    /// Real Chrome output on a Linux host that blocks unprivileged user namespaces.
+    const SANDBOX_ERROR: &str = "[1:1:0101/000000.000:FATAL:zygote_host_impl_linux.cc(128)] No usable sandbox! See the docs.";
+
+    /// Stub Chrome that writes one line per run (`sandbox` or `no-sandbox`) to `runs.log`.
+    #[cfg(unix)]
+    struct ChromeStub {
+        root: PathBuf,
+        renderer: JsBrowserRenderer,
+    }
+
+    #[cfg(unix)]
+    impl ChromeStub {
+        fn new(prefix: &str, start: &Url, sandboxed: &str, unsandboxed: &str) -> Self {
+            let root = unique_temp_dir(prefix);
+            let log = root.join("runs.log");
+            let script = format!(
+                "#!/bin/sh\n\
+                 [ \"$1\" = --ag-probe ] && exit 0\n\
+                 case \" $* \" in\n\
+                 *\" --no-sandbox \"*) echo no-sandbox >> '{log}'\n{unsandboxed}\n;;\n\
+                 *) echo sandbox >> '{log}'\n{sandboxed}\n;;\n\
+                 esac\n",
+                log = log.display()
+            );
+            let bin = write_executable_stub(&root, "chrome", &script);
+            // Another test thread can fork while the stub is open for writing. Then the first
+            // start fails with "text file busy".
+            for _ in 0..100 {
+                if std::process::Command::new(&bin)
+                    .arg("--ag-probe")
+                    .status()
+                    .is_ok()
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let mut renderer = JsBrowserRenderer::with_binary(
+                "TestAgent/1.0",
+                5_000,
+                bin,
+                NetworkGuard::for_start_url(start),
+            )
+            .expect("renderer");
+            // The test host can be a container. Start from the normal desktop state.
+            renderer.no_sandbox = AtomicBool::new(false);
+            Self { root, renderer }
+        }
+
+        async fn fetch_body(&self, url: &Url) -> String {
+            let out = self.renderer.fetch(url).await.expect("fetch");
+            String::from_utf8_lossy(&out.body).into_owned()
+        }
+
+        fn runs(&self) -> Vec<String> {
+            fs::read_to_string(self.root.join("runs.log"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ChromeStub {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sandbox_block_retries_once_without_sandbox_and_remembers_it() {
+        let home = Url::parse(&spawn_js_fixture_site().await).expect("url");
+        let stub = ChromeStub::new(
+            "sandbox-block",
+            &home,
+            &format!("echo '{SANDBOX_ERROR}' >&2\nexit 133"),
+            "echo '<html><title>Rendered</title></html>'",
+        );
+
+        assert!(stub.fetch_body(&home).await.contains("Rendered"));
+        assert_eq!(stub.runs(), ["sandbox", "no-sandbox"]);
+
+        // The next page does not pay for a second failed start.
+        assert!(stub.fetch_body(&home).await.contains("Rendered"));
+        assert_eq!(stub.runs(), ["sandbox", "no-sandbox", "no-sandbox"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn other_chrome_failures_never_turn_the_sandbox_off() {
+        let home = Url::parse(&spawn_js_fixture_site().await).expect("url");
+        let console_spoof = "echo '[1:1:INFO:CONSOLE:1] \"x' >&2\necho 'No usable sandbox!' >&2\nexit 1";
+        let page_opened = format!("echo '<p>page</p>'\necho '{SANDBOX_ERROR}' >&2\nexit 1");
+        let clean_exit = format!("echo '{SANDBOX_ERROR}' >&2\nexit 0");
+        for (name, sandboxed) in [
+            ("generic", "echo 'GPU process crashed' >&2\nexit 1"),
+            ("console", console_spoof),
+            ("opened", page_opened.as_str()),
+            ("clean", clean_exit.as_str()),
+        ] {
+            let stub = ChromeStub::new(name, &home, sandboxed, "echo '<p>unsafe</p>'");
+            let body = stub.fetch_body(&home).await;
+            assert!(body.contains("Initial Shell"), "{name}: keeps the HTTP body");
+            assert_eq!(stub.runs(), ["sandbox"], "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn chrome_error_page_never_replaces_the_http_body() {
+        let home = Url::parse(&spawn_js_fixture_site().await).expect("url");
+        let stub = ChromeStub::new(
+            "neterror",
+            &home,
+            r#"echo '<html><body id="t" class="neterror"><div id="main-frame-error"></div></body></html>'"#,
+            "exit 1",
+        );
+        assert!(
+            stub.fetch_body(&home)
+                .await
+                .contains("Initial Shell")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rendered_page_is_declared_as_utf8() {
+        let home = Url::parse(&spawn_js_fixture_site().await).expect("url");
+        let stub = ChromeStub::new("utf8", &home, "echo '<p>Geräte</p>'", "exit 1");
+        let out = stub.renderer.fetch(&home).await.expect("fetch");
+        assert_eq!(
+            out.content_type.as_deref(),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(
+            rendered_content_type(Some("text/html; charset=iso-8859-1")),
+            "text/html; charset=utf-8"
+        );
+    }
+
+    #[test]
+    fn chrome_arguments_keep_the_sandbox_unless_asked() {
+        let url = Url::parse("https://example.test/a").expect("url");
+        let args = |rules: Option<&str>, no_sandbox: bool| -> Vec<String> {
+            dump_dom_args(&url, Path::new("/tmp/profile"), 5_000, rules, no_sandbox)
+                .into_iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect()
+        };
+
+        let safe = args(None, false);
+        assert!(!safe.iter().any(|a| a.contains("sandbox")));
+        assert!(!safe.iter().any(|a| a.contains("host-resolver-rules")));
+        assert!(safe.contains(&"--user-data-dir=/tmp/profile".to_string()));
+        assert!(safe.contains(&"--virtual-time-budget=5000".to_string()));
+        assert_eq!(safe.last().map(String::as_str), Some("https://example.test/a"));
+
+        let open = args(Some("MAP localhost ~NOTFOUND"), true);
+        assert_eq!(open.iter().filter(|a| *a == NO_SANDBOX_ARG).count(), 1);
+        assert!(open.contains(&"--host-resolver-rules=MAP localhost ~NOTFOUND".to_string()));
+        assert_eq!(open.last().map(String::as_str), Some("https://example.test/a"));
+    }
+
+    /// Real Chrome: a page of a public crawl cannot send the browser to a local server.
+    #[tokio::test]
+    async fn real_chrome_does_not_open_local_addresses_in_a_public_crawl() {
+        let Some(chrome_bin) = detect_chrome_binary() else {
+            return;
+        };
+        let local = Url::parse(&spawn_js_fixture_site().await).expect("url");
+        let open = |guard: NetworkGuard| {
+            JsBrowserRenderer::with_binary("TestAgent/1.0", 20_000, chrome_bin.clone(), guard)
+                .expect("renderer")
+        };
+
+        let dom = open(NetworkGuard::for_start_url(&local))
+            .render_dom(&local)
+            .await
+            .expect("a local crawl may open local pages");
+        assert!(String::from_utf8_lossy(&dom).contains("Hydrated By JS"));
+
+        let public = open(NetworkGuard::public_only());
+        let mut targets = vec![local.clone(), local.clone()];
+        targets[1].set_host(Some("localhost")).expect("host");
+        if let Ok(listener) = TcpListener::bind("[::1]:0").await {
+            targets.push(Url::parse(&serve_js_fixture_site(listener)).expect("url"));
+        }
+        for url in targets {
+            assert!(public.render_dom(&url).await.is_none(), "{url}");
+        }
+    }
+
     #[tokio::test]
     async fn js_renderer_falls_back_gracefully_when_chrome_fails_or_returns_empty() {
         let start = spawn_js_fixture_site().await;
@@ -587,9 +883,11 @@ mod tests {
         let root = unique_temp_dir("js-fallback");
         let failing_bin = write_executable_stub(&root, "fail-chrome", "#!/bin/sh\nexit 1\n");
         let empty_bin = write_executable_stub(&root, "empty-chrome", "#!/bin/sh\nexit 0\n");
+        let guard = NetworkGuard::for_start_url(&home_url);
 
         let fail_renderer =
-            JsBrowserRenderer::with_binary("TestAgent/1.0", 5_000, failing_bin).expect("renderer");
+            JsBrowserRenderer::with_binary("TestAgent/1.0", 5_000, failing_bin, guard.clone())
+                .expect("renderer");
         let out = fail_renderer.fetch(&home_url).await.expect("fetch fallback");
         assert_eq!(out.status_code, 200);
         let body = String::from_utf8_lossy(&out.body);
@@ -603,7 +901,8 @@ mod tests {
         assert_eq!(out_xml.body, b"<root/>");
 
         let empty_renderer =
-            JsBrowserRenderer::with_binary("TestAgent/1.0", 5_000, empty_bin).expect("renderer");
+            JsBrowserRenderer::with_binary("TestAgent/1.0", 5_000, empty_bin, guard)
+                .expect("renderer");
         let out_empty = empty_renderer
             .fetch(&home_url)
             .await

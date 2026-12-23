@@ -774,24 +774,19 @@ fn apply_true_bfs_depths(
     Ok(())
 }
 
+/// Collect every `(raw template, issue code)` pair of the older run.
+///
+/// Raw template names are used, because `Other (N paths)` changes its name and its content from
+/// run to run. `flat_root` comes from the newer run, so both runs name root pages the same way.
 fn load_baseline_issue_signatures(
     conn: &Connection,
     compare_run_id: i64,
+    flat_root: bool,
 ) -> Result<HashSet<(String, String)>, StoreError> {
     let pages = load_scan_pages(conn, compare_run_id)?;
-    let single_count = pages
-        .iter()
-        .filter(|p| classify_url_template(&p.url).0 == "__ROOT_SINGLE__")
-        .count();
-    let flat_root = single_count > 12;
     let mut sigs = HashSet::new();
     for p in &pages {
-        let (raw, _, _) = classify_url_template(&p.url);
-        let tpl = if raw == "__ROOT_SINGLE__" {
-            if flat_root { "/:slug".to_owned() } else { "CORE (/)".to_owned() }
-        } else {
-            raw
-        };
+        let (tpl, _, _) = resolve_raw_template(&p.url, flat_root);
         for iss in &p.issues {
             sigs.insert((tpl.clone(), iss.code.clone()));
         }
@@ -820,16 +815,19 @@ pub fn build_sounding_report(
     }
     apply_true_bfs_depths(conn, run_id, &mut pages)?;
 
-    let baseline_sigs = match compare_run_id {
-        Some(base_id) if base_id != run_id => load_baseline_issue_signatures(conn, base_id)?,
-        _ => HashSet::new(),
-    };
-
     let TemplateAssignment {
+        flat_root,
         page_template,
         final_groups,
         ..
     } = assign_templates_for_urls(pages.iter().map(|p| p.url.as_str()));
+
+    let baseline_sigs = match compare_run_id {
+        Some(base_id) if base_id != run_id => {
+            Some(load_baseline_issue_signatures(conn, base_id, flat_root)?)
+        }
+        _ => None,
+    };
 
     let total_pages = pages.len();
     let total_gsc_clicks: u64 = pages
@@ -1049,8 +1047,12 @@ pub fn build_sounding_report(
                 .max_by_key(|(_, c)| *c)
                 .map(|(b, _)| b)
                 .unwrap_or(0);
-            let is_regression = compare_run_id.is_some()
-                && !baseline_sigs.contains(&(tpl_id.clone(), code.clone()));
+            let is_regression = baseline_sigs.as_ref().is_some_and(|sigs| {
+                p_idxs.iter().any(|&i| {
+                    let (raw_tpl, _, _) = resolve_raw_template(&pages[i].url, flat_root);
+                    !sigs.contains(&(raw_tpl, code.clone()))
+                })
+            });
 
             let proof_kind = match code.as_str() {
                 "redirect_chain" => ProofKind::RedirectRibbon,

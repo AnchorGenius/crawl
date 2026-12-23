@@ -45,7 +45,8 @@ use crawl_app_api::{
     StructuredDataAnalysis, TableViewSpec, TemplateContentBlueprint, TemplatePageOutlier,
     TemplateSchemaBlueprint, TemplateSectionConsensus, VerifyReport, WorkspaceRoute,
     WorkspaceState, apply_table_view, classify_url_template, detect_chrome_binary,
-    is_pdf_export_available, sheet_url_ledger, short_host_label, ttfb_bucket_bounds,
+    is_pdf_export_available, previous_run_of_same_site, sheet_url_ledger, short_host_label,
+    ttfb_bucket_bounds,
 };
 use rune::{App, AppSpec, Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row, spacer};
 
@@ -1082,7 +1083,7 @@ impl State {
         };
 
         let compare_id = if self.compare_prev_run {
-            self.runs.iter().find(|r| r.id < run_id).map(|r| r.id)
+            previous_run_of_same_site(&self.runs, run_id)
         } else {
             None
         };
@@ -3168,6 +3169,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 pages_failed,
                 status,
             } => {
+                let ended = s.app.active_state();
                 s.active_run_id = Some(run_id);
                 s.running = false;
                 s.live_crawl.peek_preliminary = false;
@@ -3176,13 +3178,20 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 s.live_crawl.queued_urls = 0;
                 s.live_crawl.in_flight = 0;
                 s.record_activity(
-                    if pages_failed > 0 || status == "failed" {
+                    if status == "failed" {
+                        ActivityLevel::Error
+                    } else if pages_failed > 0 {
                         ActivityLevel::Warning
                     } else {
                         ActivityLevel::Success
                     },
-                    format!("Run #{run_id} {status}: {pages_crawled} pages ({pages_failed} failed)."),
-                    None,
+                    match ended.failure {
+                        Some(reason) => format!("Run #{run_id} failed: {reason}"),
+                        None => format!(
+                            "Run #{run_id} {status}: {pages_crawled} pages ({pages_failed} failed)."
+                        ),
+                    },
+                    ended.warnings.into_iter().next(),
                 );
                 s.reload_runs_and_view();
             }
@@ -3232,6 +3241,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     Some(format!("{overlays_applied} GSC / Layer 2 overlays active")),
                 );
                 s.refresh_sounding_and_ledger();
+            }
+            AppEvent::Warning { message } => {
+                s.record_activity(ActivityLevel::Warning, message, None);
             }
             AppEvent::Error { message } => {
                 s.sync_in_progress = false;
@@ -6689,5 +6701,26 @@ mod tests {
         });
         assert!(rt.state.table_filter_modal.is_none());
         assert!(rt.state.table_views.is_empty());
+    }
+
+    #[test]
+    fn compare_uses_the_previous_run_of_the_same_site() {
+        let app = AppHandle::open_in_memory().expect("app");
+        let shop_old = app.seed_sounding_demo_run(false).expect("shop run");
+        let other_site = app.seed_healthy_skewed_demo_run().expect("other site");
+        let shop_new = app.seed_sounding_demo_run(false).expect("shop run");
+        assert!(shop_old < other_site && other_site < shop_new);
+
+        let mut s = State::new(app);
+        s.compare_prev_run = true;
+        let mut compared_with = |run_id: i64| {
+            s.active_run_id = Some(run_id);
+            s.reload_runs_and_view();
+            assert_eq!(s.sounding.run_id, run_id);
+            s.sounding.verdict.compare_run_id
+        };
+        assert_eq!(compared_with(shop_new), Some(shop_old));
+        assert_eq!(compared_with(other_site), None);
+        assert_eq!(compared_with(shop_old), None);
     }
 }

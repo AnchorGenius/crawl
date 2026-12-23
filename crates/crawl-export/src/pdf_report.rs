@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crawl_engine::{NO_SANDBOX_ARG, is_sandbox_launch_error, should_disable_sandbox_initially};
+
 use crate::html_report::render_report_html;
 use crate::{ExportError, ReportDocument, ReportOptions};
 
@@ -98,8 +100,13 @@ fn render_report_pdf_internal(
 
     let deadline = Instant::now() + timeout;
     let mut last_error = String::new();
+    // Turn the sandbox off only after Chrome reports that the operating system blocks it.
+    let mut sandbox_blocked = no_sandbox_first;
 
     for (attempt_idx, &(headless_flag, use_no_sandbox)) in attempts.iter().enumerate() {
+        if use_no_sandbox && !sandbox_blocked {
+            break;
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(ExportError::PdfRenderFailed(format_timeout_error(timeout)));
@@ -130,6 +137,7 @@ fn render_report_pdf_internal(
                     return move_or_copy_pdf(&staging_pdf, &abs_pdf_path);
                 }
                 let stderr = read_stderr_summary(&stderr_path);
+                sandbox_blocked |= !status.success() && is_sandbox_launch_error(&stderr);
                 if !stderr.is_empty() {
                     last_error = stderr;
                 } else if !status.success() {
@@ -174,7 +182,7 @@ fn run_chrome_print(
         .arg("--disable-gpu");
 
     if use_no_sandbox {
-        cmd.arg("--no-sandbox");
+        cmd.arg(NO_SANDBOX_ARG);
     }
 
     cmd.arg("--no-first-run")
@@ -236,37 +244,6 @@ fn os_flag_with_path(prefix: &str, path: &Path) -> OsString {
     let mut flag = OsString::from(prefix);
     flag.push(path.as_os_str());
     flag
-}
-
-fn should_disable_sandbox_initially() -> bool {
-    is_running_as_root() || is_running_in_container()
-}
-
-#[cfg(unix)]
-fn is_running_as_root() -> bool {
-    unsafe extern "C" {
-        fn geteuid() -> u32;
-    }
-    // SAFETY: POSIX `geteuid()` takes no arguments, is thread-safe, and has no failure modes.
-    unsafe { geteuid() == 0 }
-}
-
-#[cfg(not(unix))]
-fn is_running_as_root() -> bool {
-    false
-}
-
-fn is_running_in_container() -> bool {
-    #[cfg(unix)]
-    if Path::new("/.dockerenv").exists() {
-        return true;
-    }
-    for key in ["KUBERNETES_SERVICE_HOST", "container"] {
-        if std::env::var_os(key).is_some_and(|v| !v.is_empty()) {
-            return true;
-        }
-    }
-    false
 }
 
 fn is_valid_pdf_file(path: &Path) -> bool {
@@ -666,7 +643,39 @@ exit 0
 
     #[cfg(unix)]
     #[test]
-    fn pdf_renderer_falls_back_to_no_sandbox_when_sandboxed_attempt_fails() {
+    fn pdf_renderer_keeps_the_sandbox_on_after_an_unrelated_failure() {
+        let dir = make_test_dir("sandbox-kept");
+        let calls_file = dir.join("calls.log");
+        let fake_chrome = dir.join("fake-chrome.sh");
+        write_fake_chrome(
+            &fake_chrome,
+            &format!(
+                "#!/bin/sh\necho \"$*\" >> \"{}\"\necho 'GPU process crashed' >&2\nexit 1\n",
+                calls_file.display()
+            ),
+        );
+
+        let err = render_report_pdf_internal(
+            &fake_chrome,
+            &sample_doc(),
+            &ReportOptions::default(),
+            &dir.join("out.pdf"),
+            false,
+            Duration::from_secs(10),
+        )
+        .expect_err("a crash must not be hidden");
+        assert!(err.to_string().contains("GPU process crashed"), "{err}");
+
+        let calls = fs::read_to_string(&calls_file).expect("read calls");
+        assert_eq!(calls.lines().count(), 2, "both headless modes run once");
+        assert!(!calls.contains(NO_SANDBOX_ARG));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pdf_renderer_turns_the_sandbox_off_after_a_sandbox_error() {
         let dir = make_test_dir("sandbox-fallback");
         let calls_file = dir.join("calls.log");
         let fake_chrome = dir.join("fake-chrome.sh");
@@ -683,7 +692,7 @@ for arg in "$@"; do
 done
 printf '%s\n' "$has_no_sandbox" >> "$calls"
 if [ "$has_no_sandbox" -eq 0 ]; then
-  echo "sandbox unavailable" >&2
+  echo "[1:1:0101/000000.000:FATAL:zygote_host_impl_linux.cc(128)] No usable sandbox!" >&2
   exit 1
 fi
 printf '%%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%%%EOF\n' > "$out"

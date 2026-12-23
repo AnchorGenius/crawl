@@ -347,7 +347,11 @@ fn main() -> Result<()> {
             cfg.discover_sitemaps = !no_sitemaps;
             cfg.render_js = render_js;
 
-            let run_id = app.run_crawl_blocking(cfg)?;
+            let result = app.run_crawl_blocking(cfg);
+            for warning in app.active_state().warnings {
+                eprintln!("Warning: {warning}");
+            }
+            let run_id = result?;
             let s = app.summary(run_id)?;
             println!(
                 "Run #{run_id} finished: {} pages (2xx: {}, 3xx: {}, 4xx: {}, 5xx: {}, critical: {}, warnings: {}, avg {} ms)",

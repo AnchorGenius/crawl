@@ -517,6 +517,7 @@ impl CrawlStore {
             ON CONFLICT(run_id, url) DO UPDATE SET
                 final_url = excluded.final_url,
                 status_code = excluded.status_code,
+                content_type = excluded.content_type,
                 title = excluded.title,
                 issues_json = excluded.issues_json,
                 issues_count = excluded.issues_count,
@@ -627,6 +628,29 @@ impl CrawlStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Start URL of one run.
+    pub fn run_start_url(&self, run_id: i64) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT start_url FROM crawl_runs WHERE id = ?1",
+                params![run_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Requested URL (before redirects) of every page in one run.
+    pub fn list_page_urls(&self, run_id: i64) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT url FROM pages WHERE run_id = ?1 ORDER BY id ASC")?;
+        let urls = stmt
+            .query_map(params![run_id], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(urls)
     }
 
     pub fn run_summary(&self, run_id: i64) -> Result<RunSummary, StoreError> {
@@ -2364,6 +2388,198 @@ mod tests {
         assert_eq!(sim.pages_lifted, 4);
         assert!((sim.old_avg_depth - 3.0).abs() < 0.01);
         assert!((sim.new_avg_depth - 1.0).abs() < 0.01);
+    }
+
+    fn issue(code: &str) -> PageIssue {
+        PageIssue {
+            code: code.into(),
+            severity: IssueSeverity::Warning,
+            message: code.into(),
+        }
+    }
+
+    /// Store one run. Each section gets `pages` URLs, and `issues` names `(section, code)` pairs.
+    fn store_section_run(
+        store: &mut CrawlStore,
+        sections: &[(&str, usize)],
+        issues: &[(&str, &str)],
+    ) -> i64 {
+        let run_id = store.create_run("https://example.test/").expect("run");
+        for (section, pages) in sections {
+            for n in 0..*pages {
+                let found = issues
+                    .iter()
+                    .filter(|(s, _)| s == section)
+                    .map(|(_, code)| issue(code))
+                    .collect();
+                let url = format!("https://example.test/{section}/item-{n}");
+                store
+                    .record_page(run_id, &sample_page(&url, 200, Some("T"), found))
+                    .expect("page");
+            }
+        }
+        run_id
+    }
+
+    #[test]
+    fn sounding_compares_regressions_by_raw_template_name() {
+        const SECTIONS: &[(&str, usize)] = &[
+            ("a", 9),
+            ("b", 8),
+            ("c", 7),
+            ("d", 6),
+            ("e", 5),
+            ("f", 4),
+            ("g", 3),
+            ("h", 2),
+        ];
+        let mut store = CrawlStore::open_in_memory().expect("mem");
+        let old_issues = [("a", "missing_h1"), ("g", "slow_response")];
+        let base = store_section_run(&mut store, SECTIONS, &old_issues);
+
+        // One new small section renames `Other (2 paths)` to `Other (3 paths)`.
+        let mut sections = SECTIONS.to_vec();
+        sections.push(("i", 1));
+        let mut issues = old_issues.to_vec();
+        issues.push(("b", "missing_h1"));
+        issues.push(("h", "missing_title"));
+        let current = store_section_run(&mut store, &sections, &issues);
+
+        let report = store
+            .sounding_report(current, Some(base))
+            .expect("report");
+        let regression = |template: &str, code: &str| {
+            report
+                .root_causes
+                .iter()
+                .find(|c| c.template_id == template && c.issue_code == code)
+                .unwrap_or_else(|| {
+                    let ids: Vec<_> = report.root_causes.iter().map(|c| &c.id).collect();
+                    panic!("no cause {template}::{code} in {ids:?}")
+                })
+                .is_regression
+        };
+        assert!(!regression("/a/*", "missing_h1"), "old issue");
+        assert!(regression("/b/*", "missing_h1"), "new issue");
+        assert!(
+            !regression("Other (3 paths)", "slow_response"),
+            "old issue in a renamed Other group"
+        );
+        assert!(
+            regression("Other (3 paths)", "missing_title"),
+            "new issue in the Other group"
+        );
+
+        // Without an older run nothing can be a regression. The same is true for a run that is
+        // compared with itself.
+        for compare in [None, Some(current)] {
+            let report = store.sounding_report(current, compare).expect("report");
+            assert!(report.root_causes.iter().all(|c| !c.is_regression));
+        }
+    }
+
+    #[test]
+    fn sounding_finds_a_known_issue_that_moves_into_the_other_group() {
+        // `/z` has its own column in the old run and sits inside `Other` in the new run.
+        let mut store = CrawlStore::open_in_memory().expect("mem");
+        let base = store_section_run(&mut store, &[("z", 2)], &[("z", "missing_h1")]);
+        let sections = [
+            ("a", 9),
+            ("b", 8),
+            ("c", 7),
+            ("d", 6),
+            ("e", 5),
+            ("f", 4),
+            ("y", 3),
+            ("z", 2),
+        ];
+        let issues = [("z", "missing_h1"), ("y", "slow_response")];
+        let current = store_section_run(&mut store, &sections, &issues);
+        let report = store
+            .sounding_report(current, Some(base))
+            .expect("report");
+        let flags: Vec<(&str, bool)> = report
+            .root_causes
+            .iter()
+            .filter(|c| c.template_id == "Other (2 paths)")
+            .map(|c| (c.issue_code.as_str(), c.is_regression))
+            .collect();
+        assert!(flags.contains(&("missing_h1", false)), "{flags:?}");
+        assert!(flags.contains(&("slow_response", true)), "{flags:?}");
+    }
+
+    #[test]
+    fn sounding_names_root_pages_the_same_way_in_both_runs() {
+        // 12 root pages are `CORE (/)`, 13 are `/:slug`. One new page must not flag old issues.
+        let mut store = CrawlStore::open_in_memory().expect("mem");
+        let mut add_run = |pages: usize| {
+            let run_id = store.create_run("https://example.test/").expect("run");
+            for n in 0..pages {
+                let url = format!("https://example.test/page-{n}");
+                let page = sample_page(&url, 200, Some("T"), vec![issue("missing_h1")]);
+                store.record_page(run_id, &page).expect("page");
+            }
+            run_id
+        };
+        let base = add_run(12);
+        let current = add_run(13);
+        let report = store
+            .sounding_report(current, Some(base))
+            .expect("report");
+        assert!(!report.root_causes.is_empty());
+        assert!(report.root_causes.iter().all(|c| !c.is_regression));
+    }
+
+    #[test]
+    fn stored_non_utf8_snapshot_is_decoded_with_its_content_type() {
+        let mut store = CrawlStore::open_in_memory().expect("mem");
+        let run_id = store.create_run("https://example.test/").expect("run");
+        let mut page = sample_page("https://example.test/geraete", 200, Some("T"), Vec::new());
+        let html = b"<html><head><title>Ger\xe4te</title></head><body><main><h1>Gr\xf6\xdfe</h1>\
+            <p>\x80 20</p></main></body></html>";
+        let (gzip, sha) = crawl_engine::parser::compress_snapshot(html);
+        page.raw_html_gzip = Some(gzip);
+        page.raw_html_sha256 = Some(sha);
+        page.content_type = Some("text/html; charset=windows-1252".into());
+        let page_id = store.record_page(run_id, &page).expect("page");
+
+        let content = store
+            .page_content_analysis(page_id)
+            .expect("content")
+            .expect("page exists");
+        assert!(content.has_source_html);
+        assert!(
+            content
+                .sections
+                .iter()
+                .any(|s| s.heading_text.contains("Größe")),
+            "{:?}",
+            content.sections
+        );
+        let schema = store
+            .page_structured_data(page_id)
+            .expect("schema")
+            .expect("page exists");
+        assert!(schema.has_source_html);
+    }
+
+    #[test]
+    fn run_start_url_and_page_urls_are_scoped_to_one_run() {
+        let mut store = CrawlStore::open_in_memory().expect("mem");
+        let first = store_section_run(&mut store, &[("a", 2)], &[]);
+        store_section_run(&mut store, &[("b", 1)], &[]);
+        assert_eq!(
+            store.run_start_url(first).expect("start").as_deref(),
+            Some("https://example.test/")
+        );
+        assert_eq!(store.run_start_url(999).expect("start"), None);
+        assert_eq!(
+            store.list_page_urls(first).expect("urls"),
+            [
+                "https://example.test/a/item-0",
+                "https://example.test/a/item-1"
+            ]
+        );
     }
 
     #[test]

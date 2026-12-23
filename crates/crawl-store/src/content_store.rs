@@ -17,20 +17,22 @@ pub fn load_page_content_analysis(
     conn: &Connection,
     page_id: i64,
 ) -> Result<Option<ContentAnalysis>, StoreError> {
-    let row: Option<(String, String, Option<Vec<u8>>)> = conn
+    type SnapshotRow = (String, String, Option<String>, Option<Vec<u8>>);
+    let row: Option<SnapshotRow> = conn
         .query_row(
-            "SELECT url, final_url, raw_html_gzip FROM pages WHERE id = ?1",
+            "SELECT url, final_url, content_type, raw_html_gzip FROM pages WHERE id = ?1",
             params![page_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
 
-    let Some((url, final_url, raw_html_gzip)) = row else {
+    let Some((url, final_url, content_type, raw_html_gzip)) = row else {
         return Ok(None);
     };
 
     if let Some(bytes) = raw_html_gzip
-        && let Some(html) = crawl_engine::decompress_snapshot_utf8(&bytes)
+        && let Some(html) =
+            crawl_engine::decompress_snapshot_html(&bytes, content_type.as_deref())
         && let Some(parsed_url) = final_url.parse().ok().or_else(|| url.parse().ok())
     {
         return Ok(Some(crawl_engine::analyze_content_html(

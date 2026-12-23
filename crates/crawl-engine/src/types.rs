@@ -312,6 +312,10 @@ pub enum CrawlProgressEvent {
         phase: CrawlPhase,
         detail: String,
     },
+    /// Something limits this crawl and the operator should know about it.
+    Warning {
+        message: String,
+    },
     PageCrawled(Box<CrawledPage>),
     PageFailed {
         url: String,

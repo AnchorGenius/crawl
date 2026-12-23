@@ -1,7 +1,9 @@
 pub mod activity;
 pub mod digest;
 pub mod report_builder;
+mod storage_health;
 pub mod theme;
+mod upload_scope;
 pub mod workspace;
 
 use std::env;
@@ -11,13 +13,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crawl_engine::{
-    CrawlEngine, CrawlProgressEvent, CrawledPage, ExtractedLink, LiveWeirs, RedirectHop,
+    CrawlEngine, CrawlProgressEvent, CrawledPage, ExtractedLink, LiveWeirs, NetworkGuard,
+    RedirectHop,
 };
-use crawl_store::CrawlStore;
+use crawl_store::{CrawlStore, StoreError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{broadcast, mpsc, watch};
+
+use crate::storage_health::StorageHealth;
+use crate::upload_scope::UploadScope;
 
 // Re-export only client-facing view models, query types, sync client, and config so UI clients
 // and CLI depend exclusively on `crawl-app-api`.
@@ -172,6 +178,8 @@ pub enum AppError {
     CrawlAlreadyRunning,
     #[error("internal lock poisoned")]
     LockPoisoned,
+    #[error("run #{run_id} failed: {message}")]
+    RunFailed { run_id: i64, message: String },
 }
 
 /// Connection settings for uploading a local crawl run to AnchorGenius Cloud.
@@ -242,6 +250,10 @@ pub enum AppEvent {
     WeirAdded {
         pattern: String,
     },
+    /// Something limits the current crawl or check, for example an unreadable robots.txt.
+    Warning {
+        message: String,
+    },
     VerifyCompleted(VerifyReport),
     CsvExported {
         run_id: i64,
@@ -300,6 +312,10 @@ pub struct ActiveCrawlState {
     pub phase_detail: String,
     pub started_at_unix_ms: i64,
     pub last_event_unix_ms: i64,
+    /// Limits the operator should know about, in the order they were found.
+    pub warnings: Vec<String>,
+    /// Why the run failed. `None` while it runs and after a run that worked.
+    pub failure: Option<String>,
 }
 
 fn current_unix_ms() -> i64 {
@@ -317,6 +333,69 @@ struct Inner {
     cancel_tx: Mutex<Option<watch::Sender<bool>>>,
     active_weirs: Mutex<LiveWeirs>,
     cloud_state: Mutex<CloudConnectionState>,
+}
+
+impl Inner {
+    /// Ask the active crawl to stop. Does nothing when no crawl is active.
+    fn cancel_active_crawl(&self) {
+        if let Ok(guard) = self.cancel_tx.lock()
+            && let Some(tx) = guard.as_ref()
+        {
+            let _ = tx.send(true);
+        }
+    }
+
+    /// Note the result of one database write. Stops the crawl when the database does not recover.
+    fn note_write<T>(
+        &self,
+        health: &mut StorageHealth,
+        run_id: i64,
+        what: &str,
+        result: &Result<T, String>,
+    ) -> bool {
+        let saved = health.note(result);
+        if let Err(error) = result {
+            tracing::error!(run_id, %error, "could not save {what}");
+            if health.is_down() {
+                self.cancel_active_crawl();
+            }
+        }
+        saved
+    }
+}
+
+/// Run one database call on a thread that may block, and return every failure as text.
+async fn with_store<T, F>(inner: &Arc<Inner>, action: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut CrawlStore) -> Result<T, StoreError> + Send + 'static,
+{
+    let inner = Arc::clone(inner);
+    tokio::task::spawn_blocking(move || {
+        let mut store = inner
+            .store
+            .lock()
+            .map_err(|_| AppError::LockPoisoned.to_string())?;
+        action(&mut store).map_err(|err| err.to_string())
+    })
+    .await
+    .unwrap_or_else(|err| Err(format!("database task failed: {err}")))
+}
+
+/// Newest older run of the same site that stored at least one page.
+///
+/// `runs` can be in any order. Start URLs are compared after normalization, so `example.com` and
+/// `https://example.com/` are the same site.
+#[must_use]
+pub fn previous_run_of_same_site(runs: &[RunRecord], run_id: i64) -> Option<i64> {
+    let site = |run: &RunRecord| {
+        normalize_start_url(&run.start_url).unwrap_or_else(|_| run.start_url.clone())
+    };
+    let current = site(runs.iter().find(|run| run.id == run_id)?);
+    runs.iter()
+        .filter(|run| run.id < run_id && run.pages_crawled > 0 && site(run) == current)
+        .map(|run| run.id)
+        .max()
 }
 
 /// Thread-safe, UI-framework-agnostic handle to the AnchorGenius Crawl core.
@@ -425,11 +504,7 @@ impl AppHandle {
         match cmd {
             Command::StartCrawl(config) => self.start_crawl(config).map(|_| ()),
             Command::CancelCrawl => {
-                if let Ok(guard) = self.inner.cancel_tx.lock()
-                    && let Some(tx) = guard.as_ref()
-                {
-                    let _ = tx.send(true);
-                }
+                self.inner.cancel_active_crawl();
                 Ok(())
             }
             Command::AddLiveWeir { pattern } => {
@@ -513,6 +588,8 @@ impl AppHandle {
                 phase_detail: format!("Preparing crawl for {}", config.start_url),
                 started_at_unix_ms: now_ms,
                 last_event_unix_ms: now_ms,
+                warnings: Vec::new(),
+                failure: None,
             };
         }
         {
@@ -550,6 +627,8 @@ impl AppHandle {
             let mut queued_urls = 1usize;
             let mut in_flight = 0usize;
             let mut final_status = "completed".to_owned();
+            let mut storage = StorageHealth::default();
+            let mut failure: Option<String> = None;
 
             while let Some(ev) = rx.recv().await {
                 match ev {
@@ -578,21 +657,32 @@ impl AppHandle {
                             detail,
                         });
                     }
+                    CrawlProgressEvent::Warning { message } => {
+                        if let Ok(mut active) = inner.active.lock() {
+                            active.warnings.push(message.clone());
+                        }
+                        let _ = inner.events.send(AppEvent::Warning { message });
+                    }
+                    // The database is down and the crawl stops. Pages that are still on the way
+                    // cannot be saved.
+                    CrawlProgressEvent::PageCrawled(_) | CrawlProgressEvent::PageFailed { .. }
+                        if storage.is_down() => {}
                     CrawlProgressEvent::PageCrawled(page) => {
                         let last_url = page.url.clone();
                         let status_code = page.status_code;
                         let response_time_ms = page.response_time_ms;
-                        let inner_db = Arc::clone(&inner);
-                        let _ = tokio::task::spawn_blocking(move || {
-                            if let Ok(mut store) = inner_db.store.lock() {
-                                let _ = store.record_page(run_id, &page);
-                            }
-                        })
-                        .await;
-                        pages_crawled += 1;
+                        let saved =
+                            with_store(&inner, move |store| store.record_page(run_id, &page)).await;
+                        // A page that is not in the database is lost, so it counts as failed.
+                        if inner.note_write(&mut storage, run_id, "a crawled page", &saved) {
+                            pages_crawled += 1;
+                        } else {
+                            pages_failed += 1;
+                        }
                         let ts = current_unix_ms();
                         if let Ok(mut active) = inner.active.lock() {
                             active.pages_crawled = pages_crawled;
+                            active.pages_failed = pages_failed;
                             active.last_url = last_url.clone();
                             active.last_status = Some(status_code);
                             active.last_ttfb_ms = Some(response_time_ms);
@@ -608,17 +698,15 @@ impl AppHandle {
                             last_url,
                             status_code: Some(status_code),
                             response_time_ms: Some(response_time_ms),
-                            error: None,
+                            error: saved
+                                .err()
+                                .map(|err| format!("could not save this page: {err}")),
                         });
                     }
                     CrawlProgressEvent::PageFailed { url, error, .. } => {
-                        let inner_db = Arc::clone(&inner);
-                        let _ = tokio::task::spawn_blocking(move || {
-                            if let Ok(store) = inner_db.store.lock() {
-                                let _ = store.record_failure(run_id);
-                            }
-                        })
-                        .await;
+                        let saved =
+                            with_store(&inner, move |store| store.record_failure(run_id)).await;
+                        inner.note_write(&mut storage, run_id, "a failed page", &saved);
                         pages_failed += 1;
                         let ts = current_unix_ms();
                         if let Ok(mut active) = inner.active.lock() {
@@ -651,37 +739,28 @@ impl AppHandle {
 
             match crawl_task.await {
                 Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    final_status = "failed".to_owned();
-                    let _ = inner.events.send(AppEvent::Error {
-                        message: err.to_string(),
-                    });
-                }
+                Ok(Err(err)) => failure = Some(err.to_string()),
                 Err(join_err) => {
-                    final_status = "failed".to_owned();
-                    let _ = inner.events.send(AppEvent::Error {
-                        message: format!("Crawl worker task aborted unexpectedly: {join_err}"),
-                    });
+                    failure = Some(format!(
+                        "Crawl worker task aborted unexpectedly: {join_err}"
+                    ));
                 }
+            }
+            failure = failure.or_else(|| storage.failure_message());
+            if failure.is_some() {
+                final_status = "failed".to_owned();
             }
 
             // Polite bounded post-crawl HEAD probe pass for uncrawled internal and external links.
             if final_status == "completed" && !*probe_cancel_rx.borrow() {
-                let inner_db = Arc::clone(&inner);
-                let candidate_urls = tokio::task::spawn_blocking(move || {
-                    inner_db
-                        .store
-                        .lock()
-                        .ok()
-                        .and_then(|store| {
-                            store
-                                .list_unprobed_outlinks(run_id, POST_CRAWL_PROBE_LIMIT)
-                                .ok()
-                        })
-                        .unwrap_or_default()
+                let candidate_urls = with_store(&inner, move |store| {
+                    store.list_unprobed_outlinks(run_id, POST_CRAWL_PROBE_LIMIT)
                 })
                 .await
-                .unwrap_or_default();
+                .unwrap_or_else(|error| {
+                    tracing::error!(run_id, %error, "could not list outgoing links to check");
+                    Vec::new()
+                });
 
                 let is_local_crawl = crawl_engine::is_loopback_url(&start_url_for_probe);
                 let urls_to_probe: Vec<String> = if is_local_crawl {
@@ -718,6 +797,7 @@ impl AppHandle {
                         urls_to_probe,
                         DEFAULT_PROBE_CONCURRENCY,
                         &user_agent_for_probe,
+                        NetworkGuard::for_site(&start_url_for_probe),
                     );
                     let cancel_fut = async {
                         while !*probe_cancel_rx.borrow() {
@@ -730,13 +810,14 @@ impl AppHandle {
                         results = probe_fut => {
                             let checked = results.len();
                             if !results.is_empty() {
-                                let inner_db = Arc::clone(&inner);
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    if let Ok(mut store) = inner_db.store.lock() {
-                                        let _ = store.upsert_link_probes(run_id, &results);
-                                    }
+                                let saved = with_store(&inner, move |store| {
+                                    store.upsert_link_probes(run_id, &results)
                                 })
                                 .await;
+                                if !inner.note_write(&mut storage, run_id, "link checks", &saved) {
+                                    failure = storage.failure_message();
+                                    final_status = "failed".to_owned();
+                                }
                             }
                             let phase = CrawlPhase::ProbingOutlinks {
                                 checked,
@@ -772,17 +853,27 @@ impl AppHandle {
                 });
             }
 
-            let inner_db = Arc::clone(&inner);
             let status_for_db = final_status.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Ok(store) = inner_db.store.lock() {
-                    let _ = store.finish_run(run_id, &status_for_db);
-                }
-            })
-            .await;
+            let saved =
+                with_store(&inner, move |store| store.finish_run(run_id, &status_for_db)).await;
+            if !inner.note_write(&mut storage, run_id, "the end of the run", &saved) {
+                final_status = "failed".to_owned();
+                failure = failure.or_else(|| storage.failure_message());
+                // Try once more, so the stored run does not say "running" forever.
+                let saved =
+                    with_store(&inner, move |store| store.finish_run(run_id, "failed")).await;
+                inner.note_write(&mut storage, run_id, "the failed run status", &saved);
+            }
+
+            if let Some(message) = &failure {
+                let _ = inner.events.send(AppEvent::Error {
+                    message: message.clone(),
+                });
+            }
 
             if let Ok(mut active) = inner.active.lock() {
                 active.running = false;
+                active.failure = failure;
                 active.in_flight = 0;
                 active.queued_urls = 0;
                 active.last_event_unix_ms = current_unix_ms();
@@ -802,23 +893,31 @@ impl AppHandle {
         Ok(run_id)
     }
 
-    /// Blocking crawl helper convenient for CLI commands and tests.
+    /// Blocking crawl helper convenient for CLI commands and tests. Returns
+    /// `AppError::RunFailed` when the run ended with the status "failed".
     pub fn run_crawl_blocking(&self, config: CrawlConfig) -> Result<i64, AppError> {
         let mut rx = self.subscribe();
         let run_id = self.start_crawl(config)?;
         loop {
             match rx.blocking_recv() {
                 Ok(AppEvent::CrawlFinished { run_id: done_id, .. }) if done_id == run_id => {
-                    return Ok(run_id);
+                    break;
                 }
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     if !self.active_state().running {
-                        return Ok(run_id);
+                        break;
                     }
                 }
-                Err(broadcast::error::RecvError::Closed) => return Ok(run_id),
+                Err(broadcast::error::RecvError::Closed) => break,
             }
+        }
+        let active = self.active_state();
+        match active.failure {
+            Some(message) if active.run_id == Some(run_id) => {
+                Err(AppError::RunFailed { run_id, message })
+            }
+            _ => Ok(run_id),
         }
     }
 
@@ -905,9 +1004,11 @@ impl AppHandle {
         website_id: &str,
         transport: &dyn SyncTransport,
     ) -> Result<SyncSummary, AppError> {
-        let total_pages = {
+        let (total_pages, scope) = {
             let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
-            store.run_summary(run_id)?.total_pages
+            let start_url = store.run_start_url(run_id)?.unwrap_or_default();
+            let scope = UploadScope::new(&start_url, store.list_page_urls(run_id)?);
+            (store.run_summary(run_id)?.total_pages, scope)
         };
 
         let open_req = OpenCrawlRequest {
@@ -937,14 +1038,22 @@ impl AppHandle {
             let batch = RawPageBatchRequest {
                 pages: raw_pages
                     .into_iter()
-                    .map(|p| RawPageUpload {
-                        url: p.url,
-                        final_url: p.final_url,
-                        http_status: Some(p.status_code),
-                        content_type: p.content_type,
-                        fetched_at_unix_ms: p.fetched_at_unix_ms,
-                        raw_html_gzip_base64: p.raw_html_gzip.as_deref().map(encode_gzip_base64),
-                        raw_html_sha256: p.raw_html_sha256,
+                    .map(|p| {
+                        let html = in_scope_html(
+                            &scope,
+                            &p.final_url,
+                            p.raw_html_gzip.as_deref(),
+                            p.raw_html_sha256,
+                        );
+                        RawPageUpload {
+                            url: p.url,
+                            final_url: p.final_url,
+                            http_status: Some(p.status_code),
+                            content_type: p.content_type,
+                            fetched_at_unix_ms: p.fetched_at_unix_ms,
+                            raw_html_gzip_base64: html.gzip_base64,
+                            raw_html_sha256: html.sha256,
+                        }
                     })
                     .collect(),
             };
@@ -1004,7 +1113,8 @@ impl AppHandle {
 
         let start_url = lease
             .seed_urls
-            .first()
+            .iter()
+            .find(|url| normalize_start_url(url).is_ok())
             .cloned()
             .unwrap_or_else(|| "https://invalid.local/".to_owned());
         let mut cfg = CrawlConfig::new(start_url);
@@ -1019,6 +1129,7 @@ impl AppHandle {
         };
 
         let engine = CrawlEngine::for_config(&cfg)?;
+        let scope = UploadScope::new(&cfg.start_url, &lease.seed_urls);
         let (tx, mut rx) = mpsc::channel(128);
         let (cancel_tx, cancel_rx) = watch::channel(false);
 
@@ -1039,7 +1150,7 @@ impl AppHandle {
                         if upload_err.is_some() {
                             continue;
                         }
-                        pending.push(raw_upload_from_page(*page));
+                        pending.push(raw_upload_from_page(*page, &scope));
                         if pending.len() >= SYNC_BATCH_MAX_PAGES {
                             let batch = RawPageBatchRequest {
                                 pages: std::mem::take(&mut pending),
@@ -1059,6 +1170,9 @@ impl AppHandle {
                     }
                     CrawlProgressEvent::PageFailed { .. } => {
                         pages_failed += 1;
+                    }
+                    CrawlProgressEvent::Warning { message } => {
+                        let _ = self.inner.events.send(AppEvent::Warning { message });
                     }
                     CrawlProgressEvent::Started { .. }
                     | CrawlProgressEvent::PhaseChanged { .. }
@@ -1227,10 +1341,15 @@ impl AppHandle {
         if urls.is_empty() {
             return Ok(Vec::new());
         }
+        let start_url = {
+            let store = self.inner.store.lock().map_err(|_| AppError::LockPoisoned)?;
+            store.run_start_url(run_id)?.unwrap_or_default()
+        };
         let results = crawl_engine::probe_urls_batch(
             urls,
             DEFAULT_PROBE_CONCURRENCY,
             crawl_engine::DEFAULT_PROBE_USER_AGENT,
+            NetworkGuard::for_site(&start_url),
         )
         .await;
         if !results.is_empty() {
@@ -1599,6 +1718,9 @@ impl AppHandle {
                             still_has_issue: true,
                             response_time_ms: 0,
                         });
+                    }
+                    CrawlProgressEvent::Warning { message } => {
+                        let _ = events.send(AppEvent::Warning { message });
                     }
                     _ => {}
                 }
@@ -2533,15 +2655,46 @@ fn overlay_from_cloud(ov: UrlCloudOverlay) -> UrlOverlayRecord {
     }
 }
 
-fn raw_upload_from_page(page: CrawledPage) -> RawPageUpload {
+/// Raw HTML of one page in upload form. Both fields are empty when the page has no HTML or when it
+/// belongs to a host outside the crawl.
+struct UploadHtml {
+    gzip_base64: Option<String>,
+    sha256: Option<String>,
+}
+
+fn in_scope_html(
+    scope: &UploadScope,
+    final_url: &str,
+    gzip: Option<&[u8]>,
+    sha256: Option<String>,
+) -> UploadHtml {
+    if !scope.contains(final_url) {
+        return UploadHtml {
+            gzip_base64: None,
+            sha256: None,
+        };
+    }
+    UploadHtml {
+        gzip_base64: gzip.map(encode_gzip_base64),
+        sha256,
+    }
+}
+
+fn raw_upload_from_page(page: CrawledPage, scope: &UploadScope) -> RawPageUpload {
+    let html = in_scope_html(
+        scope,
+        &page.final_url,
+        page.raw_html_gzip.as_deref(),
+        page.raw_html_sha256,
+    );
     RawPageUpload {
         url: page.url,
         final_url: page.final_url,
         http_status: Some(page.status_code),
         content_type: page.content_type,
         fetched_at_unix_ms: page.fetched_at_unix_ms,
-        raw_html_gzip_base64: page.raw_html_gzip.as_deref().map(encode_gzip_base64),
-        raw_html_sha256: page.raw_html_sha256,
+        raw_html_gzip_base64: html.gzip_base64,
+        raw_html_sha256: html.sha256,
     }
 }
 
@@ -4451,5 +4604,367 @@ mod tests {
         assert!(saw_progress_with_status, "expected CrawlProgress with status_code");
         assert!(saw_finished, "expected CrawlFinished");
         assert!(!app.active_state().running);
+    }
+
+    /// Local site with a home page that links to `/p0` to `/p19`. `extra` maps a path to a full
+    /// HTTP answer.
+    fn spawn_linked_site(extra: &'static [(&'static str, &'static str)]) -> String {
+        let (addr_tx, addr_rx) = std_mpsc::channel();
+        thread::spawn(move || {
+            let rt = Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("fixture rt");
+            rt.block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+                let addr = listener.local_addr().expect("addr");
+                let _ = addr_tx.send(format!("http://{addr}/"));
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        let path = req.split_whitespace().nth(1).unwrap_or("/");
+                        let known = extra.iter().find(|(p, _)| *p == path);
+                        let answer = match (known, path) {
+                            (Some((_, answer)), _) => (*answer).to_owned(),
+                            (None, "/robots.txt" | "/sitemap.xml") => {
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_owned()
+                            }
+                            (None, _) => {
+                                let links: String = (0..20)
+                                    .map(|n| format!("<a href=\"/p{n}\">Page {n}</a>"))
+                                    .collect();
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                                     Connection: close\r\n\r\n<title>{path}</title>{links}"
+                                )
+                            }
+                        };
+                        let _ = sock.write_all(answer.as_bytes()).await;
+                        let _ = sock.shutdown().await;
+                    });
+                }
+            });
+        });
+        addr_rx.recv().expect("fixture addr")
+    }
+
+    /// App with a database file and one SQL trigger that breaks some writes.
+    struct BrokenStore {
+        dir: PathBuf,
+        app: AppHandle,
+    }
+
+    impl BrokenStore {
+        fn new(name: &str, trigger: &str) -> Self {
+            let dir = env::temp_dir().join(format!(
+                "ag-crawl-store-{name}-{}-{}",
+                std::process::id(),
+                current_unix_ms()
+            ));
+            fs::create_dir_all(&dir).expect("temp dir");
+            let db = dir.join("crawl.db");
+            let app = AppHandle::open(&db).expect("app");
+            rusqlite::Connection::open(&db)
+                .expect("second connection")
+                .execute_batch(&format!(
+                    "CREATE TRIGGER broken BEFORE {trigger} BEGIN SELECT RAISE(ABORT, 'disk is full'); END;"
+                ))
+                .expect("trigger");
+            Self { dir, app }
+        }
+
+        fn crawl(&self, start: &str) -> Result<i64, AppError> {
+            self.app.run_crawl_blocking(fast_config(start))
+        }
+
+        fn stored_run(&self) -> RunRecord {
+            self.app.list_runs().expect("runs").remove(0)
+        }
+    }
+
+    impl Drop for BrokenStore {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn fast_config(start: &str) -> CrawlConfig {
+        let mut cfg = CrawlConfig::new(start);
+        cfg.requests_per_second = 200.0;
+        cfg.max_pages = 50;
+        cfg.discover_sitemaps = false;
+        cfg
+    }
+
+    fn failure_message(result: Result<i64, AppError>) -> String {
+        match result {
+            Err(AppError::RunFailed { message, .. }) => message,
+            other => panic!("the run must fail, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_stops_and_fails_when_pages_cannot_be_saved() {
+        let broken = BrokenStore::new("pages", "INSERT ON pages");
+        let mut events = broken.app.subscribe();
+        let message = failure_message(broken.crawl(&spawn_linked_site(&[])));
+        assert!(message.contains("disk is full"), "{message}");
+
+        let run = broken.stored_run();
+        assert_eq!(run.status, "failed");
+        assert_eq!(run.pages_crawled, 0);
+        assert!(run.finished_at_unix_ms.is_some());
+
+        let active = broken.app.active_state();
+        assert!(!active.running);
+        assert_eq!(active.pages_crawled, 0, "unsaved pages are not crawled pages");
+        assert_eq!(active.pages_failed, 3, "the run stops after three lost pages");
+        assert_eq!(active.failure.as_deref(), Some(message.as_str()));
+
+        let mut errors = Vec::new();
+        let mut finished = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            match event {
+                AppEvent::Error { message } => errors.push(message),
+                AppEvent::CrawlFinished {
+                    pages_crawled,
+                    status,
+                    ..
+                } => finished.push((pages_crawled, status)),
+                _ => {}
+            }
+        }
+        assert_eq!(errors, [message]);
+        assert_eq!(finished, [(0, "failed".to_owned())]);
+    }
+
+    #[test]
+    fn one_lost_page_marks_the_run_as_failed_but_keeps_the_other_pages() {
+        let broken = BrokenStore::new("one", "INSERT ON pages WHEN NEW.url LIKE '%/p7'");
+        let message = failure_message(broken.crawl(&spawn_linked_site(&[])));
+        assert!(message.contains("Some results are missing"), "{message}");
+
+        let run = broken.stored_run();
+        assert_eq!(run.status, "failed");
+        assert_eq!(run.pages_crawled, 20, "home page and 19 of 20 linked pages");
+        let active = broken.app.active_state();
+        assert_eq!((active.pages_crawled, active.pages_failed), (20, 1));
+    }
+
+    #[test]
+    fn run_fails_when_a_failed_page_cannot_be_noted() {
+        let broken = BrokenStore::new("failure", "UPDATE OF pages_failed ON crawl_runs");
+        // An empty answer makes `/p3` fail.
+        let message = failure_message(broken.crawl(&spawn_linked_site(&[("/p3", "")])));
+        assert!(message.contains("disk is full"), "{message}");
+        assert_eq!(broken.stored_run().status, "failed");
+        assert_eq!(broken.app.active_state().pages_failed, 1);
+    }
+
+    #[test]
+    fn run_that_cannot_be_closed_is_not_reported_as_completed() {
+        let broken = BrokenStore::new(
+            "finish",
+            "UPDATE OF status ON crawl_runs WHEN NEW.status = 'completed'",
+        );
+        let message = failure_message(broken.crawl(&spawn_linked_site(&[])));
+        assert!(message.contains("disk is full"), "{message}");
+        assert_eq!(broken.stored_run().status, "failed");
+    }
+
+    #[test]
+    fn run_ends_as_failed_when_the_store_lock_is_poisoned() {
+        // The low request rate gives the test time to poison the lock during the crawl.
+        let app = AppHandle::open_in_memory().expect("app");
+        let events = app.subscribe_mpsc();
+        let start = spawn_linked_site(&[]);
+        let mut cfg = fast_config(&start);
+        cfg.requests_per_second = 5.0;
+        let run_id = app.start_crawl(cfg).expect("start");
+        let inner = Arc::clone(&app.inner);
+        thread::spawn(move || {
+            let _store = inner.store.lock();
+            panic!("poison the store lock for this test");
+        })
+        .join()
+        .expect_err("the thread panics");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let status = loop {
+            assert!(std::time::Instant::now() < deadline, "the run must end");
+            if let Ok(AppEvent::CrawlFinished {
+                run_id: id, status, ..
+            }) = events.recv_timeout(std::time::Duration::from_millis(250))
+            {
+                assert_eq!(id, run_id);
+                break status;
+            }
+        };
+        assert_eq!(status, "failed");
+        let failure = app.active_state().failure.expect("failure");
+        assert!(failure.contains("lock poisoned"), "{failure}");
+    }
+
+    #[test]
+    fn a_good_run_has_no_failure_and_clears_the_old_one() {
+        let app = AppHandle::open_in_memory().expect("app");
+        app.inner.active.lock().expect("lock").failure = Some("old".into());
+        let run_id = app
+            .run_crawl_blocking(fast_config(&spawn_linked_site(&[])))
+            .expect("crawl");
+        let active = app.active_state();
+        assert_eq!(active.run_id, Some(run_id));
+        assert_eq!(active.failure, None);
+        assert!(active.warnings.is_empty());
+        assert_eq!(app.list_runs().expect("runs")[0].status, "completed");
+    }
+
+    #[test]
+    fn unavailable_robots_file_reaches_the_client_as_a_warning() {
+        const DOWN: &str = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
+        let app = AppHandle::open_in_memory().expect("app");
+        let mut events = app.subscribe();
+        let start = spawn_linked_site(&[("/robots.txt", DOWN)]);
+        app.run_crawl_blocking(fast_config(&start)).expect("crawl");
+
+        let active = app.active_state();
+        assert_eq!((active.pages_crawled, active.pages_failed), (0, 1));
+        assert_eq!(active.warnings.len(), 1);
+        assert!(active.warnings[0].contains("HTTP 503"));
+        let mut sent = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let AppEvent::Warning { message } = event {
+                sent.push(message);
+            }
+        }
+        assert_eq!(sent, active.warnings);
+    }
+
+    #[test]
+    fn cloud_sync_sends_no_html_of_pages_that_left_the_site() {
+        let app = AppHandle::open_in_memory().expect("app");
+        let run_id = {
+            let mut store = app.inner.store.lock().expect("lock");
+            let run_id = store.create_run("https://example-shop.test/").expect("run");
+            for (path, final_url) in [
+                ("/", "https://example-shop.test/"),
+                ("/www", "https://www.example-shop.test/www"),
+                ("/partner", "https://partner.test/landing"),
+                ("/inside", "http://192.168.1.1/admin"),
+            ] {
+                let mut page = demo_page(
+                    path,
+                    200,
+                    0,
+                    Some("Page"),
+                    10,
+                    0,
+                    0,
+                    0,
+                    Vec::new(),
+                    Vec::new(),
+                );
+                page.final_url = final_url.into();
+                store.record_page(run_id, &page).expect("page");
+            }
+            run_id
+        };
+        let transport = MockTransport::new(10, Vec::new(), Vec::new());
+        let sync = app
+            .sync_run_to_cloud(run_id, "site-9", &transport)
+            .expect("sync");
+        assert_eq!(sync.pages_uploaded, 4, "the redirect details are still sent");
+
+        let state = transport.state.lock().expect("lock");
+        let sent: Vec<(&str, bool, bool)> = state.batches[0]
+            .2
+            .iter()
+            .map(|p| {
+                (
+                    p.final_url.as_str(),
+                    p.raw_html_gzip_base64.is_some(),
+                    p.raw_html_sha256.is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                ("https://example-shop.test/", true, true),
+                ("https://www.example-shop.test/www", true, true),
+                ("https://partner.test/landing", false, false),
+                ("http://192.168.1.1/admin", false, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn org_slice_sends_no_html_of_pages_that_left_the_site() {
+        // `localhost` and `127.0.0.1` are the same machine, but two different hosts.
+        let other = spawn_linked_site(&[]).replace("127.0.0.1", "localhost");
+        let redirect: &'static str = Box::leak(
+            format!("HTTP/1.1 302 Found\r\nLocation: {other}\r\nContent-Length: 0\r\n\r\n")
+                .into_boxed_str(),
+        );
+        let start = spawn_linked_site(Box::leak(Box::new([("/out", redirect)])));
+        let transport = MockTransport::new(
+            10,
+            Vec::new(),
+            vec![CrawlSliceLease {
+                slice_id: "slice-1".into(),
+                crawl_id: "crawl-1".into(),
+                website_id: "site-9".into(),
+                seed_urls: vec![format!("{start}in"), format!("{start}out")],
+                max_rps: 100.0,
+                lease_expires_at_unix_ms: 1_900_000_000_000,
+            }],
+        );
+        let app = AppHandle::open_in_memory().expect("app");
+        let result = app
+            .run_org_slice_once("acme", "node", &transport)
+            .expect("slice")
+            .expect("claimed");
+        assert_eq!(result.pages_uploaded, 2);
+
+        let state = transport.state.lock().expect("lock");
+        let has_html = |suffix: &str| {
+            state.batches[0]
+                .2
+                .iter()
+                .find(|p| p.url.ends_with(suffix))
+                .expect("page sent")
+                .raw_html_gzip_base64
+                .is_some()
+        };
+        assert!(has_html("/in"));
+        assert!(!has_html("/out"));
+    }
+
+    #[test]
+    fn previous_run_is_the_newest_older_run_of_the_same_site() {
+        let run = |id: i64, start_url: &str, pages_crawled: usize| RunRecord {
+            id,
+            start_url: start_url.into(),
+            status: "completed".into(),
+            started_at_unix_ms: id,
+            finished_at_unix_ms: Some(id),
+            pages_crawled,
+            pages_failed: 0,
+        };
+        let runs = [
+            run(7, "https://a.test/", 5),
+            run(6, "https://a.test/", 0),
+            run(5, "https://b.test/", 5),
+            run(3, "a.test", 5),
+            run(2, "https://a.test/", 5),
+            run(1, "https://b.test/", 5),
+        ];
+        assert_eq!(previous_run_of_same_site(&runs, 7), Some(3));
+        assert_eq!(previous_run_of_same_site(&runs, 5), Some(1));
+        assert_eq!(previous_run_of_same_site(&runs, 3), Some(2));
+        assert_eq!(previous_run_of_same_site(&runs, 2), None);
+        assert_eq!(previous_run_of_same_site(&runs, 99), None);
     }
 }

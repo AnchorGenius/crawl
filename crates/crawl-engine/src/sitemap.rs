@@ -188,14 +188,16 @@ fn extract_tag_texts(xml: &str, tag_name_lower: &str) -> Vec<String> {
             scan = abs_lt + 1 + close_gt + 1;
         }
 
-        if let Some(end_idx) = content_end {
-            let raw_text = &xml[content_start..end_idx];
-            let decoded = decode_loc_value(raw_text);
-            if !decoded.is_empty() {
-                results.push(decoded);
-            }
-            pos = after_close;
+        // No closing tag up to the end of the file. A later opening tag cannot have one either, and
+        // a new scan for each of them would take quadratic time.
+        let Some(end_idx) = content_end else {
+            break;
+        };
+        let decoded = decode_loc_value(&xml[content_start..end_idx]);
+        if !decoded.is_empty() {
+            results.push(decoded);
         }
+        pos = after_close;
     }
 
     results
@@ -223,10 +225,11 @@ pub fn decode_xml_entities(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after_amp = &rest[amp + 1..];
+        // Without another `;` there is no entity left. Stop here, so many `&` stay linear.
         let Some(semi) = after_amp.find(';') else {
             out.push('&');
             rest = after_amp;
-            continue;
+            break;
         };
         let entity = &after_amp[..semi];
         let replacement = match entity {
@@ -261,6 +264,7 @@ pub fn decode_xml_entities(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+    use std::time::{Duration, Instant};
 
     use flate2::Compression;
     use flate2::write::GzEncoder;
@@ -315,6 +319,45 @@ mod tests {
                 "https://example.com/sitemap-posts.xml".into(),
                 "https://example.com/sitemap-pages.xml".into(),
             ])
+        );
+    }
+
+    /// Fastest of three runs, so a busy test machine does not fail the check.
+    fn fastest_run(mut run: impl FnMut()) -> Duration {
+        (0..3)
+            .map(|_| {
+                let started = Instant::now();
+                run();
+                started.elapsed()
+            })
+            .min()
+            .expect("three runs")
+    }
+
+    #[test]
+    fn unclosed_loc_tags_are_read_in_linear_time() {
+        let mut xml = String::from("<urlset><url><loc>https://example.com/first</loc></url>");
+        for i in 0..10_000 {
+            xml.push_str(&format!("<url><loc>https://example.com/{i}"));
+        }
+        let expected = ParsedSitemap::UrlSet(vec!["https://example.com/first".into()]);
+        let elapsed = fastest_run(|| assert_eq!(parse_sitemap_xml(&xml), expected));
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "10,000 unclosed <loc> tags took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn many_ampersands_without_an_entity_are_read_in_linear_time() {
+        let raw = "&".repeat(200_000);
+        let xml = format!("<urlset><loc>{raw}</loc></urlset>");
+        let elapsed = fastest_run(|| {
+            assert_eq!(parse_sitemap_xml(&xml), ParsedSitemap::UrlSet(vec![raw.clone()]));
+        });
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "200,000 bare ampersands took {elapsed:?}"
         );
     }
 

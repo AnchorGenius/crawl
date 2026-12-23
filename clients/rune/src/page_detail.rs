@@ -1997,7 +1997,7 @@ fn detail_snippet_and_directives_card(
         let sha_txt = detail
             .raw_html_sha256
             .as_deref()
-            .map(|h| format!("{}...", &h[..h.len().min(16)]))
+            .map(|h| format!("{}...", h.get(..16).unwrap_or(h)))
             .unwrap_or_else(|| "Not stored".to_owned());
         let words_per_heading = detail
             .row
@@ -3580,7 +3580,7 @@ fn detail_full_history_view(
                     .or_else(|| h.strip_prefix("sha256-"))
                     .or_else(|| h.strip_prefix("sha256_"))
                     .unwrap_or(h);
-                format!("sha {}", &clean[..clean.len().min(7)])
+                format!("sha {}", clean.get(..7).unwrap_or(clean))
             });
 
             let mut metrics = row()

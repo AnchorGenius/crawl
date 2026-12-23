@@ -6,7 +6,7 @@ use crate::content_types::{
     ChromeHeading, ChunkFitness, ContentAnalysis, ContentBoundaryKind, ContentSection,
     HeadingCountBreakdown, MissingAltImage, SectionElements, SectionLink,
 };
-use crate::parser::{is_in_host_scope, normalize_url};
+use crate::parser::{document_base_url, is_in_host_scope, normalize_url};
 
 const MIN_LANDMARK_WORDS: u32 = 20;
 const MIN_DENSITY_WORDS: u32 = 30;
@@ -25,6 +25,11 @@ pub fn extract_dom_content(
     include_subdomains: bool,
 ) -> ContentAnalysis {
     let doc = Html::parse_document(html);
+    let base_url = document_base_url(&doc, final_url);
+    let page_urls = PageUrls {
+        final_url,
+        base_url: &base_url,
+    };
     let mut analysis = ContentAnalysis {
         url: final_url.to_string(),
         has_source_html: true,
@@ -51,12 +56,12 @@ pub fn extract_dom_content(
 
     let chrome_headings = collect_chrome_headings(body, main_root, boundary_kind);
     let (headings_count, sections, mut missing_alt_images) =
-        extract_sections(main_root, final_url, include_subdomains);
+        extract_sections(main_root, page_urls, include_subdomains);
     collect_chrome_missing_alt_images(
         body,
         main_root,
         boundary_kind,
-        final_url,
+        page_urls,
         &mut missing_alt_images,
     );
 
@@ -70,6 +75,13 @@ pub fn extract_dom_content(
     analysis.chrome_headings = chrome_headings;
     analysis.missing_alt_images = missing_alt_images;
     analysis
+}
+
+/// The page address and the address its relative links start from (`<base href>`).
+#[derive(Clone, Copy)]
+struct PageUrls<'a> {
+    final_url: &'a Url,
+    base_url: &'a Url,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -448,14 +460,14 @@ struct ChromeImageWalkCtx<'a> {
     body: ElementRef<'a>,
     main_root: ElementRef<'a>,
     boundary_kind: ContentBoundaryKind,
-    final_url: &'a Url,
+    page_urls: PageUrls<'a>,
 }
 
 fn collect_chrome_missing_alt_images(
     body: ElementRef<'_>,
     main_root: ElementRef<'_>,
     boundary_kind: ContentBoundaryKind,
-    final_url: &Url,
+    page_urls: PageUrls<'_>,
     out: &mut Vec<MissingAltImage>,
 ) {
     if out.len() >= MAX_MISSING_ALT_IMAGES {
@@ -465,7 +477,7 @@ fn collect_chrome_missing_alt_images(
         body,
         main_root,
         boundary_kind,
-        final_url,
+        page_urls,
     };
     walk_chrome_missing_alt_images(body, &ctx, None, false, out);
 }
@@ -498,7 +510,7 @@ fn walk_chrome_missing_alt_images(
         };
 
         if let Some(label) = landmark_label
-            && let Some(img) = extract_missing_alt_image(el, ctx.final_url, Some(label), true)
+            && let Some(img) = extract_missing_alt_image(el, ctx.page_urls, Some(label), true)
         {
             out.push(img);
         }
@@ -517,7 +529,7 @@ fn walk_chrome_missing_alt_images(
 
 fn extract_missing_alt_image(
     el: ElementRef<'_>,
-    final_url: &Url,
+    page_urls: PageUrls<'_>,
     section_heading: Option<String>,
     in_chrome: bool,
 ) -> Option<MissingAltImage> {
@@ -538,7 +550,7 @@ fn extract_missing_alt_image(
         })
         .or_else(|| el.value().attr("srcset").and_then(first_srcset_url));
     let src = match raw_src {
-        Some(raw) => format_image_src(raw, final_url),
+        Some(raw) => format_image_src(raw, page_urls),
         None => "(no src)".to_owned(),
     };
     let width = parse_img_dimension(el, "width");
@@ -557,7 +569,10 @@ fn first_srcset_url(srcset: &str) -> Option<&str> {
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
+    if trimmed
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+    {
         return trimmed.split_whitespace().next().filter(|s| !s.is_empty());
     }
     trimmed
@@ -568,7 +583,8 @@ fn first_srcset_url(srcset: &str) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-fn format_image_src(raw: &str, final_url: &Url) -> String {
+fn format_image_src(raw: &str, page_urls: PageUrls<'_>) -> String {
+    let PageUrls { final_url, base_url } = page_urls;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return "(no src)".to_owned();
@@ -589,17 +605,20 @@ fn format_image_src(raw: &str, final_url: &Url) -> String {
             None => "data:image/... (inline)".to_owned(),
         };
     }
-    if let Ok(resolved) = final_url.join(trimmed)
-        && resolved.scheme() == final_url.scheme()
-        && resolved.host_str() == final_url.host_str()
-        && resolved.port_or_known_default() == final_url.port_or_known_default()
-    {
-        let mut short = resolved.path().to_owned();
-        if let Some(q) = resolved.query() {
-            short.push('?');
-            short.push_str(q);
+    if let Ok(resolved) = base_url.join(trimmed) {
+        if resolved.origin() == final_url.origin() {
+            let mut short = resolved.path().to_owned();
+            if let Some(q) = resolved.query() {
+                short.push('?');
+                short.push_str(q);
+            }
+            return truncate_preview(&short, MAX_IMAGE_SRC_CHARS);
         }
-        return truncate_preview(&short, MAX_IMAGE_SRC_CHARS);
+        // `<base href>` moved a relative path to another host. The raw path alone would mislead.
+        let is_relative = !trimmed.starts_with("//") && Url::parse(trimmed).is_err();
+        if is_relative {
+            return truncate_preview(resolved.as_str(), MAX_IMAGE_SRC_CHARS);
+        }
     }
     truncate_preview(trimmed, MAX_IMAGE_SRC_CHARS)
 }
@@ -735,7 +754,7 @@ impl SectionBuilder {
 
 struct SectionWalker<'a> {
     main_root: ElementRef<'a>,
-    final_url: &'a Url,
+    page_urls: PageUrls<'a>,
     include_subdomains: bool,
     sections: Vec<SectionBuilder>,
     heading_stack: Vec<(u8, usize)>,
@@ -867,14 +886,14 @@ impl<'a> SectionWalker<'a> {
                 if is_missing_alt
                     && self.missing_alt_images.len() < MAX_MISSING_ALT_IMAGES
                     && let Some(img) =
-                        extract_missing_alt_image(el, self.final_url, section_heading, false)
+                        extract_missing_alt_image(el, self.page_urls, section_heading, false)
                 {
                     self.missing_alt_images.push(img);
                 }
             }
             "a" => {
                 if let Some(link) =
-                    extract_section_link(el, self.main_root, self.final_url, self.include_subdomains)
+                    extract_section_link(el, self.main_root, self.page_urls, self.include_subdomains)
                 {
                     let sec = self.current_mut();
                     if link.is_internal {
@@ -901,12 +920,12 @@ impl<'a> SectionWalker<'a> {
 
 fn extract_sections(
     main_root: ElementRef<'_>,
-    final_url: &Url,
+    page_urls: PageUrls<'_>,
     include_subdomains: bool,
 ) -> (HeadingCountBreakdown, Vec<ContentSection>, Vec<MissingAltImage>) {
     let mut walker = SectionWalker {
         main_root,
-        final_url,
+        page_urls,
         include_subdomains,
         sections: vec![SectionBuilder::new_intro()],
         heading_stack: Vec::new(),
@@ -934,7 +953,7 @@ fn extract_sections(
 fn extract_section_link(
     anchor: ElementRef<'_>,
     main_root: ElementRef<'_>,
-    final_url: &Url,
+    page_urls: PageUrls<'_>,
     include_subdomains: bool,
 ) -> Option<SectionLink> {
     let raw_href = anchor.value().attr("href")?;
@@ -950,9 +969,9 @@ fn extract_section_link(
         return None;
     }
 
-    let resolved = final_url.join(trimmed).ok()?;
+    let resolved = page_urls.base_url.join(trimmed).ok()?;
     let target_url = normalize_url(&resolved)?;
-    let is_internal = is_in_host_scope(final_url, &resolved, include_subdomains);
+    let is_internal = is_in_host_scope(page_urls.final_url, &resolved, include_subdomains);
     let anchor_text = collect_visible_text(anchor, true);
     let rel = clean_text(anchor.value().attr("rel").unwrap_or_default());
 
@@ -1830,6 +1849,42 @@ mod tests {
         assert!(report.sections[0].preview_text.ends_with("..."));
         assert_eq!(report.sections[0].links.len(), 1);
         assert!(report.sections[0].links[0].context_snippet.chars().count() <= 120);
+    }
+
+    #[test]
+    fn non_ascii_image_sources_do_not_panic() {
+        // Byte 5 of `/geräte.jpg` is inside `ä`. The old slice `[..5]` panicked here.
+        assert_eq!(first_srcset_url("/geräte.jpg 1x"), Some("/geräte.jpg"));
+        assert_eq!(first_srcset_url("/ger"), Some("/ger"));
+        assert_eq!(first_srcset_url("日本語.webp 2x, b.webp"), Some("日本語.webp"));
+        assert_eq!(
+            first_srcset_url("DATA:image/png;base64,AA== 1x"),
+            Some("DATA:image/png;base64,AA==")
+        );
+
+        let html = r#"<html><body><header><img srcset="/größe.png 1x"></header>
+            <main><h1>Geräte</h1>
+              <img srcset="/geräte.jpg 1x">
+              <img srcset="日本語.webp 1x, b.webp 2x">
+              <img src="data:ä">
+              <img data-src="/ü.jpg" width="ä5px">
+            </main></body></html>"#;
+        let report = extract_dom_content(html, &test_url("https://example.test/"), false);
+        let sources: Vec<&str> = report
+            .missing_alt_images
+            .iter()
+            .map(|img| img.src.as_str())
+            .collect();
+        assert_eq!(
+            sources,
+            vec![
+                "/ger%C3%A4te.jpg",
+                "/%E6%97%A5%E6%9C%AC%E8%AA%9E.webp",
+                "data:ä",
+                "/%C3%BC.jpg",
+                "/gr%C3%B6%C3%9Fe.png",
+            ]
+        );
     }
 
     #[test]

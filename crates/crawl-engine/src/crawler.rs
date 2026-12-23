@@ -10,9 +10,13 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep};
 use url::Url;
 
+use crate::charset::decode_html_body;
 use crate::js_renderer::{CHROME_BIN_ENV, JsBrowserRenderer, detect_chrome_binary};
+use crate::net_guard::NetworkGuard;
 use crate::parser::{compress_snapshot, detect_issues, is_in_host_scope, normalize_url, parse_html};
-use crate::renderer::{FetchOutcome, HttpRenderer, PageRenderer, RenderError};
+use crate::renderer::{
+    FetchOutcome, HttpRenderer, PageRenderer, RenderError, TextFetchOutcome,
+};
 use crate::robots::RobotsPolicy;
 use crate::sitemap::{ParsedSitemap, decode_sitemap_bytes, parse_sitemap_xml};
 use crate::types::{CrawlConfig, CrawlPhase, CrawlProgressEvent, CrawledPage};
@@ -193,7 +197,11 @@ impl CrawlEngine {
     }
 
     pub fn new_http(config: &CrawlConfig) -> Result<Self, CrawlError> {
-        let renderer = HttpRenderer::new(&config.user_agent, config.timeout_ms)?;
+        let renderer = HttpRenderer::new(
+            &config.user_agent,
+            config.timeout_ms,
+            NetworkGuard::for_site(&config.start_url),
+        )?;
         Ok(Self {
             renderer: Arc::new(renderer),
         })
@@ -222,7 +230,12 @@ impl CrawlEngine {
                     "no Chrome or Chromium binary found on PATH; install Chrome or set {CHROME_BIN_ENV}"
                 ))
             })?;
-            let renderer = JsBrowserRenderer::with_binary(&config.user_agent, config.timeout_ms, bin)?;
+            let renderer = JsBrowserRenderer::with_binary(
+                &config.user_agent,
+                config.timeout_ms,
+                bin,
+                NetworkGuard::for_site(&config.start_url),
+            )?;
             return Ok(Self {
                 renderer: Arc::new(renderer),
             });
@@ -265,13 +278,16 @@ impl CrawlEngine {
         cancel_rx: watch::Receiver<bool>,
         sitemap_budget: Duration,
     ) -> Result<(), CrawlError> {
+        let robots_fetcher = HttpRobotsFetcher {
+            guard: NetworkGuard::for_site(&config.start_url),
+        };
         self.run_with_weirs_budget_and_robots(
             config,
             weirs,
             tx,
             cancel_rx,
             sitemap_budget,
-            &HttpRobotsFetcher,
+            &robots_fetcher,
         )
         .await
     }
@@ -299,6 +315,7 @@ impl CrawlEngine {
             policy: mut robots,
             found: robots_found,
             final_url: mut robots_final_url,
+            unavailable: robots_unavailable,
         } = if config.respect_robots {
             let host = scope_base_url
                 .host_str()
@@ -325,12 +342,33 @@ impl CrawlEngine {
                 res = robots_fetcher.fetch(&scope_base_url, &config.user_agent, config.timeout_ms) => res,
             }
         } else {
-            RobotsFetchResult {
-                policy: RobotsPolicy::default(),
-                found: false,
-                final_url: None,
-            }
+            RobotsFetchResult::allow_all()
         };
+
+        // Without the rules no page may be read. Report the start URL as failed, so the run does
+        // not look like a clean crawl of an empty site.
+        if let Some(reason) = robots_unavailable {
+            let _ = tx
+                .send(CrawlProgressEvent::Warning {
+                    message: reason.clone(),
+                })
+                .await;
+            let _ = tx
+                .send(CrawlProgressEvent::PageFailed {
+                    url: start_norm,
+                    depth: 0,
+                    error: reason,
+                })
+                .await;
+            let _ = tx
+                .send(CrawlProgressEvent::Completed {
+                    pages_crawled: 0,
+                    pages_failed: 1,
+                    cancelled: false,
+                })
+                .await;
+            return Ok(());
+        }
 
         let mut effective_rps = match robots.crawl_delay_secs {
             Some(delay) if delay > 0.0 => config.requests_per_second.min(1.0 / delay),
@@ -540,7 +578,14 @@ impl CrawlEngine {
                                 }
                                 r = robots_fetcher.fetch(&scope_base_url, &config.user_agent, config.timeout_ms) => r,
                             };
-                            if canonical.found {
+                            if let Some(reason) = canonical.unavailable {
+                                robots = canonical.policy;
+                                robots_final_url = None;
+                                sitemaps_discovered = true;
+                                let _ = tx
+                                    .send(CrawlProgressEvent::Warning { message: reason })
+                                    .await;
+                            } else if canonical.found {
                                 robots = canonical.policy;
                                 robots_final_url = canonical.final_url;
                                 if let Some(delay) = robots.crawl_delay_secs
@@ -697,8 +742,9 @@ impl CrawlEngine {
             return Ok(());
         }
 
-        let mut robots_by_origin: HashMap<String, RobotsPolicy> = HashMap::new();
+        let mut robots_by_origin: HashMap<String, RobotsFetchResult> = HashMap::new();
         let mut effective_rps = config.requests_per_second;
+        let guard = NetworkGuard::for_site(&config.start_url);
 
         if config.respect_robots {
             for url_str in &queue {
@@ -729,15 +775,21 @@ impl CrawlEngine {
                                     .await;
                                 return Ok(());
                             }
-                            res = fetch_robots(&u, &config.user_agent, config.timeout_ms) => res,
+                            res = fetch_robots(&u, &config.user_agent, config.timeout_ms, guard.clone()) => res,
                         };
-                        let policy = fetched.policy;
-                        if let Some(delay) = policy.crawl_delay_secs
+                        if let Some(delay) = fetched.policy.crawl_delay_secs
                             && delay > 0.0
                         {
                             effective_rps = effective_rps.min(1.0 / delay);
                         }
-                        slot.insert(policy);
+                        if let Some(reason) = &fetched.unavailable {
+                            let _ = tx
+                                .send(CrawlProgressEvent::Warning {
+                                    message: reason.clone(),
+                                })
+                                .await;
+                        }
+                        slot.insert(fetched);
                     }
                 }
             }
@@ -770,9 +822,19 @@ impl CrawlEngine {
                 };
                 if config.respect_robots {
                     let origin = parsed_url.origin().ascii_serialization();
-                    if let Some(policy) = robots_by_origin.get(&origin)
-                        && !policy.is_allowed(&parsed_url)
+                    if let Some(robots) = robots_by_origin.get(&origin)
+                        && !robots.policy.is_allowed(&parsed_url)
                     {
+                        if let Some(reason) = &robots.unavailable {
+                            pages_failed += 1;
+                            let _ = tx
+                                .send(CrawlProgressEvent::PageFailed {
+                                    url: url_str,
+                                    depth: 0,
+                                    error: reason.clone(),
+                                })
+                                .await;
+                        }
                         continue;
                     }
                 }
@@ -1024,8 +1086,11 @@ async fn fetch_and_parse_sitemap(renderer: &dyn PageRenderer, url: &Url) -> Opti
     if !(200..300).contains(&outcome.status_code) || outcome.body.is_empty() {
         return None;
     }
-    let xml = decode_sitemap_bytes(&outcome.body);
-    Some(parse_sitemap_xml(&xml))
+    // A sitemap can hold 50 MiB of XML. Parse it off the async worker, so timeout and cancel keep
+    // working.
+    tokio::task::spawn_blocking(move || parse_sitemap_xml(&decode_sitemap_bytes(&outcome.body)))
+        .await
+        .ok()
 }
 
 fn collect_in_scope_urls(
@@ -1068,8 +1133,8 @@ fn build_crawled_page(
         .unwrap_or(true);
 
     let parsed = if is_html && !fetch.body.is_empty() {
-        let html_str = String::from_utf8_lossy(&fetch.body);
-        Some(parse_html(&html_str, &fetch.final_url, include_subdomains))
+        let html = decode_html_body(&fetch.body, fetch.content_type.as_deref());
+        Some(parse_html(&html, &fetch.final_url, include_subdomains))
     } else {
         None
     };
@@ -1167,6 +1232,36 @@ struct RobotsFetchResult {
     policy: RobotsPolicy,
     found: bool,
     final_url: Option<Url>,
+    /// Why the rules are unknown. When set, `policy` forbids every page.
+    unavailable: Option<String>,
+}
+
+impl RobotsFetchResult {
+    /// The host has no robots.txt, so there are no limits.
+    fn allow_all() -> Self {
+        Self {
+            policy: RobotsPolicy::default(),
+            found: false,
+            final_url: None,
+            unavailable: None,
+        }
+    }
+
+    /// The host may have rules, but they cannot be read now (RFC 9309, 2.3.1.4).
+    fn unavailable(robots_url: &Url, problem: &str) -> Self {
+        let host = robots_url.host_str().unwrap_or("this host");
+        let message = format!(
+            "The robots.txt file on {host} {problem}. The crawl rules are unknown, so no page on \
+             this host is read. Try again later. For your own site you can turn off robots.txt."
+        );
+        tracing::warn!(url = %robots_url, "{message}");
+        Self {
+            policy: RobotsPolicy::disallow_all(),
+            found: false,
+            final_url: None,
+            unavailable: Some(message),
+        }
+    }
 }
 
 #[async_trait]
@@ -1174,41 +1269,50 @@ trait RobotsFetcher: Send + Sync {
     async fn fetch(&self, base_url: &Url, user_agent: &str, timeout_ms: u64) -> RobotsFetchResult;
 }
 
-struct HttpRobotsFetcher;
+struct HttpRobotsFetcher {
+    guard: NetworkGuard,
+}
 
 #[async_trait]
 impl RobotsFetcher for HttpRobotsFetcher {
     async fn fetch(&self, base_url: &Url, user_agent: &str, timeout_ms: u64) -> RobotsFetchResult {
-        fetch_robots(base_url, user_agent, timeout_ms).await
+        fetch_robots(base_url, user_agent, timeout_ms, self.guard.clone()).await
     }
 }
 
-async fn fetch_robots(base_url: &Url, user_agent: &str, timeout_ms: u64) -> RobotsFetchResult {
+async fn fetch_robots(
+    base_url: &Url,
+    user_agent: &str,
+    timeout_ms: u64,
+    guard: NetworkGuard,
+) -> RobotsFetchResult {
     let Ok(robots_url) = base_url.join("/robots.txt") else {
-        return RobotsFetchResult {
-            policy: RobotsPolicy::default(),
-            found: false,
-            final_url: None,
-        };
+        return RobotsFetchResult::allow_all();
     };
-    let Ok(http) = HttpRenderer::new(user_agent, timeout_ms.min(5_000)) else {
-        return RobotsFetchResult {
-            policy: RobotsPolicy::default(),
-            found: false,
-            final_url: None,
-        };
+    let fetched = match HttpRenderer::new(user_agent, timeout_ms, guard) {
+        Ok(http) => http.fetch_text_outcome(&robots_url).await,
+        Err(err) => Err(err),
     };
-    match http.fetch_text_with_final_url(&robots_url).await {
-        Ok(Some((text, final_url))) => RobotsFetchResult {
+    match fetched {
+        Ok(TextFetchOutcome {
+            body: Some(text),
+            final_url,
+            ..
+        }) => RobotsFetchResult {
             policy: RobotsPolicy::parse(&text, user_agent),
             found: true,
             final_url: Some(final_url),
+            unavailable: None,
         },
-        _ => RobotsFetchResult {
-            policy: RobotsPolicy::default(),
-            found: false,
-            final_url: None,
-        },
+        Ok(outcome) if outcome.status_code == 429 || outcome.status_code >= 500 => {
+            let problem = format!("answered with HTTP {}", outcome.status_code);
+            RobotsFetchResult::unavailable(&robots_url, &problem)
+        }
+        // Other 4xx codes and redirect loops mean that no usable file exists.
+        Ok(_) | Err(RenderError::TooManyRedirects(_)) => RobotsFetchResult::allow_all(),
+        Err(err) => {
+            RobotsFetchResult::unavailable(&robots_url, &format!("could not be read ({err})"))
+        }
     }
 }
 
@@ -1567,6 +1671,42 @@ mod tests {
         }
     }
 
+    /// The start host answers, but the `www.` host it redirects to has no readable robots.txt.
+    struct WwwRobotsDownFetcher;
+
+    #[async_trait]
+    impl RobotsFetcher for WwwRobotsDownFetcher {
+        async fn fetch(&self, base_url: &Url, _: &str, _: u64) -> RobotsFetchResult {
+            if base_url.host_str() == Some("canon.test") {
+                return RobotsFetchResult::allow_all();
+            }
+            RobotsFetchResult::unavailable(base_url, "answered with HTTP 503")
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_robots_on_the_www_host_stops_before_the_linked_pages() {
+        let engine = CrawlEngine::with_renderer(Arc::new(CanonicalRobotsMockRenderer));
+        let mut cfg = CrawlConfig::new("https://canon.test/");
+        cfg.requests_per_second = 100.0;
+        let (tx, rx) = mpsc::channel(32);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let run = engine.run_with_weirs_budget_and_robots(
+            cfg,
+            LiveWeirs::default(),
+            tx,
+            cancel_rx,
+            SITEMAP_DISCOVERY_BUDGET,
+            &WwwRobotsDownFetcher,
+        );
+        let (result, seen) = tokio::join!(run, collect_events(rx));
+        result.expect("run");
+        assert_eq!(seen.warnings.len(), 1);
+        assert!(seen.warnings[0].contains("www.canon.test"));
+        let urls: Vec<&str> = seen.pages.iter().map(|p| p.url.as_str()).collect();
+        assert_eq!(urls, ["https://canon.test/"], "only the page read before the redirect");
+    }
+
     struct MockRobotsFetcher {
         apex_redirects_to_www: bool,
         fetch_count: AtomicUsize,
@@ -1585,6 +1725,7 @@ mod tests {
                         final_url: Some(
                             Url::parse("https://www.canon.test/robots.txt").expect("url"),
                         ),
+                        unavailable: None,
                     }
                 }
                 Some("canon.test") => {
@@ -1595,6 +1736,7 @@ mod tests {
                         final_url: Some(
                             Url::parse("https://canon.test/robots.txt").expect("url"),
                         ),
+                        unavailable: None,
                     }
                 }
                 Some("www.canon.test") => {
@@ -1605,13 +1747,10 @@ mod tests {
                         final_url: Some(
                             Url::parse("https://www.canon.test/robots.txt").expect("url"),
                         ),
+                        unavailable: None,
                     }
                 }
-                _ => RobotsFetchResult {
-                    policy: RobotsPolicy::default(),
-                    found: false,
-                    final_url: None,
-                },
+                _ => RobotsFetchResult::allow_all(),
             }
         }
     }
@@ -1713,5 +1852,193 @@ mod tests {
         );
         assert!(urls.iter().all(|u| !u.contains("/secret")));
         assert!(urls.iter().any(|u| u == "https://www.canon.test/public-1"));
+    }
+
+    /// Local site with a chosen `/robots.txt` answer. Every other path is a small page.
+    async fn spawn_site_with_robots(robots: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let answer: &[u8] = if request.starts_with("GET /robots.txt ") {
+                        robots.as_bytes()
+                    } else {
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=iso-8859-1\r\n\
+                          Connection: close\r\n\r\n<title>Ger\xe4te</title><h1>Gr\xf6\xdfe</h1>"
+                    };
+                    let _ = sock.write_all(answer).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    #[derive(Default)]
+    struct Seen {
+        warnings: Vec<String>,
+        pages: Vec<CrawledPage>,
+        failed: Vec<(String, String)>,
+        completed: Option<(usize, usize)>,
+    }
+
+    async fn collect_events(mut rx: mpsc::Receiver<CrawlProgressEvent>) -> Seen {
+        let mut seen = Seen::default();
+        while let Some(event) = rx.recv().await {
+            match event {
+                CrawlProgressEvent::Warning { message } => seen.warnings.push(message),
+                CrawlProgressEvent::PageCrawled(page) => seen.pages.push(*page),
+                CrawlProgressEvent::PageFailed { url, error, .. } => seen.failed.push((url, error)),
+                CrawlProgressEvent::Completed {
+                    pages_crawled,
+                    pages_failed,
+                    ..
+                } => seen.completed = Some((pages_crawled, pages_failed)),
+                _ => {}
+            }
+        }
+        seen
+    }
+
+    fn robots_test_config(start: &str) -> CrawlConfig {
+        let mut cfg = CrawlConfig::new(start);
+        cfg.discover_sitemaps = false;
+        cfg.requests_per_second = 100.0;
+        cfg.timeout_ms = 2_000;
+        cfg
+    }
+
+    async fn crawl(start: &str) -> Seen {
+        let cfg = robots_test_config(start);
+        let engine = CrawlEngine::for_config(&cfg).expect("engine");
+        let (tx, rx) = mpsc::channel(32);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (result, seen) = tokio::join!(engine.run(cfg, tx, cancel_rx), collect_events(rx));
+        result.expect("crawl");
+        seen
+    }
+
+    #[tokio::test]
+    async fn robots_server_error_stops_the_crawl_with_a_warning() {
+        for (answer, code) in [
+            (
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                "HTTP 503",
+            ),
+            (
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n",
+                "HTTP 429",
+            ),
+        ] {
+            let seen = crawl(&spawn_site_with_robots(answer).await).await;
+            assert!(seen.pages.is_empty(), "{code}: no page may be read");
+            assert_eq!(seen.warnings.len(), 1, "{code}");
+            assert!(seen.warnings[0].contains(code), "{}", seen.warnings[0]);
+            assert_eq!(seen.failed.len(), 1, "{code}");
+            assert_eq!(seen.failed[0].1, seen.warnings[0]);
+            assert_eq!(seen.completed, Some((0, 1)), "{code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn robots_connection_error_stops_the_crawl_with_a_warning() {
+        // The server closes the connection without an answer.
+        let seen = crawl(&spawn_site_with_robots("").await).await;
+        assert!(seen.pages.is_empty());
+        assert_eq!(seen.warnings.len(), 1);
+        assert!(
+            seen.warnings[0].contains("could not be read"),
+            "{}",
+            seen.warnings[0]
+        );
+        assert_eq!(seen.completed, Some((0, 1)));
+    }
+
+    #[tokio::test]
+    async fn missing_robots_file_allows_the_crawl_without_a_warning() {
+        for answer in [
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 410 Gone\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 302 Found\r\nLocation: /robots.txt\r\nContent-Length: 0\r\n\r\n",
+        ] {
+            let seen = crawl(&spawn_site_with_robots(answer).await).await;
+            assert!(seen.warnings.is_empty(), "{answer}: {:?}", seen.warnings);
+            assert_eq!(seen.completed, Some((1, 0)), "{answer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn seed_list_reports_each_url_when_robots_is_unavailable() {
+        let start =
+            spawn_site_with_robots("HTTP/1.1 500 Error\r\nContent-Length: 0\r\n\r\n").await;
+        let cfg = robots_test_config(&start);
+        let engine = CrawlEngine::for_config(&cfg).expect("engine");
+        let (tx, rx) = mpsc::channel(32);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let seeds = vec![format!("{start}a"), format!("{start}b")];
+        let (result, seen) = tokio::join!(
+            engine.crawl_seed_list(cfg, seeds.clone(), tx, cancel_rx),
+            collect_events(rx)
+        );
+        result.expect("crawl");
+        assert_eq!(seen.warnings.len(), 1, "one warning per host");
+        let failed: Vec<String> = seen.failed.into_iter().map(|(url, _)| url).collect();
+        assert_eq!(failed, seeds);
+        assert_eq!(seen.completed, Some((0, 2)));
+    }
+
+    #[tokio::test]
+    async fn page_text_uses_the_declared_charset() {
+        let start =
+            spawn_site_with_robots("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
+        let seen = crawl(&start).await;
+        assert_eq!(seen.pages.len(), 1);
+        assert_eq!(seen.pages[0].title.as_deref(), Some("Geräte"));
+        assert_eq!(seen.pages[0].h1.as_deref(), Some("Größe"));
+    }
+
+    struct HugeSitemapRenderer;
+
+    #[async_trait]
+    impl PageRenderer for HugeSitemapRenderer {
+        async fn fetch(&self, url: &Url) -> Result<FetchOutcome, RenderError> {
+            let is_sitemap = url.path().ends_with(".xml");
+            Ok(FetchOutcome {
+                requested_url: url.to_string(),
+                final_url: url.clone(),
+                status_code: 200,
+                content_type: Some(if is_sitemap { "application/xml" } else { "text/html" }.into()),
+                redirect_chain: Vec::new(),
+                body: if is_sitemap {
+                    "<loc>https://loc.test/a\n".repeat(200_000).into_bytes()
+                } else {
+                    b"<title>Home</title>".to_vec()
+                },
+                response_time_ms: 1,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn broken_sitemap_does_not_hold_up_the_crawl() {
+        let engine = CrawlEngine::with_renderer(Arc::new(HugeSitemapRenderer));
+        let mut cfg = CrawlConfig::new("https://loc.test/");
+        cfg.respect_robots = false;
+        let (tx, rx) = mpsc::channel(32);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let run = async { tokio::join!(engine.run(cfg, tx, cancel_rx), collect_events(rx)) };
+        let (result, seen) = tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("the old parser needed minutes for this file");
+        result.expect("crawl");
+        assert_eq!(seen.completed, Some((1, 0)));
     }
 }
