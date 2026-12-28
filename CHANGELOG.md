@@ -2,6 +2,12 @@
 
 All notable changes to AnchorGenius Crawl are documented in this file.
 
+## [0.4.3] - 2026-12-28
+
+- **Automatic Desktop Update Notifications:** Added a non-blocking GitHub Releases update checker in `crawl-sync` and `crawl-app-api` with conditional `If-None-Match` ETag revalidation (`304 Not Modified`), 6-hour background cadence, atomic `update-state.json` caching, strict SemVer 2.0 comparison, HTTPS-only safe redirect enforcement, and allowlisted GitHub release and installer URLs per platform (Windows Setup `.exe`, macOS `.dmg`, Linux `.AppImage`, or release page).
+- **Update Ribbon & Settings Controls:** Added a dismissible Lantern Gold update ribbon below the Rune top bar with direct download and release-notes links, an **Updates** section in **Settings** (`Auto: On/Off`, manual `Check now`, current version/channel, and download CTA), and a subtle gold dot indicator on the bottom `Settings` button.
+- **Isolated Local Dev Desktop Launcher (`scripts/install-dev.sh`):** Added `AppChannel` (`Release` vs `Dev`) isolation with separate Wayland/X11 `app_id` (`ag-crawl-rune-dev`), separate default data directory (`anchorgenius-crawl-dev/crawl.db`), a `DEV` top-bar badge, distinct Deep Navy + Lantern Gold `DEV` launcher icons, and `scripts/install-dev.sh` for fast local rebuilds without conflicting with installed release packages.
+
 ## [0.4.2] - 2026-12-23
 
 - **Security & Sandbox Hardening:** Kept the Chromium sandbox enabled by default for JS page rendering and PDF export (disabling only when running as root, inside containers, or after a confirmed sandbox launch error). Added `NetworkGuard` private/loopback/metadata IP protection across public crawls (HTTP fetches, redirects, sitemaps, link probes, headless org worker slices, and a local DNS-pinning HTTP/CONNECT egress proxy with WebRTC UDP blocking for headless Chrome) and skipped uploading page HTML when `final_url` leaves host scope.
