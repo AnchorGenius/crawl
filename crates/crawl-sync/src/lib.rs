@@ -1,3 +1,5 @@
+pub mod updates;
+
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -7,6 +9,12 @@ use reqwest::Client;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
+
+pub use updates::{
+    GITHUB_LATEST_RELEASE_API_URL, GITHUB_RELEASES_WEB_URL, PlatformInstallKind,
+    ReleaseCheckOutcome, ReleaseInfo, SemVer, UPDATE_CHECK_INTERVAL_MS,
+    check_latest_github_release, is_allowed_release_url, is_newer_version,
+};
 
 /// Source identifier matching AnchorGenius Cloud (`content_crawls.source`).
 pub const LOCAL_CRAWLER_SOURCE: &str = "local_crawler";

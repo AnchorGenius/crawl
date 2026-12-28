@@ -86,7 +86,9 @@ The org worker (`ag-crawl worker`) opens only public addresses, even when a job 
 ## Packaging, dev ship, and container worker
 
 - **Nix:** `flake.nix` exposes `packages.<system>.ag-crawl-rune` (default), `packages.<system>.ag-crawl`, and `devShells.<system>.default`.
+- **Local Dev desktop install (isolated from Release):** `./scripts/install-dev.sh [--no-build] [--launch] [--uninstall]` builds and installs `AnchorGenius Crawl (Dev)` (`ag-crawl-rune-dev`, `ag-crawl-dev`, distinct navy/gold `DEV` icon, separate `anchorgenius-crawl-dev` data directory) so it never conflicts with an installed release package.
 - **Linux dev host sync:** `./scripts/ship-dev.sh <ssh-host> [--no-build] [--with-db] [--launch]` updates NixOS hosts via `nix profile` and supports non-NixOS Linux hosts via remote native `cargo build` and `~/.local` install.
+- **Automatic desktop update notifications:** Released desktop builds check GitHub Releases on launch and every 6 hours (with ETag `304` caching) and show a dismissible update ribbon with a platform download link. Manage or trigger checks manually under `Settings`.
 - **Container worker:** `Dockerfile` builds a slim Debian image shipping `/usr/local/bin/ag-crawl` as non-root user `crawler` (uid 10001). Mount a uid-10001-writable volume at `/data` (or pass `--db /tmp/crawl.db`). Chromium is not bundled in the container image.
 - **Desktop installers & release bundles:** `.github/workflows/release.yml` and scripts under `packaging/` publish Windows Setup installer (`-setup.exe`), standalone Windows desktop `.exe`, portable Windows `.zip`, macOS Apple Silicon `.dmg` (with `Applications` drag-to-install link), Linux `.deb`, `.rpm`, `.AppImage`, and `.tar.gz`, standalone cross-platform CLI archives, and `SHA256SUMS.txt` on every tagged release (`v*`). Homebrew and Winget manifests in `packaging/` are templates ready for tap or registry publishing.
 

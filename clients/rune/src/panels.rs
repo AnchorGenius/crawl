@@ -3,14 +3,14 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crawl_app_api::{
-    ActivityLevel, ChartExportKind, CloudConnectionState, CrawlHub, CrawlPreset, InkwakePalette,
-    IssueSeverity, OpenBehavior, OpenHint, PageComparisonDelta, PageRow, PaneSlot, Rgba8,
-    RootCause, SortColumn, StatusFilter, TableSortSpec, VerdictTone, WorkspaceRoute,
-    apply_table_view, format_relative_unix_ms, format_ttfb_range, format_unix_ms_short,
-    sheet_root_causes, sheet_url_ledger, short_host_label, short_url_path,
+    APP_VERSION, ActivityLevel, ChartExportKind, CloudConnectionState, CrawlHub, CrawlPreset,
+    InkwakePalette, IssueSeverity, OpenBehavior, OpenHint, PageComparisonDelta, PageRow, PaneSlot,
+    PlatformInstallKind, Rgba8, RootCause, SortColumn, StatusFilter, TableSortSpec, VerdictTone,
+    WorkspaceRoute, apply_table_view, format_relative_unix_ms, format_ttfb_range,
+    format_unix_ms_short, sheet_root_causes, sheet_url_ledger, short_host_label, short_url_path,
 };
 use rune::tok::{radius, type_};
-use rune::{Color, Cursor, El, GrowthSpec, TextEdit, col, el, row, spacer, text, text_input};
+use rune::{Color, Cursor, El, GrowthSpec, TextEdit, Tx, col, el, row, spacer, text, text_input};
 
 use crate::export_ui;
 use crate::mascot::{self, GeniusSlotId};
@@ -141,6 +141,18 @@ pub fn top_brand_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                 .fill(with_alpha(p.gold, 0.20))
                 .border(1.0, with_alpha(p.gold, 0.55))
                 .child(text("CRAWL").font(TY_EYEBROW).color(rgba(p.gold))),
+        );
+    }
+    if s.update_status.channel.is_dev() {
+        brand_wordmark = brand_wordmark.child(
+            el().key("dev-channel-badge")
+                .h(20.0)
+                .px(7.0)
+                .center()
+                .radius(999.0)
+                .fill(rgba(p.gold))
+                .border(1.0, rgba(navy))
+                .child(text("DEV").font(TY_EYEBROW).color(rgba(navy))),
         );
     }
 
@@ -4043,6 +4055,26 @@ pub fn status_area_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
             .child(text(act_count_lbl).font(TY_MONO_SM).color(act_fg)),
     );
 
+    let mut settings_inner = row().gap(5.0).center_y();
+    if s.update_status.has_update() {
+        settings_inner = settings_inner.child(
+            el().key("settings-update-dot")
+                .size(6.5, 6.5)
+                .radius(3.5)
+                .fill(rgba(p.gold))
+                .border(1.0, rgba(p.ink)),
+        );
+    }
+    settings_inner = settings_inner.child(
+        text(if s.dark {
+            "Settings · Dark"
+        } else {
+            "Settings · Light"
+        })
+        .font(TY_MONO_SM)
+        .color(rgba(p.ink2)),
+    );
+
     let settings_btn = el()
         .key("open-settings-btn")
         .role("button")
@@ -4061,20 +4093,17 @@ pub fn status_area_bar(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
         .border(1.0, with_alpha(p.line, if s.dark { 0.24 } else { 0.14 }))
         .hover_fill(rgba(p.sea_soft))
         .on_press(|s: &mut State| s.settings_modal_open = !s.settings_modal_open)
-        .child(
-            text(if s.dark {
-                "Settings · Dark"
-            } else {
-                "Settings · Light"
-            })
-            .font(TY_MONO_SM)
-            .color(rgba(p.ink2)),
-        );
+        .child(settings_inner);
 
     let mut right = row().gap(8.0).center_y();
     if vp.width >= 960.0 {
+        let ver_label = if s.update_status.channel.is_dev() {
+            format!("v{APP_VERSION} · DEV · Rune")
+        } else {
+            format!("v{APP_VERSION} · Rune")
+        };
         right = right.child(
-            text("Client: Rune · Core: crawl-app-api")
+            text(ver_label)
                 .font(TY_MONO_SM)
                 .color(rgba(p.muted)),
         );
@@ -4224,13 +4253,225 @@ pub fn activity_log_drawer(s: &State, p: InkwakePalette, _vp: ViewportLayout) ->
     )
 }
 
-/// Settings & Preferences Modal (Appearance Light/Dark, Navigation Policy, Default Crawl Profile).
+/// Slim full-width notification ribbon shown beneath the top bar when a newer release exists on GitHub.
+pub fn update_available_ribbon(s: &State, p: InkwakePalette, vp: ViewportLayout) -> Option<El> {
+    if !s.update_status.should_show_ribbon() {
+        return None;
+    }
+    let rel = s.update_status.available_release.as_ref()?;
+    let version = rel.version.clone();
+    let current = s.update_status.current_version.clone();
+    let download_url = rel.download_url.clone();
+    let release_url = rel.release_url.clone();
+    let download_label = if s.update_status.channel.is_dev() {
+        "View Release".to_owned()
+    } else {
+        rel.download_label.clone()
+    };
+    let primary_url = if s.update_status.channel.is_dev() {
+        release_url.clone()
+    } else {
+        download_url.clone()
+    };
+    let show_notes_btn = !vp.is_compact() && primary_url != release_url;
+    let headline = if s.update_status.channel.is_dev() {
+        if vp.is_compact() {
+            format!("Release v{version} (dev v{current}).")
+        } else {
+            format!("Release v{version} is available (running dev v{current}).")
+        }
+    } else if vp.is_compact() {
+        format!("v{version} available (current v{current}).")
+    } else {
+        format!("AnchorGenius Crawl v{version} is available (you have v{current}).")
+    };
+
+    let bg = with_alpha(p.gold, if s.dark { 0.14 } else { 0.16 });
+    let border_col = with_alpha(p.gold, if s.dark { 0.45 } else { 0.55 });
+    let badge_bg = if s.dark {
+        with_alpha(p.gold, 0.24)
+    } else {
+        rgba(p.ink)
+    };
+    let badge_fg = if s.dark {
+        rgba(p.gold)
+    } else {
+        rgba(p.paper)
+    };
+
+    let mut left = row()
+        .gap(8.0)
+        .center_y()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .child(
+            el().px(6.5)
+                .py(2.0)
+                .radius(999.0)
+                .fill(badge_bg)
+                .child(text("UPDATE").font(TY_EYEBROW).color(badge_fg)),
+        )
+        .child(
+            text(headline)
+                .font(TY_LABEL)
+                .color(rgba(p.ink))
+                .shrink()
+                .truncate(),
+        );
+
+    if vp.width >= 1120.0
+        && let Some(ref highlights) = rel.highlights
+    {
+        left = left.child(
+            text(highlights.clone())
+                .font(TY_MONO_SM)
+                .color(rgba(p.ink2))
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        );
+    }
+
+    let primary_cta = action_button("update-ribbon-download", download_label.as_str(), true, p)
+        .h(24.0)
+        .px(10.0)
+        .on_press(move |st: &mut State, tx: &mut Tx| {
+            st.open_release_url(&primary_url, tx);
+        });
+
+    let mut actions = row().gap(6.0).center_y().child(primary_cta);
+    if show_notes_btn {
+        actions = actions.child(
+            action_button("update-ribbon-notes", "Release Notes", false, p)
+                .h(24.0)
+                .px(9.0)
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.open_release_url(&release_url, tx);
+                }),
+        );
+    }
+    actions = actions.child(
+        el().key("update-ribbon-dismiss")
+            .role("button")
+            .label("Dismiss update notice for this version")
+            .focusable(true)
+            .press_on_return()
+            .cursor(Cursor::Pointer)
+            .size(24.0, 24.0)
+            .center()
+            .radius(6.0)
+            .hover_fill(with_alpha(p.ink, 0.10))
+            .on_press(|st: &mut State| st.dismiss_available_update())
+            .child(icon_close(12.0, rgba(p.ink2))),
+    );
+
+    Some(
+        row()
+            .key("update-available-ribbon")
+            .role("status")
+            .label(format!("Update v{version} available"))
+            .w_full()
+            .h(36.0)
+            .px(14.0)
+            .gap(10.0)
+            .center_y()
+            .justify_between()
+            .fill(bg)
+            .border_sides([0.0, 0.0, 1.0, 0.0], border_col)
+            .child(left)
+            .child(actions),
+    )
+}
+
+/// Settings & Preferences Modal (Appearance Light/Dark, Navigation Policy, Updates, Default Crawl Profile).
 pub fn settings_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
-    let modal_w = (vp.width - 32.0).clamp(320.0, 500.0);
+    let modal_w = (vp.width - 32.0).clamp(320.0, 520.0);
 
     let option_card = |key: &'static str, title: &'static str, desc: &'static str, active: bool| {
         choice_card(key, title, desc, None, active, p)
     };
+
+    let now_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let upd = &s.update_status;
+    let version_badge = format!("v{} · {}", upd.current_version, upd.channel.label());
+    let (update_summary, update_tone) = if upd.checking {
+        ("Checking GitHub Releases...".to_owned(), rgba(p.sea))
+    } else if let Some(ref err) = upd.last_error {
+        (format!("Last check failed: {err}"), rgba(p.coral))
+    } else if upd.has_update()
+        && let Some(ref rel) = upd.available_release
+    {
+        let hint = if upd.channel.is_dev() {
+            format!("Release v{} is out. Update Dev via scripts/install-dev.sh.", rel.version)
+        } else if upd.platform == PlatformInstallKind::LinuxNix {
+            format!("Release v{} is available (upgrade via Nix or GitHub Releases).", rel.version)
+        } else {
+            format!("Update v{} is available on GitHub Releases.", rel.version)
+        };
+        (hint, rgba(p.ink))
+    } else if let Some(ts) = upd.last_checked_unix_ms {
+        (
+            format!("Up to date · checked {}.", format_relative_unix_ms(ts, now_unix_ms)),
+            rgba(p.muted),
+        )
+    } else {
+        (
+            "Checks GitHub Releases on launch and every 6 hours.".to_owned(),
+            rgba(p.muted),
+        )
+    };
+
+    let mut update_actions = row().gap(6.0).center_y().wrap().child(
+        pill(
+            "settings-toggle-updates",
+            if upd.auto_check_enabled { "Auto: On" } else { "Auto: Off" },
+            upd.auto_check_enabled,
+            p.sea,
+            p.sea_soft,
+            p,
+        )
+        .h(26.0)
+        .px(10.0)
+        .press_on_return()
+        .on_press(|s: &mut State| s.toggle_auto_update_check()),
+    );
+    update_actions = update_actions.child(
+        action_button(
+            "settings-check-updates",
+            if upd.checking { "Checking..." } else { "Check now" },
+            false,
+            p,
+        )
+        .h(26.0)
+        .px(10.0)
+        .on_press(|s: &mut State| s.check_for_updates_now()),
+    );
+    if upd.has_update()
+        && let Some(ref rel) = upd.available_release
+    {
+        let dl_url = if upd.channel.is_dev() {
+            rel.release_url.clone()
+        } else {
+            rel.download_url.clone()
+        };
+        let dl_lbl = if upd.channel.is_dev() || upd.platform == PlatformInstallKind::LinuxNix {
+            format!("View v{}", rel.version)
+        } else {
+            format!("Get v{}", rel.version)
+        };
+        update_actions = update_actions.child(
+            action_button("settings-download-update", dl_lbl.as_str(), true, p)
+                .h(26.0)
+                .px(10.0)
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.open_release_url(&dl_url, tx);
+                }),
+        );
+    }
 
     let card = modal_card("settings-modal-card", modal_w, vp.is_compact(), s.dark, p)
         .role("dialog")
@@ -4243,7 +4484,7 @@ pub fn settings_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                 .justify_between()
                 .child(section_heading("Settings & Preferences", p))
                 .child(
-                    text("Local Workspace")
+                    text(version_badge)
                         .font(TY_MONO_SM)
                         .color(rgba(p.muted)),
                 ),
@@ -4356,6 +4597,21 @@ pub fn settings_modal(s: &State, p: InkwakePalette, vp: ViewportLayout) -> El {
                         s.show_mascot = !s.show_mascot;
                     }),
                 ),
+        )
+        .child(list_rule(p))
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(text("UPDATES").font(TY_EYEBROW).color(rgba(p.muted)))
+                .child(
+                    text(update_summary)
+                        .font(TY_MONO_SM)
+                        .color(update_tone)
+                        .w_full()
+                        .wrap(),
+                )
+                .child(update_actions),
         )
         .child(list_rule(p))
         .child(

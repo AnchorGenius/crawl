@@ -35,16 +35,17 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 
 use crawl_app_api::{
-    ActivityLevel, ActivityLog, AppEvent, AppHandle, BridgeSimulation, CalloutAction,
-    ChartExportKind, CloudSyncConfig, Command, ContentAnalysis, CorridorLinkSample, CrawlConfig,
-    CrawlHub, CrawlPhase, CrawlPreset, ExportFormat, ExportSheet, InkwakePalette, IssueSeverity,
-    LEDGER_EXPORT_LIMIT, LinkStatusInfo, OpenHint, OutliersKind, PageComparisonDelta,
-    PageHistoryReport, PageInspectorData, PageQuery, PageRow, PageSection, PageSlice, PaneSlot,
-    PathHop, ReportExportResult, ReportOptions, ReportRequest, ReportTarget, RunRecord,
-    RunSilhouette, SamplePageSummary, SortColumn, SoundingReport, StatusFilter,
-    StructuredDataAnalysis, TableViewSpec, TemplateContentBlueprint, TemplatePageOutlier,
-    TemplateSchemaBlueprint, TemplateSectionConsensus, VerifyReport, WorkspaceRoute,
-    WorkspaceState, apply_table_view, classify_url_template, detect_chrome_binary,
+    APP_VERSION, ActivityLevel, ActivityLog, AppChannel, AppEvent, AppHandle, BridgeSimulation,
+    CalloutAction, ChartExportKind, CloudSyncConfig, Command, ContentAnalysis, CorridorLinkSample,
+    CrawlConfig, CrawlHub, CrawlPhase, CrawlPreset, ExportFormat, ExportSheet, InkwakePalette,
+    IssueSeverity, LEDGER_EXPORT_LIMIT, LinkStatusInfo, OpenHint, OutliersKind,
+    PageComparisonDelta, PageHistoryReport, PageInspectorData, PageQuery, PageRow, PageSection,
+    PageSlice, PaneSlot, PathHop, PlatformInstallKind, ReleaseInfo, ReportExportResult,
+    ReportOptions, ReportRequest, ReportTarget, RunRecord, RunSilhouette, SamplePageSummary,
+    SortColumn, SoundingReport, StatusFilter, StructuredDataAnalysis, TableViewSpec,
+    TemplateContentBlueprint, TemplatePageOutlier, TemplateSchemaBlueprint,
+    TemplateSectionConsensus, UpdateStatus, VerifyReport, WorkspaceRoute, WorkspaceState,
+    apply_table_view, classify_url_template, detect_chrome_binary, is_allowed_release_url,
     is_pdf_export_available, previous_run_of_same_site, sheet_url_ledger, short_host_label,
     ttfb_bucket_bounds,
 };
@@ -378,6 +379,11 @@ pub struct State {
     pub live_clock_secs: f64,
     last_live_tick_secs: f64,
     last_active_sync_secs: f64,
+    pub update_status: UpdateStatus,
+    last_update_poll_secs: f64,
+    last_update_sync_secs: f64,
+    announced_update_version: Option<String>,
+    pub last_opened_release_url: Option<String>,
     pub status_line: String,
     pub error_line: Option<String>,
 }
@@ -385,6 +391,7 @@ pub struct State {
 impl State {
     fn new(app: AppHandle) -> Self {
         let events_rx = app.subscribe_mpsc();
+        let update_status = app.update_status();
 
         let crawl_config = CrawlConfig::new("https://example.com");
 
@@ -518,6 +525,11 @@ impl State {
             live_clock_secs: 0.0,
             last_live_tick_secs: 0.0,
             last_active_sync_secs: 0.0,
+            update_status,
+            last_update_poll_secs: 0.0,
+            last_update_sync_secs: 0.0,
+            announced_update_version: None,
+            last_opened_release_url: None,
             status_line: "Ready · Safe crawl defaults active.".into(),
             error_line: None,
         };
@@ -544,10 +556,65 @@ impl State {
         if extra.iter().any(|a| a == "--demo-content") {
             return Self::seeded_page_content(false);
         }
+        // When Rune runs `--scene` / `--snap` tooling, it replaces state right after `init`;
+        // stay purely in-memory so tooling never opens the host DB or triggers network calls.
+        if std::env::args().any(|a| {
+            a == "--scene"
+                || a.starts_with("--scene=")
+                || a == "--snap"
+                || a.starts_with("--snap=")
+        }) {
+            return Self::empty();
+        }
         let app = AppHandle::open_default()
             .or_else(|_| AppHandle::open_in_memory())
             .expect("crawl app handle");
         Self::new(app)
+    }
+
+    fn demo_next_version() -> String {
+        let mut parts = APP_VERSION.split('.');
+        let major = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let minor = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(4);
+        format!("{major}.{}.0", minor + 1)
+    }
+
+    fn seeded_update_banner(dark: bool, dev_channel: bool) -> Self {
+        let mut s = Self::seeded_sounding(dark, false);
+        let next_ver = Self::demo_next_version();
+        let next_tag = format!("v{next_ver}");
+        let status = UpdateStatus {
+            current_version: APP_VERSION.to_owned(),
+            channel: if dev_channel {
+                AppChannel::Dev
+            } else {
+                AppChannel::Release
+            },
+            platform: PlatformInstallKind::WindowsX86_64,
+            auto_check_enabled: true,
+            checking: false,
+            last_checked_unix_ms: Some(1_766_900_000_000),
+            available_release: Some(ReleaseInfo {
+                tag_name: next_tag.clone(),
+                version: next_ver.clone(),
+                release_url: format!(
+                    "https://github.com/AnchorGenius/crawl/releases/tag/{next_tag}"
+                ),
+                download_url: format!(
+                    "https://github.com/AnchorGenius/crawl/releases/download/{next_tag}/AnchorGenius-Crawl-{next_ver}-x86_64-setup.exe"
+                ),
+                download_label: "Download Installer".into(),
+                published_at: Some("2026-12-28T10:00:00Z".into()),
+                highlights: Some(
+                    "Adds automatic desktop update alerts and Dev launcher isolation.".into(),
+                ),
+            }),
+            dismissed_version: None,
+            last_error: None,
+        };
+        s.app.seed_update_status_for_demo(status.clone());
+        s.update_status = status;
+        s
     }
 
     fn seeded_sounding(dark: bool, connected: bool) -> Self {
@@ -2749,6 +2816,59 @@ impl State {
         });
     }
 
+    pub fn check_for_updates_now(&mut self) {
+        self.app.check_for_updates(true);
+        self.update_status = self.app.update_status();
+    }
+
+    pub fn toggle_auto_update_check(&mut self) {
+        let next = !self.update_status.auto_check_enabled;
+        self.update_status = self.app.set_auto_update_check(next);
+        if next {
+            self.app.check_for_updates(false);
+            self.update_status = self.app.update_status();
+        }
+    }
+
+    pub fn dismiss_available_update(&mut self) {
+        if let Some(version) = self
+            .update_status
+            .available_release
+            .as_ref()
+            .map(|r| r.version.clone())
+        {
+            self.update_status = self.app.dismiss_update_version(&version);
+        }
+    }
+
+    pub fn open_release_url(&mut self, url: &str, tx: &mut Tx) {
+        if !is_allowed_release_url(url) {
+            self.record_activity(
+                ActivityLevel::Warning,
+                "Blocked untrusted release URL.".to_owned(),
+                None,
+            );
+            return;
+        }
+        match tx.open_url(url) {
+            Ok(()) => {
+                self.last_opened_release_url = Some(url.to_owned());
+                self.record_activity(
+                    ActivityLevel::Info,
+                    "Opened AnchorGenius Crawl release page.".to_owned(),
+                    Some(url.to_owned()),
+                );
+            }
+            Err(err) => {
+                self.record_activity(
+                    ActivityLevel::Warning,
+                    format!("Could not open release link: {err}"),
+                    Some(url.to_owned()),
+                );
+            }
+        }
+    }
+
     pub fn open_last_export_externally(&mut self) {
         let Some(path) = self.last_export_path.clone() else {
             return;
@@ -3243,6 +3363,31 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 );
                 s.refresh_sounding_and_ledger();
             }
+            AppEvent::UpdateStatusChanged(status) => {
+                let was_checking = s.update_status.checking;
+                if !status.checking
+                    && status.has_update()
+                    && let Some(ref rel) = status.available_release
+                    && s.announced_update_version.as_deref() != Some(rel.version.as_str())
+                {
+                    s.announced_update_version = Some(rel.version.clone());
+                    s.record_activity(
+                        ActivityLevel::Info,
+                        format!("AnchorGenius Crawl v{} is available.", rel.version),
+                        Some(rel.release_url.clone()),
+                    );
+                } else if was_checking
+                    && !status.checking
+                    && let Some(ref err) = status.last_error
+                {
+                    s.record_activity(
+                        ActivityLevel::Warning,
+                        format!("Update check failed: {err}"),
+                        None,
+                    );
+                }
+                s.update_status = status;
+            }
             AppEvent::Warning { message } => {
                 s.record_activity(ActivityLevel::Warning, message, None);
             }
@@ -3251,6 +3396,37 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 s.verify_in_progress = false;
                 s.record_activity(ActivityLevel::Error, message, None);
             }
+        }
+    }
+
+    // Self-heal update state against AppHandle if a broadcast event lagged during a heavy crawl,
+    // wake promptly while a check is in flight, and re-check on the 6-hour cadence while open.
+    if s.update_status.checking {
+        if (now - s.last_update_sync_secs).abs() >= 0.5 {
+            s.last_update_sync_secs = now;
+            let live = s.app.update_status();
+            if live != s.update_status {
+                s.update_status = live;
+                dirty = true;
+            }
+        }
+        if s.update_status.checking {
+            tx.wake_after(std::time::Duration::from_millis(250));
+        }
+    } else if s.update_status.auto_check_enabled {
+        if (now - s.last_update_poll_secs) >= 1800.0 {
+            s.last_update_poll_secs = now;
+            s.app.check_for_updates(false);
+            let live = s.app.update_status();
+            if live != s.update_status {
+                s.update_status = live;
+                dirty = true;
+            }
+        }
+        if s.update_status.checking {
+            tx.wake_after(std::time::Duration::from_millis(250));
+        } else {
+            tx.wake_after(std::time::Duration::from_secs(1800));
         }
     }
 
@@ -3489,13 +3665,22 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         inner.w_full().grow(1.0)
     };
 
+    let update_ribbon_h = if s.update_status.should_show_ribbon() {
+        36.0
+    } else {
+        0.0
+    };
+
     if is_cold {
         inner = inner.child(canvas::cold_start_view(s, p, vp));
     } else if is_live_stage {
-        let live_vp = ViewportLayout::from_size((content_w, (vp.height - 96.0).max(320.0)));
+        let live_vp = ViewportLayout::from_size((
+            content_w,
+            (vp.height - 96.0 - update_ribbon_h).max(320.0),
+        ));
         inner = inner.child(crawl_progress::live_crawl_processing_view(s, p, live_vp));
     } else if split_active {
-        let split_vp = ViewportLayout::from_size((content_w, vp.height));
+        let split_vp = ViewportLayout::from_size((content_w, (vp.height - update_ribbon_h).max(320.0)));
         if let Some(banner) = crawl_progress::live_crawl_progress_banner(s, p, split_vp) {
             inner = inner.child(banner);
         }
@@ -3505,7 +3690,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             ));
         }
         let pane_w = ((content_w - 10.0) * 0.5 - 14.0).max(340.0);
-        let pane_h = (vp.height - 160.0).max(400.0);
+        let pane_h = (vp.height - 160.0 - update_ribbon_h).max(400.0);
         let pane_vp = ViewportLayout::from_size((pane_w, pane_h));
         inner = inner.child(
             row()
@@ -3552,7 +3737,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             + if s.ledger_open { 215.0 } else { 0.0 };
         let single_vp = ViewportLayout::from_size((
             content_w,
-            (vp.height - 38.0 - switcher_h - banner_h - drawer_h).max(320.0),
+            (vp.height - 38.0 - switcher_h - update_ribbon_h - banner_h - drawer_h).max(320.0),
         ));
         if let Some(banner) = crawl_progress::live_crawl_progress_banner(s, p, single_vp) {
             inner = inner.child(banner);
@@ -3597,6 +3782,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .fill(rgba(p.paper))
         .child(panels::top_brand_bar(s, p, vp));
+    if let Some(update_ribbon) = panels::update_available_ribbon(s, p, vp) {
+        shell = shell.child(update_ribbon);
+    }
     if !is_cold {
         shell = shell.child(panels::workspace_tab_bar(
             s,
@@ -3898,14 +4086,28 @@ fn spec() -> AppSpec<State> {
             ("crawl-running-banner", |s| {
                 *s = State::seeded_live_crawl(false, true, false);
             }),
+            ("update-banner", |s| {
+                *s = State::seeded_update_banner(false, false);
+            }),
+            ("update-banner-dark", |s| {
+                *s = State::seeded_update_banner(true, false);
+            }),
+            ("update-banner-dev", |s| {
+                *s = State::seeded_update_banner(false, true);
+            }),
             ("empty", |s| *s = State::empty()),
         ],
+        setup: Some(|s, _waker| {
+            // Runs after startup / scene setup; in-memory demo scenes are no-ops here.
+            s.app.check_for_updates(false);
+            s.update_status = s.app.update_status();
+        }),
         poll: Some(poll),
         on_key: Some(handle_key),
         fonts: theme::BRAND_FONTS,
         families: theme::BRAND_FAMILIES,
         ..AppSpec::new(
-            "AnchorGenius Crawl",
+            AppChannel::current().window_title(),
             (1220.0, 740.0),
             State::interactive_default,
             view,
@@ -3914,7 +4116,12 @@ fn spec() -> AppSpec<State> {
 }
 
 fn main() {
-    App::new(spec()).strict_keys(true).run();
+    let channel = AppChannel::current();
+    rune::set_app_id(channel.app_id());
+    App::new(spec())
+        .app_id(channel.app_id())
+        .strict_keys(true)
+        .run();
 }
 
 #[cfg(test)]
@@ -6723,5 +6930,75 @@ mod tests {
         assert_eq!(compared_with(shop_new), Some(shop_old));
         assert_eq!(compared_with(other_site), None);
         assert_eq!(compared_with(shop_old), None);
+    }
+
+    #[test]
+    fn update_ribbon_and_settings_handle_download_dismiss_and_dev_channel() {
+        let mut rt = Runtime::new(
+            State::seeded_update_banner(false, false),
+            view,
+            (1220.0, 740.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        assert!(rt.find("update-available-ribbon").is_some());
+        assert!(rt.find("update-ribbon-download").is_some());
+        assert!(rt.find("update-ribbon-notes").is_some());
+        assert!(rt.find("settings-update-dot").is_some());
+        assert!(rt.find("dev-channel-badge").is_none());
+
+        // Clicking Download opens the validated Windows setup installer URL.
+        let expected_ver = State::demo_next_version();
+        let expected_url = format!(
+            "https://github.com/AnchorGenius/crawl/releases/download/v{expected_ver}/AnchorGenius-Crawl-{expected_ver}-x86_64-setup.exe"
+        );
+        let (dx, dy) = rt.find("update-ribbon-download").expect("download btn");
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.last_opened_release_url.as_deref(),
+            Some(expected_url.as_str())
+        );
+
+        // Clicking Dismiss hides the top ribbon, while Settings still surfaces the available release.
+        let (x, y) = rt.find("update-ribbon-dismiss").expect("dismiss btn");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(2.0 / 60.0);
+        assert!(rt.find("update-available-ribbon").is_none());
+        assert!(rt.find("settings-update-dot").is_some());
+
+        let (sx, sy) = rt.find("open-settings-btn").expect("settings btn");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(3.0 / 60.0);
+        assert!(rt.find("settings-toggle-updates").is_some());
+        assert!(rt.find("settings-check-updates").is_some());
+        assert!(rt.find("settings-download-update").is_some());
+
+        let (tx, ty) = rt.find("settings-toggle-updates").expect("toggle updates");
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(4.0 / 60.0);
+        assert!(!rt.state.update_status.auto_check_enabled);
+
+        // Dev channel renders distinct DEV badge in top bar and links View Release instead of installer.
+        let mut dev_rt = Runtime::new(
+            State::seeded_update_banner(false, true),
+            view,
+            (1220.0, 740.0),
+            Env {
+                system_dark: false,
+                scale: 1.0,
+            },
+        );
+        dev_rt.frame(0.0);
+        assert!(dev_rt.find("dev-channel-badge").is_some());
+        assert!(dev_rt.find("update-available-ribbon").is_some());
+        assert!(dev_rt.find("update-ribbon-notes").is_none());
     }
 }

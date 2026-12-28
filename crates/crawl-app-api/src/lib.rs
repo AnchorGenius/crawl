@@ -3,6 +3,7 @@ pub mod digest;
 pub mod report_builder;
 mod storage_health;
 pub mod theme;
+pub mod updates;
 mod upload_scope;
 pub mod workspace;
 
@@ -60,10 +61,13 @@ pub use crawl_export::{
     is_pdf_export_available,
 };
 pub use crawl_sync::{
-    CloudConnectionState, CompleteSliceRequest, CrawlSliceLease, HttpSyncClient,
-    LOCAL_CRAWLER_SOURCE, OpenCrawlRequest, OpenCrawlResponse, RawPageBatchRequest, RawPageUpload,
-    SyncError, SyncTransport, UrlCloudOverlay, encode_gzip_base64,
+    CloudConnectionState, CompleteSliceRequest, CrawlSliceLease, GITHUB_LATEST_RELEASE_API_URL,
+    GITHUB_RELEASES_WEB_URL, HttpSyncClient, LOCAL_CRAWLER_SOURCE, OpenCrawlRequest,
+    OpenCrawlResponse, PlatformInstallKind, RawPageBatchRequest, RawPageUpload,
+    ReleaseCheckOutcome, ReleaseInfo, SyncError, SyncTransport, UPDATE_CHECK_INTERVAL_MS,
+    UrlCloudOverlay, encode_gzip_base64, is_allowed_release_url, is_newer_version,
 };
+pub use updates::{APP_VERSION, AppChannel, UpdateStatus};
 pub use activity::{ActivityEntry, ActivityLevel, ActivityLog, MAX_ACTIVITY_ENTRIES};
 pub use digest::{
     CalloutAction, CalloutEvidenceItem, CheckStatus, ContractCheck, PageCallout, PageDigest,
@@ -95,11 +99,21 @@ const DEFAULT_DB_FILE_NAME: &str = "crawl.db";
 
 /// Resolve the default persistent SQLite database path for local crawl history.
 ///
-/// Uses `$XDG_DATA_HOME/anchorgenius-crawl/crawl.db` when set. On Windows, falls back to
-/// `%LOCALAPPDATA%\anchorgenius-crawl\crawl.db`, `%APPDATA%\anchorgenius-crawl\crawl.db`, or
-/// `%USERPROFILE%\.local\share\anchorgenius-crawl\crawl.db`. On Unix, falls back to
-/// `$HOME/.local/share/anchorgenius-crawl/crawl.db`, and finally `./crawl.db`.
+/// Honors `ANCHORGENIUS_CRAWL_DB` when set. Otherwise uses the channel-scoped data directory
+/// (`anchorgenius-crawl` for Release, `anchorgenius-crawl-dev` for Dev) under `$XDG_DATA_HOME`,
+/// Windows `%LOCALAPPDATA%`/`%APPDATA%`, or `$HOME/.local/share`, and finally `./crawl.db`.
 pub fn default_db_path() -> PathBuf {
+    if let Ok(override_path) = env::var("ANCHORGENIUS_CRAWL_DB") {
+        let trimmed = override_path.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    default_db_path_for_channel(AppChannel::current())
+}
+
+/// Resolve the default persistent SQLite database path for an explicit [`AppChannel`].
+pub fn default_db_path_for_channel(channel: AppChannel) -> PathBuf {
     let xdg = env::var("XDG_DATA_HOME").ok();
     #[cfg(windows)]
     let local_app_data = env::var("LOCALAPPDATA").ok();
@@ -114,7 +128,8 @@ pub fn default_db_path() -> PathBuf {
     let user_profile = env::var("USERPROFILE").ok();
     #[cfg(not(windows))]
     let user_profile: Option<String> = None;
-    default_db_path_from(
+    default_db_path_for_dir_from(
+        channel.data_dir_name(),
         xdg.as_deref(),
         local_app_data.as_deref(),
         app_data.as_deref(),
@@ -123,7 +138,26 @@ pub fn default_db_path() -> PathBuf {
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn default_db_path_from(
+    xdg_data_home: Option<&str>,
+    local_app_data: Option<&str>,
+    app_data: Option<&str>,
+    home: Option<&str>,
+    user_profile: Option<&str>,
+) -> PathBuf {
+    default_db_path_for_dir_from(
+        APP_DATA_DIR_NAME,
+        xdg_data_home,
+        local_app_data,
+        app_data,
+        home,
+        user_profile,
+    )
+}
+
+fn default_db_path_for_dir_from(
+    app_dir_name: &str,
     xdg_data_home: Option<&str>,
     local_app_data: Option<&str>,
     app_data: Option<&str>,
@@ -132,31 +166,31 @@ fn default_db_path_from(
 ) -> PathBuf {
     if let Some(xdg) = xdg_data_home.map(str::trim).filter(|v| !v.is_empty()) {
         return PathBuf::from(xdg)
-            .join(APP_DATA_DIR_NAME)
+            .join(app_dir_name)
             .join(DEFAULT_DB_FILE_NAME);
     }
     if let Some(local) = local_app_data.map(str::trim).filter(|v| !v.is_empty()) {
         return PathBuf::from(local)
-            .join(APP_DATA_DIR_NAME)
+            .join(app_dir_name)
             .join(DEFAULT_DB_FILE_NAME);
     }
     if let Some(roaming) = app_data.map(str::trim).filter(|v| !v.is_empty()) {
         return PathBuf::from(roaming)
-            .join(APP_DATA_DIR_NAME)
+            .join(app_dir_name)
             .join(DEFAULT_DB_FILE_NAME);
     }
     if let Some(home) = home.map(str::trim).filter(|v| !v.is_empty()) {
         return PathBuf::from(home)
             .join(".local")
             .join("share")
-            .join(APP_DATA_DIR_NAME)
+            .join(app_dir_name)
             .join(DEFAULT_DB_FILE_NAME);
     }
     if let Some(profile) = user_profile.map(str::trim).filter(|v| !v.is_empty()) {
         return PathBuf::from(profile)
             .join(".local")
             .join("share")
-            .join(APP_DATA_DIR_NAME)
+            .join(app_dir_name)
             .join(DEFAULT_DB_FILE_NAME);
     }
     PathBuf::from("./crawl.db")
@@ -214,6 +248,9 @@ pub enum Command {
         run_id: i64,
         config: CloudSyncConfig,
     },
+    CheckForUpdates {
+        force: bool,
+    },
 }
 
 /// Live events pushed from the core to any subscribed client (Rune, GPUI, CLI, mobile).
@@ -269,6 +306,7 @@ pub enum AppEvent {
         pages_uploaded: usize,
         overlays_applied: usize,
     },
+    UpdateStatusChanged(UpdateStatus),
     Error {
         message: String,
     },
@@ -335,6 +373,9 @@ struct Inner {
     cancel_tx: Mutex<Option<watch::Sender<bool>>>,
     active_weirs: Mutex<LiveWeirs>,
     cloud_state: Mutex<CloudConnectionState>,
+    channel: AppChannel,
+    persistent_updates: bool,
+    updates: Mutex<updates::UpdateManagerState>,
 }
 
 impl Inner {
@@ -420,8 +461,9 @@ pub struct AppHandle {
 
 impl AppHandle {
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self, AppError> {
-        let store = CrawlStore::open(db_path)?;
-        Self::from_store(store)
+        let path = db_path.as_ref();
+        let store = CrawlStore::open(path)?;
+        Self::from_store(store, Some(path))
     }
 
     /// Open the default persistent SQLite database, creating parent directories if needed.
@@ -440,15 +482,18 @@ impl AppHandle {
 
     pub fn open_in_memory() -> Result<Self, AppError> {
         let store = CrawlStore::open_in_memory()?;
-        Self::from_store(store)
+        Self::from_store(store, None)
     }
 
-    fn from_store(store: CrawlStore) -> Result<Self, AppError> {
+    fn from_store(store: CrawlStore, db_path: Option<&Path>) -> Result<Self, AppError> {
         let runtime = Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
             .build()?;
         let (events, _) = broadcast::channel(2048);
+        let channel = AppChannel::current();
+        let persistent_updates = db_path.is_some_and(|p| p.to_str() != Some(":memory:"));
+        let update_state = updates::UpdateManagerState::for_db_path(db_path, channel);
         Ok(Self {
             inner: Arc::new(Inner {
                 runtime,
@@ -458,6 +503,9 @@ impl AppHandle {
                 cancel_tx: Mutex::new(None),
                 active_weirs: Mutex::new(LiveWeirs::default()),
                 cloud_state: Mutex::new(CloudConnectionState::OfflineOss),
+                channel,
+                persistent_updates,
+                updates: Mutex::new(update_state),
             }),
         })
     }
@@ -513,6 +561,165 @@ impl AppHandle {
         Ok(())
     }
 
+    /// Active distribution channel (`Release` vs `Dev`).
+    #[must_use]
+    pub fn channel(&self) -> AppChannel {
+        self.inner.channel
+    }
+
+    /// Current cached and live desktop update check state.
+    #[must_use]
+    pub fn update_status(&self) -> UpdateStatus {
+        self.inner
+            .updates
+            .lock()
+            .map(|g| g.status.clone())
+            .unwrap_or_else(|_| UpdateStatus::initial(self.inner.channel, PlatformInstallKind::detect()))
+    }
+
+    /// Enable or disable periodic automatic update checks and persist the preference.
+    pub fn set_auto_update_check(&self, enabled: bool) -> UpdateStatus {
+        let snapshot = if let Ok(mut guard) = self.inner.updates.lock() {
+            guard.persisted.auto_check_enabled = enabled;
+            guard.status.auto_check_enabled = enabled;
+            guard.save();
+            guard.status.clone()
+        } else {
+            UpdateStatus::initial(self.inner.channel, PlatformInstallKind::detect())
+        };
+        let _ = self
+            .inner
+            .events
+            .send(AppEvent::UpdateStatusChanged(snapshot.clone()));
+        snapshot
+    }
+
+    /// Seed an in-memory update status snapshot for demo scenes and headless UI tests.
+    pub fn seed_update_status_for_demo(&self, status: UpdateStatus) {
+        if let Ok(mut guard) = self.inner.updates.lock() {
+            guard.persisted.auto_check_enabled = status.auto_check_enabled;
+            guard.persisted.last_checked_unix_ms = status.last_checked_unix_ms;
+            guard.persisted.cached_release = status.available_release.clone();
+            guard.persisted.dismissed_version = status.dismissed_version.clone();
+            guard.status = status;
+        }
+    }
+
+    /// Dismiss the notification ribbon for a specific version until a newer release ships.
+    pub fn dismiss_update_version(&self, version: &str) -> UpdateStatus {
+        let clean = updates::canonical_version_str(version);
+        let snapshot = if let Ok(mut guard) = self.inner.updates.lock() {
+            let val = if clean.is_empty() { None } else { Some(clean) };
+            guard.persisted.dismissed_version = val.clone();
+            guard.status.dismissed_version = val;
+            guard.save();
+            guard.status.clone()
+        } else {
+            UpdateStatus::initial(self.inner.channel, PlatformInstallKind::detect())
+        };
+        let _ = self
+            .inner
+            .events
+            .send(AppEvent::UpdateStatusChanged(snapshot.clone()));
+        snapshot
+    }
+
+    /// Run a non-blocking GitHub Releases check.
+    ///
+    /// When `force` is false, obeys `auto_check_enabled`, the 6-hour interval cache,
+    /// `ANCHORGENIUS_CRAWL_NO_UPDATE_CHECK`, and skips in-memory test instances.
+    /// When `force` is true, always checks immediately without ETag cache and reports errors.
+    pub fn check_for_updates(&self, force: bool) {
+        if !force && (!self.inner.persistent_updates || updates::update_checks_disabled_by_env()) {
+            return;
+        }
+        let now_ms = current_unix_ms();
+        let (etag, platform, started_status) = {
+            let Ok(mut guard) = self.inner.updates.lock() else {
+                return;
+            };
+            if guard.status.checking {
+                return;
+            }
+            if !force && (!guard.status.is_check_due(now_ms) || guard.in_failed_cooldown(now_ms)) {
+                return;
+            }
+            guard.status.checking = true;
+            if force {
+                guard.status.last_error = None;
+            }
+            let etag = if force {
+                None
+            } else {
+                guard.persisted.etag.clone()
+            };
+            (etag, guard.status.platform, guard.status.clone())
+        };
+
+        let _ = self
+            .inner
+            .events
+            .send(AppEvent::UpdateStatusChanged(started_status));
+
+        let api_url = updates::resolve_update_api_url();
+        let inner = Arc::clone(&self.inner);
+        self.inner.runtime.spawn(async move {
+            let result =
+                crawl_sync::check_latest_github_release(&api_url, etag.as_deref(), platform).await;
+            let checked_ms = current_unix_ms();
+            let updated_status = {
+                let Ok(mut guard) = inner.updates.lock() else {
+                    return;
+                };
+                guard.status.checking = false;
+                match result {
+                    Ok(ReleaseCheckOutcome::NotModified) => {
+                        guard.last_failed_attempt_unix_ms = None;
+                        guard.persisted.last_checked_unix_ms = Some(checked_ms);
+                        guard.status.last_checked_unix_ms = Some(checked_ms);
+                        guard.status.last_error = None;
+                        guard.save();
+                    }
+                    Ok(ReleaseCheckOutcome::Latest { release, etag }) => {
+                        guard.last_failed_attempt_unix_ms = None;
+                        guard.persisted.last_checked_unix_ms = Some(checked_ms);
+                        guard.persisted.etag = etag;
+                        guard.persisted.cached_release = Some(release.clone());
+                        guard.status.last_checked_unix_ms = Some(checked_ms);
+                        guard.status.available_release = Some(release);
+                        guard.status.last_error = None;
+                        guard.save();
+                    }
+                    Ok(ReleaseCheckOutcome::NoStableRelease) => {
+                        guard.last_failed_attempt_unix_ms = None;
+                        guard.persisted.last_checked_unix_ms = Some(checked_ms);
+                        guard.persisted.etag = None;
+                        guard.persisted.cached_release = None;
+                        guard.status.last_checked_unix_ms = Some(checked_ms);
+                        guard.status.available_release = None;
+                        guard.status.last_error = None;
+                        guard.save();
+                    }
+                    Err(err) => {
+                        // Keep persisted last_checked_unix_ms untouched on failure, and record an
+                        // in-memory backoff so offline sessions do not spam retries on every poll.
+                        guard.last_failed_attempt_unix_ms = Some(checked_ms);
+                        if force {
+                            guard.status.last_error = Some(err.to_string());
+                        } else {
+                            guard.status.last_error = None;
+                            tracing::debug!(%err, "background update check failed");
+                        }
+                    }
+                }
+                guard.status.clone()
+            };
+            let _ = inner
+                .events
+                .send(AppEvent::UpdateStatusChanged(updated_status));
+        });
+    }
+
     /// Dispatch a user or agent command to the core.
     pub fn dispatch(&self, cmd: Command) -> Result<(), AppError> {
         match cmd {
@@ -562,6 +769,10 @@ impl AppHandle {
                 Ok(())
             }
             Command::SyncRunToCloud { run_id, config } => self.start_cloud_sync(run_id, config),
+            Command::CheckForUpdates { force } => {
+                self.check_for_updates(force);
+                Ok(())
+            }
         }
     }
 
